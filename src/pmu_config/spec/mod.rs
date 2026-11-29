@@ -1122,6 +1122,85 @@ mod tests {
     }
 
     #[test]
+    fn programs_tid_filtered_cha_events() {
+        // A core's IA RFOs (filter0.tid, tid_en on counters 0-1) beside the
+        // same opcode from every requester and a snoop response, neither
+        // filtered by tid.
+        let programs = validate_json(pmu(
+            "cha",
+            json!({
+                "filter0": {"tid": "0x08"},
+                "filter1": {"opcodes": ["RFO"]},
+                "events": [
+                    {"alias": "tor_inserts", "source": "ia", "result": "hit", "tid_en": true},
+                    {"alias": "tor_inserts", "source": "ia", "result": "miss", "tid_en": true},
+                    {"alias": "tor_inserts", "source": "ia", "result": "all"},
+                    {"event": "0x32", "umask": "0xf0"}
+                ]
+            }),
+        ))
+        .unwrap();
+        let group = &programs[0].groups[0];
+
+        assert_eq!(
+            group.filters,
+            Some(ChaFilters {
+                filter0: 0x8,
+                filter1: 0x4_0033,
+            })
+        );
+        assert_eq!(
+            controls(group),
+            [
+                (CounterSlot::General(0), 0x58_1135),
+                (CounterSlot::General(1), 0x58_2135),
+                (CounterSlot::General(2), 0x50_3135),
+                (CounterSlot::General(3), 0x50_f032),
+            ]
+        );
+        assert_eq!(
+            group.counters[0].labels,
+            labels(&[
+                ("alias", "tor_inserts"),
+                ("event", "0x35"),
+                ("umask", "0x11"),
+                ("filter0", "0x8"),
+                ("filter1", "0x40033"),
+                ("tid_en", "1"),
+            ])
+        );
+        assert_eq!(group.counters[1].labels["tid_en"], "1");
+        assert!(!group.counters[2].labels.contains_key("tid_en"));
+        assert!(!group.counters[3].labels.contains_key("tid_en"));
+
+        // tid with states, the whole 9-bit field; a raw value's tid bits
+        // allow tid_en, and (as before tid_en) need none.
+        for (filter0, value, tid_en) in [
+            (json!({"states": ["M"], "tid": "0x1ff"}), 0x80_01ff, true),
+            (json!({"raw": "0x8"}), 0x8, true),
+            (json!({"raw": "0x123"}), 0x123, false),
+        ] {
+            let event = if tid_en {
+                json!({"alias": "clockticks", "tid_en": true})
+            } else {
+                json!({"alias": "clockticks"})
+            };
+            let programs =
+                validate_json(pmu("cha", json!({"filter0": filter0, "events": [event]}))).unwrap();
+            let group = &programs[0].groups[0];
+            assert_eq!(group.filters.unwrap().filter0, value, "{filter0}");
+            assert_eq!(
+                controls(group),
+                [(
+                    CounterSlot::General(0),
+                    0x50_0000 | if tid_en { 1 << 19 } else { 0 }
+                )],
+                "{filter0}"
+            );
+        }
+    }
+
+    #[test]
     fn encodes_iio_masks() {
         let programs = validate_json(pmu(
             "iio",
@@ -1204,6 +1283,9 @@ mod tests {
             pmu("cha", group)
         };
         let iio_event = |event: Value| pmu("iio", json!({"events": [event]}));
+        let cha = |group: Value| pmu("cha", group);
+        let tid_event =
+            json!({"alias": "tor_inserts", "source": "ia", "result": "hit", "tid_en": true});
         let cases = [
             (request(json!({})), "pmus: must program at least one PMU"),
             (
@@ -1429,11 +1511,33 @@ mod tests {
             ),
             (
                 cha_filters(json!({"filter0": {"states": ["M"], "raw": 0}})),
-                "pmus.cha.groups[0].filter0: takes states or raw, not both",
+                "pmus.cha.groups[0].filter0: raw excludes states and tid",
+            ),
+            (
+                cha_filters(json!({"filter0": {"tid": 8, "raw": 8}})),
+                "pmus.cha.groups[0].filter0: raw excludes states and tid",
             ),
             (
                 cha_filters(json!({"filter0": {}})),
-                "pmus.cha.groups[0].filter0: needs states or raw",
+                "pmus.cha.groups[0].filter0: needs states, tid or raw",
+            ),
+            (
+                cha(json!({"filter0": {"tid": "0x200"}, "events": [tid_event.clone()]})),
+                "pmus.cha.groups[0].filter0.tid: must be at most 0x1ff, got 0x200",
+            ),
+            (
+                cha_filters(json!({"filter0": {"tid": 8}})),
+                "pmus.cha.groups[0].filter0: sets a tid, but no event sets tid_en",
+            ),
+            (
+                cha_event(json!({"alias": "clockticks", "tid_en": true})),
+                "pmus.cha.groups[0].events[0].tid_en: the group's filter0 sets no tid",
+            ),
+            (
+                cha(
+                    json!({"filter0": {"states": ["M"]}, "events": [{"alias": "llc_lookup", "op": "any", "tid_en": true}]}),
+                ),
+                "pmus.cha.groups[0].events[0].tid_en: the group's filter0 sets no tid",
             ),
             (
                 cha_filters(json!({"filter0": {"raw": "0x100000000"}})),
@@ -1637,19 +1741,18 @@ mod tests {
         let cha = |group: Value| pmu("cha", group);
         let cases = [
             (
-                cha(json!({"filter0": {"tid": "0x3e"}, "events": [{"alias": "clockticks"}]})),
-                "pmus.cha.groups[0].filter0.tid: not supported on Skylake-SP",
-            ),
-            (
-                cha(json!({"events": [{"alias": "clockticks", "tid_en": true}]})),
-                "pmus.cha.groups[0].events[0].tid_en: not supported on Skylake-SP",
-            ),
-            (
                 pmu(
                     "imc",
                     json!({"events": [{"alias": "cas_count", "op": "rd", "tid_en": true}]}),
                 ),
-                "pmus.imc.groups[0].events[0].tid_en: not supported on Skylake-SP",
+                "pmus.imc.groups[0].events[0].tid_en: only CHA events take tid_en",
+            ),
+            (
+                pmu(
+                    "iio",
+                    json!({"events": [{"alias": "clockticks", "tid_en": true}]}),
+                ),
+                "pmus.iio.groups[0].events[0].tid_en: only CHA events take tid_en",
             ),
             (
                 cha(json!({"filter1": {"nid": 1}, "events": [{"alias": "clockticks"}]})),

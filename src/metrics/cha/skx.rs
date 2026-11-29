@@ -3522,6 +3522,31 @@ mod tests {
     }
 
     #[test]
+    fn programs_a_tid_filtered_config_group_on_one_cha() {
+        let mut group = config_group(0, &[5], &[0, 1, 2]);
+        group.counters[0].control = 0x58_1135;
+        group.counters[1].control = 0x58_2135;
+        group.counters[2].control = 0x50_3135;
+        group.filters = Some(ChaFilters {
+            filter0: 0x8,
+            filter1: 0x4_0033,
+        });
+
+        assert_eq!(
+            cha_config_unit_writes(5, &group).unwrap(),
+            vec![
+                (0x0e50, 0x3_0103),
+                (0x0e55, 0x8),
+                (0x0e56, 0x4_0033),
+                (0x0e51, 0x5a_1135),
+                (0x0e52, 0x5a_2135),
+                (0x0e53, 0x52_3135),
+                (0x0e54, 0),
+            ]
+        );
+    }
+
+    #[test]
     fn programs_thresholded_counters_with_their_control_bits() {
         let mut group = config_group(0, &[5], &[0, 1, 2, 3]);
         for (counter, control) in

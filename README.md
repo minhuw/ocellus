@@ -69,6 +69,14 @@ summed boxes give the cycles each box held at least `thresh` entries. A
 `edge_det` needs a `thresh` of at least 1. These fields are not checked on
 hardware.
 
+A Skylake-SP or Cascade Lake CHA group may also set `filter0.tid` (9 bits:
+[8:3] Core-ID, [2:0] thread, uncore guide 336274 Table 2-54); only its events
+that set `"tid_en": true` (control bit 19) count by it, the others count every
+requester. A named `tid` needs at least one such event; the tid bits of a
+`filter0.raw` allow `tid_en` and need none. The guide notes that one filter
+criterion applies at a time; whether a tid combines with a `filter1` opcode
+match is not checked on hardware.
+
 Haswell-EP and Broadwell-EP take configs for `cha` (the CBo boxes), `imc`,
 `ha` (the home agents) and `irp`. Their TOR events filter by `kind` and `home`
 rather than by source: requests from IO are told apart by thread id, which a
@@ -203,8 +211,9 @@ A config exports, from its first sample on:
   what each counter counts, with `filter0`/`filter1` for CHA (`filter0` only
   on Sandy Bridge-EP; `umask_ext` instead on Ice Lake-SP, Sapphire Rapids and
   Emerald Rapids), `ch_mask`/`fc_mask` for IIO, `tid_en="1"` on the CBo
-  events of Sandy Bridge-EP to Broadwell-EP that set it, and `thresh` and
-  `edge_det="1"` on the Skylake-SP CHA events that set them.
+  events of Sandy Bridge-EP to Broadwell-EP and the Skylake-SP CHA events that
+  set it, and `thresh` and `edge_det="1"` on the Skylake-SP CHA events that set
+  them.
 
 A delta of a box type's counts is valid only between two samples with equal
 `ocellus_uncore_config_id` and equal

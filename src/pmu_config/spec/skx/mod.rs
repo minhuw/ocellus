@@ -23,6 +23,12 @@ const CHA_THRESH_MAX: u8 = 20;
 /// UNC_CHA_COUNTER0_OCCUPANCY: counter 0's increment, on counters 1-3, so they
 /// can threshold counter 0's occupancy event (guide 2.2.5.1).
 const COUNTER0_OCCUPANCY_EVENT: u8 = 0x1f;
+/// Cn_MSR_PMON_CTL tid_en, bit 19 (Skylake-SP uncore guide Table 2-53): the
+/// counter counts only the requests of the thread filter0.tid names.
+const COUNTER_TID_ENABLE: u64 = 1 << 19;
+/// Cn_MSR_PMON_BOX_FILTER0 tid [8:0], "[8:3] Core-ID, [2:0] Thread" (guide
+/// Table 2-54; Linux uncore_snbep.c SKX_CHA_MSR_PMON_BOX_FILTER_TID).
+const FILTER0_TID_MASK: u64 = 0x1ff;
 const FILTER0_STATE_MASK: u64 = 0x3ff << CHA_FILTER0_STATE_SHIFT;
 const FILTER_REGISTER_MAX: u64 = 0xffff_ffff;
 const IDI_OPCODE_MAX: u64 = 0x3ff;
@@ -296,9 +302,12 @@ pub(super) fn program_group(
         BoxType::Ha => return Err(format!("{path}: Skylake-SP has no ha boxes")),
     };
     check_event_count(skx_box, group, path)?;
+    let mut tid = Tid::default();
     let filters = if box_type == BoxType::Cha {
+        let filter0;
+        (filter0, tid) = self::filter0(group.filter0.as_ref(), path)?;
         Some(ChaFilters {
-            filter0: filter0(group.filter0.as_ref(), path)?,
+            filter0,
             filter1: filter1(group.filter1.as_ref(), path)?,
         })
     } else {
@@ -321,6 +330,7 @@ pub(super) fn program_group(
     let mut counters = Vec::new();
     let mut counter0 = None;
     let mut mirror = None;
+    let mut tid_used = false;
     for (slot, event) in group.events.iter().enumerate() {
         let Some(event) = event else {
             continue;
@@ -330,6 +340,17 @@ pub(super) fn program_group(
         check_counter(skx_box, &encoding, slot, &event_path)?;
         if let Some(filters) = filters {
             check_cha_filters(&encoding, filters, &event_path)?;
+        }
+        if event.tid_en {
+            if box_type != BoxType::Cha {
+                return Err(format!("{event_path}.tid_en: only CHA events take tid_en"));
+            }
+            if tid == Tid::None {
+                return Err(format!(
+                    "{event_path}.tid_en: the group's filter0 sets no tid"
+                ));
+            }
+            tid_used = true;
         }
         let threshold = threshold(event, &event_path)?;
         if encoding.event == COUNTER0_OCCUPANCY_EVENT && box_type == BoxType::Cha {
@@ -345,11 +366,23 @@ pub(super) fn program_group(
         }
         let mut labels = labels(box_type, &encoding, filters);
         threshold.add_labels(&mut labels);
+        // Labelled only where set, so configs without it keep their labels.
+        let tid_enable = if event.tid_en {
+            labels.insert("tid_en".to_string(), "1".to_string());
+            COUNTER_TID_ENABLE
+        } else {
+            0
+        };
         counters.push(ProgrammedCounter {
             slot: CounterSlot::General(slot as u8),
-            control: control(box_type, &encoding) | threshold.control(),
+            control: control(box_type, &encoding) | threshold.control() | tid_enable,
             labels,
         });
+    }
+    if tid == Tid::Named && !tid_used {
+        return Err(format!(
+            "{path}.filter0: sets a tid, but no event sets tid_en"
+        ));
     }
     if let Some(mirror) = mirror
         && counter0 != Some((TOR_OCCUPANCY_EVENT, Threshold::default()))
@@ -375,9 +408,6 @@ fn encoding(
     event: &EventRequest,
     path: &str,
 ) -> Result<Encoding, String> {
-    if event.tid_en {
-        return Err(format!("{path}.tid_en: not supported on {MODEL}"));
-    }
     if box_type != BoxType::Iio {
         for (field, given) in [
             ("ch_mask", event.ch_mask.is_some()),
@@ -420,20 +450,63 @@ fn check_cha_filters(encoding: &Encoding, filters: ChaFilters, path: &str) -> Re
     Ok(())
 }
 
-fn filter0(request: Option<&Filter0Request>, path: &str) -> Result<u64, String> {
+/// Where a filter0 value's tid comes from: none, the tid field, or tid bits of
+/// a raw value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tid {
+    #[default]
+    None,
+    Named,
+    Raw,
+}
+
+/// The filter0 value, by default 0, and its tid. A named tid needs an event
+/// with tid_en; a raw value's tid bits allow tid_en but, as before tid_en
+/// existed, need none.
+fn filter0(request: Option<&Filter0Request>, path: &str) -> Result<(u64, Tid), String> {
     let Some(request) = request else {
-        return Ok(0);
+        return Ok((0, Tid::None));
     };
     let path = format!("{path}.filter0");
-    if request.tid.is_some() {
-        return Err(format!("{path}.tid: not supported on {MODEL}"));
+    if let Some(raw) = &request.raw {
+        if request.states.is_some() || request.tid.is_some() {
+            return Err(format!("{path}: raw excludes states and tid"));
+        }
+        let value = raw_filter(raw, &format!("{path}.raw"))?;
+        let tid = if value & FILTER0_TID_MASK != 0 {
+            Tid::Raw
+        } else {
+            Tid::None
+        };
+        return Ok((value, tid));
     }
-    let states = match (&request.states, &request.raw) {
-        (None, Some(raw)) => return raw_filter(raw, &format!("{path}.raw")),
-        (Some(states), None) => states,
-        (Some(_), Some(_)) => return Err(format!("{path}: takes states or raw, not both")),
-        (None, None) => return Err(format!("{path}: needs states or raw")),
+    if request.states.is_none() && request.tid.is_none() {
+        return Err(format!("{path}: needs states, tid or raw"));
+    }
+
+    let mut value = 0;
+    if let Some(states) = &request.states {
+        value |= filter0_states(states, &path)?;
+    }
+    if let Some(tid) = &request.tid {
+        if tid.0 > FILTER0_TID_MASK {
+            return Err(format!(
+                "{path}.tid: must be at most {FILTER0_TID_MASK:#05x}, got {:#x}",
+                tid.0
+            ));
+        }
+        value |= tid.0;
+    }
+    let tid = if request.tid.is_some() {
+        Tid::Named
+    } else {
+        Tid::None
     };
+
+    Ok((value, tid))
+}
+
+fn filter0_states(states: &[String], path: &str) -> Result<u64, String> {
     if states.is_empty() {
         return Err(format!("{path}.states: must not be empty"));
     }

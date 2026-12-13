@@ -16,7 +16,7 @@ use crate::metal::msr::Msr;
 use crate::metrics::common::ratio;
 use crate::metrics::uncore::config::{self, ConfigBox};
 use crate::metrics::uncore::skx::{SkxIioStack, UncoreScope, uncore_leaders};
-use crate::metrics::uncore::write_msrs;
+use crate::metrics::uncore::{counter_writes, write_msrs};
 use crate::pmu_config::types::{
     BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
@@ -458,7 +458,14 @@ impl<S> StackUnit<S> {
     }
 
     pub(super) fn program(self, controls: [u64; IIO_COUNTER_COUNT]) -> Result<(), String> {
-        events::program_controls(self.cpu, self.control_base, controls)
+        write_msrs(self.cpu, self.event_writes(controls))
+    }
+
+    pub(super) fn event_writes(
+        self,
+        controls: [u64; IIO_COUNTER_COUNT],
+    ) -> impl Iterator<Item = (u64, u64)> {
+        counter_writes(self.control_base, controls)
     }
 
     pub(super) fn config_writes(&self, group: &ProgrammedGroup) -> Vec<(u64, u64)> {
@@ -827,6 +834,16 @@ pub(crate) mod tests {
             ]
         );
 
+        assert_eq!(
+            unit.event_writes(completion_group.controls(pmon::iio_counter_control))
+                .collect::<Vec<_>>(),
+            [
+                (0x0a88, 0),
+                (0x0a89, 0x40f0_0052_03c2),
+                (0x0a8a, 0x4000_0052_0fd5),
+                (0x0a8b, 0x0052_0001),
+            ]
+        );
         assert_eq!(
             completion_group.events[1],
             IioEventSpec::sum(IioEventKind::CompletionInserts, 0xc2, 0x03, 0x0f, 0x04)

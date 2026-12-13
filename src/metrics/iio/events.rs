@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use super::{EventMeasurements, IIO_COUNTER_COUNT, IioEventMeasurement};
-use crate::metal::msr::Msr;
-use crate::metrics::uncore::config;
+use crate::metrics::uncore::{config, counter_writes};
 use crate::pmu_config::types::ProgrammedGroup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,18 +116,6 @@ impl<M> IioEventGroup<M> {
     }
 }
 
-pub(super) fn program_controls(
-    cpu: u32,
-    base: u64,
-    controls: [u64; IIO_COUNTER_COUNT],
-) -> Result<(), String> {
-    let msr = Msr::open(cpu)?;
-    for (index, control) in controls.into_iter().enumerate() {
-        msr.write(base + index as u64, control)?;
-    }
-    Ok(())
-}
-
 /// Unit reset sequences differ, but the four counter controls are consecutive.
 pub(super) fn config_writes(
     group: &ProgrammedGroup,
@@ -137,13 +124,13 @@ pub(super) fn config_writes(
     unit_controls: &[u32],
     counter_reset: u32,
 ) -> Vec<(u64, u64)> {
+    let controls: [u64; IIO_COUNTER_COUNT] = std::array::from_fn(|index| {
+        config::general_control(group, index, u64::from(counter_reset))
+    });
     unit_controls
         .iter()
         .map(|&control| (unit, u64::from(control)))
-        .chain((0..IIO_COUNTER_COUNT).map(|index| {
-            let control = config::general_control(group, index, u64::from(counter_reset));
-            (base + index as u64, control)
-        }))
+        .chain(counter_writes(base, controls))
         .collect()
 }
 

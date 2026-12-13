@@ -712,6 +712,28 @@ mod tests {
     }
 
     #[test]
+    fn clears_unused_icx_controls_when_switching_to_clockticks() {
+        let unit = config_collector().topology.get(0, 3).unwrap();
+        let writes = [ICX_IIO_EVENT_GROUPS[1], ICX_IIO_EVENT_GROUPS[2]]
+            .into_iter()
+            .flat_map(|group| unit.event_writes(group.controls(iio_counter_control)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            writes,
+            [
+                (0x0ae8, 0x0007_0ff0_0052_0184),
+                (0x0ae9, 0x0007_0ff0_0052_0484),
+                (0x0aea, 0x0004_0ff0_0052_03c2),
+                (0x0aeb, 0x0052_0001),
+                (0x0ae8, 0),
+                (0x0ae9, 0),
+                (0x0aea, 0),
+                (0x0aeb, 0x0052_0001),
+            ]
+        );
+    }
+
+    #[test]
     fn configured_and_default_icx_iio_controls_differ_only_by_reset_on_used_slots() {
         let mut group = ICX_IIO_EVENT_GROUPS[0];
         group.events[0].channel_mask = 0xfff;

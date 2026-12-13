@@ -2028,6 +2028,84 @@ mod tests {
     }
 
     #[test]
+    fn hypertransport_payload_cannot_supply_pcie_link_width() {
+        for (command, end) in [
+            (0x0000, 0x5c), // primary
+            (0x1fff, 0x5c), // non-type command bits set
+            (0x2000, 0x58), // secondary
+            (0x3fff, 0x58),
+            (0x4000, 0x58), // switch
+            (0x8000, 0x48), // interrupt discovery
+            (0x8800, 0x44), // revision ID
+            (0x9000, 0x4c), // UnitID clumping
+            (0x9800, 0x4c), // extended configuration access
+            (0xa000, 0x4c), // 40-bit address mapping
+            (0xa002, 0x5c), // two DMA windows
+            (0xa202, 0x50), // 64-bit address mapping uses indexed data
+            (0xa801, 0x4c), // programmable MSI mapping
+            (0xa803, 0x44), // fixed MSI mapping
+            (0xb000, 0x4c), // DirectRoute
+            (0xb800, 0x50), // VCSet
+            (0xc000, 0x4c), // retry mode
+            (0xf800, 0x44), // unknown subtype
+        ] {
+            let check = |next: u32| {
+                let mut words = pcie_function(0).to_vec();
+                words[3].0 = u64::from(next);
+                words.extend([
+                    (0x40, (command << 16) | (next << 8) | 0x08),
+                    (u64::from(next) + 0x0c, 0x40), // plausible x4 link
+                    (0x100, 0x0001_0019),
+                ]);
+                bars(0x114, &words)
+            };
+            assert_eq!(check(end), Ok(vec![]), "HT command 0x{command:x}");
+            for next in (0x44..end).step_by(4) {
+                let error = check(next).unwrap_err();
+                assert!(
+                    error.contains("Secondary PCIe at 0x100: overlapping conventional")
+                        && error.contains(&format!("0x{next:x} and 0x40")),
+                    "HT command 0x{command:x}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hypertransport_interfaces_bound_backward_links_and_config_end() {
+        for (command, length) in [(0x0000, 28), (0x2000, 24)] {
+            let ht = (command << 16) | 0x08;
+            let backward = |at| {
+                let mut words = pcie_function(4).to_vec();
+                words[2].1 = at;
+                words[3].0 = u64::from(at);
+                words[3].1 |= 0x4000; // PCIe points back to HT
+                words.extend([(0x40, ht), (0x100, 0x0001_0012)]);
+                bars(0x130, &words)
+            };
+            assert_eq!(backward(0x40 + length), Ok(vec![]));
+            let error = backward(0x40 + length - 4).unwrap_err();
+            assert!(
+                error.contains("Multicast at 0x100: overlapping conventional"),
+                "{error}"
+            );
+
+            let trailing = |at: u32| {
+                let mut words = pcie_function(0xa).to_vec(); // event collector, no link
+                words[3].1 |= at << 8;
+                words.extend([(0x100, 0x0001_0001), (0x118, 0), (u64::from(at), ht)]);
+                bars(0x138, &words)
+            };
+            assert_eq!(trailing(0x100 - length), Ok(vec![]));
+            let error = trailing(0x104 - length).unwrap_err();
+            assert!(
+                error.contains("AER at 0x100: truncated conventional"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_link_to_upper_dword_in_resizable_bar() {
         let record = [
             (0x100, 0x0001_0015),

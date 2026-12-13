@@ -112,6 +112,29 @@ impl PcieCapability {
     }
 }
 
+fn ht_length(command: u32) -> u64 {
+    // linux/pci_regs.h HT_3BIT_CAP_MASK applies to the high command byte.
+    // Bits 12:11 are interface flags, not part of the primary/secondary type.
+    match command & 0xe000 {
+        0x0000 => return 28, // HT_CAP_SIZEOF_LONG (primary)
+        0x2000 => return 24, // HT_CAP_SIZEOF_SHORT (secondary)
+        _ => {}
+    }
+    // Five-bit types and PCI_HT_*_SIZEOF from pci/header.h.
+    match command & 0xf800 {
+        0x4000 => 24,          // switch
+        0x8000 => 8,           // interrupt discovery
+        0x9000 | 0x9800 => 12, // UnitID clumping, extended config access
+        // PCI_HT_AM_CMD_MT: only 40-bit mapping has inline DMA windows.
+        0xa000 if command & 0x0600 == 0 => 12 + 8 * u64::from(command & 0xf),
+        0xa000 if command & 0x0600 == 0x0200 => 16,
+        0xa800 if command & 2 == 0 => 12, // HT_MSI_ADDR_LO/HI unless HT_MSI_FLAGS_FIXED
+        0xb000 | 0xc000 => 12,            // DirectRoute, retry mode
+        0xb800 => 16,                     // VCSet
+        _ => 4,
+    }
+}
+
 pub(super) fn pcie_capability(
     read: &mut impl FnMut(u64) -> Result<u32, String>,
 ) -> Result<Option<PcieCapability>, String> {
@@ -146,6 +169,7 @@ pub(super) fn pcie_capability(
             0x07 if flags & 0x3000 == 0 && layout.bridge => 16,
             0x07 if flags & 0x3000 == 0 => 8,
             0x07 => 24,
+            0x08 => ht_length(flags),
             0x09 => u64::from(flags & 0xff), // vendor length includes header
             0x10 => {
                 let kind = (flags >> 4) & 0xf; // PCI_EXP_FLAGS_TYPE

@@ -481,6 +481,27 @@ fn discovery_bars(
         }
     }
 
+    for offset in sriov {
+        // PCI_SRIOV_CAP_VFM advertises the array independently of VF enablement.
+        let cap = read(offset + 4).map_err(|e| format!("SR-IOV at 0x{offset:x}: {e}"))?;
+        if cap & 1 == 0 {
+            continue;
+        }
+        // PCI_SRIOV_VFM_BIR selects a standard BAR of the physical function.
+        // The remaining bits are the byte offset within that BAR.
+        let at = offset + 0x3c;
+        let context = |error| {
+            format!("SR-IOV at 0x{offset:x}, VF Migration State Array Offset at 0x{at:x}: {error}")
+        };
+        let index = (read(at).map_err(context)? & 7) as u8;
+        if index >= 6 {
+            return Err(context(format!("invalid BAR index {index}")));
+        }
+        BarSlots::Standard
+            .memory_bar(index, &mut read)
+            .map_err(context)?;
+    }
+
     // Validate the entire chain before interpreting a payload as a BAR pointer.
     let mut bars = Vec::new();
     for (offset, header, length) in intel_dvsecs {
@@ -826,7 +847,8 @@ fn read_discovery_table(
 
     for slot in 1..=global.max_units {
         let words = read(u64::from(slot) * stride)?;
-        if words[0] == 0 && words[1] == 0 {
+        // The third word alone can identify a supported MSR box.
+        if words == [0; 3] {
             continue;
         }
 
@@ -1169,6 +1191,34 @@ mod tests {
     }
 
     #[test]
+    fn identity_only_msr_boxes_are_checked_in_either_order_by_both_collectors() {
+        let stack = descriptor(IIO_BOX_TYPE, 1, 0x3010, 2, 8);
+        let pcu = descriptor(PCU_BOX_TYPE, 1, 0x4000, 2, 8);
+        for (kind, good) in [(IIO_BOX_TYPE, stack), (PCU_BOX_TYPE, pcu)] {
+            for (bad, identity, reason) in [
+                ([0, 0, 0x70004], "PCU box ID 7", "missing unit control base"),
+                ([0, 0, 1], "IIO box ID 0", "expected 0x3000"),
+            ] {
+                for entries in [[good, bad], [bad, good]] {
+                    let error = discover_entries(kind, &entries).unwrap_err();
+                    for detail in [
+                        "0000:7f:05.0",
+                        "BAR 0x1000",
+                        "package_id: 3",
+                        identity,
+                        reason,
+                    ] {
+                        assert!(error.contains(detail), "{error}");
+                    }
+                }
+            }
+            let ignored = [good, [0; 3], [0, 0, 42], [0, 0, 0xc0001], [0, 0, 6]];
+            let sockets = discover_entries(kind, &ignored).unwrap();
+            assert_eq!(sockets[0].boxes, [UncoreBoxDiscovery::from_words(good)]);
+        }
+    }
+
+    #[test]
     fn rejects_pcu_alias_of_live_rmid_before_probe() {
         let pcu = [0x08300204, 0xc8f, 4];
         let error = discover_entries(PCU_BOX_TYPE, &[pcu]).unwrap_err();
@@ -1298,9 +1348,12 @@ mod tests {
             descriptor(4, 0, 0x27ff, 2, 8),
             descriptor(4, 0, 0x34c0, 2, 8),
         ] {
-            let sockets = discover_entries(PCU_BOX_TYPE, &[pcu, [0, 0, 4]]).unwrap();
+            let sockets = discover_entries(PCU_BOX_TYPE, &[pcu, [0; 3]]).unwrap();
             assert_eq!(sockets[0].boxes, [UncoreBoxDiscovery::from_words(pcu)]);
         }
+        let pcu = descriptor(PCU_BOX_TYPE, 0, 0x1c00, 2, 8);
+        let error = discover_entries(PCU_BOX_TYPE, &[pcu, [0, 0, 4]]).unwrap_err();
+        assert!(error.contains("duplicate box type 4 ID 0"), "{error}");
     }
 
     #[test]
@@ -2482,7 +2535,7 @@ mod tests {
     fn disabled_bar_slots(id: u16) -> (u64, Vec<(u64, u32)>) {
         let (base, first, mut words) = match id {
             0x15 => (0x100, 0x10, vec![(0x0c, 0)]),
-            0x24 => (0x140, 0x124, vec![(0x100, 0x1401_0010)]),
+            0x24 => (0x140, 0x124, vec![(0x100, 0x1401_0010), (0x104, 0)]),
             _ => unreachable!(),
         };
         words.extend((0..6).map(|index| (first + index * 4, 0)));
@@ -2540,6 +2593,91 @@ mod tests {
     }
 
     #[test]
+    fn sriov_migration_rejects_nonexistent_bar_indexes() {
+        for index in [7, 6] {
+            let words = [(0x100, 0x0001_0010), (0x104, 1), (0x13c, index)];
+            let error = bars(0x1000, &words).unwrap_err();
+            for detail in [
+                "SR-IOV at 0x100",
+                "VF Migration State Array",
+                "0x13c",
+                &format!("invalid BAR index {index}"),
+            ] {
+                assert!(error.contains(detail), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn sriov_migration_resolves_only_advertised_pf_memory_bars() {
+        let header = (0x100, 0x0001_0010);
+        assert_eq!(bars(0x140, &[header, (0x104, 4)]), Ok(vec![]));
+        let record = |index: u32, kind: u32, bar4, bar5| {
+            [
+                header,
+                (0x104, 1),
+                (0x13c, 0x8000 | index),
+                (0x0c, kind << 16),
+                (0x10, 4),
+                (0x14, 1),
+                (0x18, 0),
+                (0x1c, 0),
+                (0x20, bar4),
+                (0x24, bar5),
+            ]
+        };
+        let words = record(0, 0, 0, 0);
+        // Include only the first 64-bit BAR and fail each required read in turn.
+        let words = &words[..6];
+        for len in 1..words.len() {
+            let error = bars(0x140, &words[..len]).unwrap_err();
+            let missing = format!("I/O error at 0x{:x}", words[len].0);
+            assert!(
+                error.contains("SR-IOV at 0x100") && error.contains(&missing),
+                "{error}"
+            );
+        }
+        assert_eq!(bars(0x140, words), Ok(vec![]));
+        assert_eq!(bars(0x140, &record(4, 0, 4, 1)), Ok(vec![]));
+        for (kind, bar4, bar5, reason) in [
+            (3, 0, 0, "invalid PCI header type"),
+            (1, 0, 0, "invalid BAR index 5 for 2 slots"),
+            (0, 4, 0, "upper dword of 64-bit BAR 4"),
+            (0, 2, 0, "invalid memory BAR 4"),
+            (0, 0, 1, "invalid memory BAR 5"),
+            (0, 0, 2, "invalid memory BAR 5"),
+            (0, 0, 4, "truncated 64-bit BAR 5"),
+            (0, 0, 6, "invalid memory BAR 5"),
+        ] {
+            let error = bars(0x140, &record(5, kind, bar4, bar5)).unwrap_err();
+            assert!(error.contains("0x13c") && error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn sriov_migration_shares_pf_bar_reads_across_backward_links() {
+        let words = [
+            (0x100, 0x2001_0015),
+            (0x108, 0x25),
+            (0x200, 0x1401_0010),
+            (0x204, 1),
+            (0x23c, 0x805), // offset plus PF BAR 5
+            (0x140, 0x0001_0023),
+            (0x144, 0x0101_8086),
+            (0x148, 1),
+            (0x14c, 5),
+            (0x0c, 0),
+            (0x10, 0),
+            (0x14, 0),
+            (0x18, 0),
+            (0x1c, 0),
+            (0x20, 0),
+            (0x24, 0x2000),
+        ];
+        assert_eq!(bars(0x240, &words), Ok(vec![0x2000]));
+    }
+
+    #[test]
     fn vf_rebar_requires_its_own_unambiguous_sriov_even_when_listed_first() {
         let mut words = vec![
             (0x100, 0x0001_0024),
@@ -2551,7 +2689,7 @@ mod tests {
         let error = bars(0x1000, &words).unwrap_err();
         assert!(error.contains("missing SR-IOV"), "{error}");
         words[0].1 = 0x2001_0024;
-        words.extend([(0x200, 0x0001_0010), (0x224, 0)]);
+        words.extend([(0x200, 0x0001_0010), (0x204, 0), (0x224, 0)]);
         let error = bars(0x240, &words).unwrap_err();
         assert!(
             error.contains("VF Resizable BAR") && error.contains("0x228"),
@@ -2560,11 +2698,11 @@ mod tests {
         words.push((0x228, 0));
         assert_eq!(bars(0x240, &words), Ok(vec![]));
         words[3].1 = 0; // PF BAR 1 now valid, VF BAR 1 now an upper half
-        words[6].1 = 4;
+        words[7].1 = 4;
         let error = bars(0x240, &words).unwrap_err();
         assert!(error.contains("upper dword"), "{error}");
         words[5].1 = 0x1401_0010;
-        words.push((0x140, 0x0001_0010));
+        words.extend([(0x140, 0x0001_0010), (0x144, 0)]);
         let error = bars(0x240, &words).unwrap_err();
         assert!(error.contains("duplicate SR-IOV"), "{error}");
     }
@@ -2636,6 +2774,7 @@ mod tests {
             (0x12c, 0x0101_8086),
             (0x130, 1),
             (0x138, 0x0001_0010),
+            (0x13c, 0),
         ]);
         records.extend((0..6).map(|index| (0x15c + index * 4, 0)));
         assert_eq!(bars(0x178, &records), Ok(vec![]));
@@ -2813,6 +2952,8 @@ mod tests {
                     if header as u16 == 1 {
                         words.push((0x118, 0));
                     }
+                } else if header as u16 == 0x10 {
+                    words.push((0x104, 0));
                 } else if matches!(header as u16, 0x19 | 0x26 | 0x27 | 0x2a) {
                     words.extend(pcie_link(1));
                 }

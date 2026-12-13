@@ -1,8 +1,12 @@
+mod controls;
 pub mod hsx;
 pub mod icx;
+mod registration;
+mod sampling;
 pub mod skx;
 pub mod snb;
 pub mod spr;
+mod stack;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -11,6 +15,10 @@ use prometheus_client::registry::Registry;
 use tokio::sync::mpsc;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
+use crate::metrics::common::{
+    BYTES_PER_CACHE_LINE, events_per_second, queue_residency_seconds_f64, ratio_f64,
+    scale_to_enabled_f64,
+};
 use crate::metrics::{
     ConfigurableCollector, InfoMetadata, MetricEvent, MetricUpdate, run_configurable_collector,
 };
@@ -22,6 +30,72 @@ pub use icx::IcxIrpMetrics;
 pub use skx::SkxIrpMetrics;
 pub use snb::SnbIrpMetrics;
 pub use spr::SprIrpMetrics;
+
+/// One event on one IRP box or stack, accumulated over all its slices.
+#[derive(Clone, Copy, Debug, Default)]
+struct EventMeasurement {
+    enabled: Duration,
+    running: Duration,
+    value: u64,
+}
+
+impl EventMeasurement {
+    fn rate(self) -> f64 {
+        events_per_second(self.value, self.running)
+    }
+
+    fn bytes_per_second(self) -> f64 {
+        self.rate() * BYTES_PER_CACHE_LINE
+    }
+
+    fn scaled(self) -> f64 {
+        scale_to_enabled_f64(self.value, self.enabled, self.running)
+    }
+
+    fn ratio_to(self, denominator: &Self) -> f64 {
+        ratio_f64(self.scaled(), denominator.scaled())
+    }
+}
+
+fn record_events<K: Ord>(
+    measurements: &mut BTreeMap<K, EventMeasurement>,
+    readings: impl IntoIterator<Item = (K, u64)>,
+    enabled: Duration,
+    running: Duration,
+) {
+    for (kind, value) in readings {
+        let event = measurements.entry(kind).or_insert(EventMeasurement {
+            enabled,
+            ..EventMeasurement::default()
+        });
+        event.running += running;
+        event.value += value;
+    }
+}
+
+fn required_measurement<K: Ord + std::fmt::Debug>(
+    measurements: &BTreeMap<K, EventMeasurement>,
+    kind: K,
+) -> Result<&EventMeasurement, String> {
+    measurements
+        .get(&kind)
+        .ok_or_else(|| format!("IRP measurement {kind:?} is missing"))
+}
+
+fn pcie_inbound_write_latency_seconds(
+    total_occupancy: &EventMeasurement,
+    faf_occupancy: &EventMeasurement,
+    inserts: &EventMeasurement,
+    clockticks: &EventMeasurement,
+) -> f64 {
+    let write_occupancy = (total_occupancy.scaled() - faf_occupancy.scaled()).max(0.0);
+    queue_residency_seconds_f64(
+        write_occupancy,
+        inserts.scaled(),
+        clockticks.scaled(),
+        inserts.enabled,
+    )
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case", tag = "architecture")]

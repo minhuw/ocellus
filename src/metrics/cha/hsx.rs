@@ -1,28 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+pub use super::CommonSample as HsxChaMetrics;
+pub(crate) use super::cbo::llc_lookup_state_bits as hsx_llc_lookup_state_bits;
+use super::cbo::{self, TorCounterKind as HsxTorCounterKind, counter_control};
+use super::filtered;
+use super::hsx_skx as msrs;
+use super::sampling::{MeasurementSlice, SamplingPhase};
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal::arch::skx::pmon;
 use crate::metal::msr::Msr;
 use crate::metal::topology::TopologyLevelKind;
 use crate::metrics::cha::{
-    CHA_COUNTER_COUNT, ChaCacheState, ChaEventKind, ChaEventMeasurement, ChaLlcLookupMetrics,
-    ChaLlcVictimMetrics, ChaLookupOperation, ChaMultiplexMode, ChaScopeMetrics,
-    ChaTransactionLabel, ChaTransactionMetrics, ChaTransactionResult, ChaTransactionResultMetrics,
-    bytes_per_second, linux_uncore_unit_ids, llc_victim_metrics, required_measurement,
-    scale_measurement_value,
+    CHA_COUNTER_COUNT, ChaCacheState, ChaLookupOperation, ChaMultiplexMode, ChaTransactionLabel,
+    LLC_LOOKUP_OPERATIONS, ScopeMeasurements, linux_uncore_unit_ids,
 };
-use crate::metrics::common::topology_label;
+use crate::metrics::uncore;
+use crate::metrics::uncore::config::{self, ConfigBox};
 use crate::metrics::uncore::hsx::{self, HsxUncoreScope};
-use crate::metrics::uncore::skx::{UncoreScope, queue_residency_seconds, ratio};
 use crate::pmu_config::types::{
-    BoxType, ChaFilters, CountAccumulator, CounterSlot, Grouping, PmuConfig, ProgrammedBoxType,
-    ProgrammedGroup, UncoreCounts, temporal_first_group,
+    ChaFilters, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
 const HSX_CBO_EVENT_GROUP_COUNT: usize = 21;
@@ -30,31 +29,17 @@ pub(crate) const EVENT_GROUP_COUNT: usize = HSX_CBO_EVENT_GROUP_COUNT;
 const HSX_CBO_EXPORTED_TRANSACTION_COUNT: usize = 7;
 const HSX_MAX_CBO_COUNT: usize = 32;
 
-const CBO_COUNTER_BASE: u64 = 0x0e08;
-const CBO_CONTROL_BASE: u64 = 0x0e01;
-const CBO_FILTER0_BASE: u64 = 0x0e05;
-const CBO_FILTER1_BASE: u64 = 0x0e06;
-const CBO_UNIT_CONTROL_BASE: u64 = 0x0e00;
-const CBO_UNIT_STRIDE: u64 = 0x10;
+const BOXES: &str = "Haswell/Broadwell CBos";
 
 const CBO_FILTER0_STATE_SHIFT: u32 = 17;
 const CBO_FILTER0_THREAD_ID_SHIFT: u32 = 0;
 const CBO_FILTER1_OPCODE_SHIFT: u32 = 20;
 const CBO_PCIE_REQUEST_TID: u16 = 0x3e;
-const CBO_TID_ENABLE_BIT: u32 = 1 << 19;
 
 const TOR_INSERTS_EVENT: u8 = 0x35;
 const TOR_OCCUPANCY_EVENT: u8 = 0x36;
 const TOR_OPCODE_UMASK: u8 = 0x01;
 const TOR_MISS_OPCODE_UMASK: u8 = 0x03;
-
-const HSX_LLC_LOOKUP_STATES: [ChaCacheState; 5] = [
-    ChaCacheState::I,
-    ChaCacheState::S,
-    ChaCacheState::E,
-    ChaCacheState::M,
-    ChaCacheState::F,
-];
 
 const HSX_CBO_EXPORTED_TRANSACTIONS: [HsxTransactionKind; HSX_CBO_EXPORTED_TRANSACTION_COUNT] = [
     HsxTransactionKind::IoPciRdCur,
@@ -90,315 +75,31 @@ const HSX_CBO_EVENT_GROUPS: [HsxChaEventGroup; HSX_CBO_EVENT_GROUP_COUNT] = [
     HsxChaEventGroup::llc_victims(),
 ];
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct HsxChaMetrics {
-    pub llc_lookups: Vec<ChaLlcLookupMetrics>,
-    pub llc_victims: Vec<ChaLlcVictimMetrics>,
-    pub scopes: Vec<ChaScopeMetrics>,
-    pub transaction_results: Vec<ChaTransactionResultMetrics>,
-    pub transactions: Vec<ChaTransactionMetrics>,
-}
-
-impl HsxChaMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<HsxUncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut llc_lookups = Vec::new();
-        let mut llc_victims = Vec::new();
-        let mut scopes = Vec::with_capacity(measurements.len());
-        let mut transaction_results = Vec::new();
-        let mut transactions = Vec::new();
-
-        for (scope, scope_measurements) in measurements {
-            let scope = to_skx_scope(scope);
-            let clockticks =
-                required_measurement(&scope_measurements, ChaEventKind::EvictionClockticks)?;
-
-            scopes.push(ChaScopeMetrics {
-                frequency_hz: hsx::frequency_hz(clockticks.value, clockticks.running),
-                scope,
-            });
-
-            llc_lookups.extend(hsx_llc_lookup_metrics(scope, &scope_measurements)?);
-            llc_victims.extend(llc_victim_metrics(
-                scope,
-                &scope_measurements,
-                &[
-                    ChaCacheState::M,
-                    ChaCacheState::E,
-                    ChaCacheState::S,
-                    ChaCacheState::F,
-                ],
-            )?);
-
-            let transaction_scope_metrics = hsx_transaction_metrics(scope, &scope_measurements)?;
-            transaction_results.extend(transaction_scope_metrics.results);
-            transactions.extend(transaction_scope_metrics.totals);
-        }
-
-        Ok(Self {
-            llc_lookups,
-            llc_victims,
-            scopes,
-            transaction_results,
-            transactions,
-        })
-    }
+fn from_measurements(
+    measurements: BTreeMap<HsxUncoreScope, ScopeMeasurements>,
+) -> Result<HsxChaMetrics, String> {
+    use ChaCacheState::{E, F, M, S};
+    cbo::from_measurements(
+        measurements,
+        &LLC_LOOKUP_OPERATIONS,
+        &[M, E, S, F],
+        &HSX_CBO_EXPORTED_TRANSACTIONS.map(HsxTransactionKind::label),
+    )
 }
 
 #[derive(Debug)]
-pub struct HsxChaPrometheusMetrics {
-    frequency_hz: Family<HsxChaScopeLabels, Gauge<f64, AtomicU64>>,
-    llc_lookup_bytes_per_second: Family<HsxChaLlcLookupLabels, Gauge<f64, AtomicU64>>,
-    llc_victims_per_second: Family<HsxChaStateLabels, Gauge<f64, AtomicU64>>,
-    transaction_bandwidth_bytes_per_second: Family<HsxChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_hit_rate: Family<HsxChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_latency_seconds: Family<HsxChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_bandwidth_bytes_per_second:
-        Family<HsxChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_inserts_per_second:
-        Family<HsxChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_latency_seconds:
-        Family<HsxChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_occupancy_entries:
-        Family<HsxChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-}
+pub struct HsxChaPrometheusMetrics(super::prometheus::CommonMetrics);
 
 impl HsxChaPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            frequency_hz: Family::<HsxChaScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            llc_lookup_bytes_per_second:
-                Family::<HsxChaLlcLookupLabels, Gauge<f64, AtomicU64>>::default(),
-            llc_victims_per_second: Family::<HsxChaStateLabels, Gauge<f64, AtomicU64>>::default(),
-            transaction_bandwidth_bytes_per_second: Family::<
-                HsxChaTransactionLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_hit_rate: Family::<HsxChaTransactionLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            transaction_latency_seconds:
-                Family::<HsxChaTransactionLabels, Gauge<f64, AtomicU64>>::default(),
-            transaction_result_bandwidth_bytes_per_second: Family::<
-                HsxChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_inserts_per_second: Family::<
-                HsxChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_latency_seconds: Family::<
-                HsxChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_occupancy_entries: Family::<
-                HsxChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-        };
-
-        registry.register(
-            "ocellus_cha_frequency_hz",
-            "Interval-derived CHA clock frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_cha_llc_lookup_bytes_per_second",
-            "Interval-derived CHA LLC lookup bandwidth in bytes per second",
-            metrics.llc_lookup_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_llc_victims_per_second",
-            "Interval-derived CHA LLC victims per second",
-            metrics.llc_victims_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_bandwidth_bytes_per_second",
-            "Interval-derived CHA transaction bandwidth in bytes per second",
-            metrics.transaction_bandwidth_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_hit_rate",
-            "Interval-derived CHA transaction hit rate",
-            metrics.transaction_hit_rate.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_latency_seconds",
-            "Interval-derived CHA transaction latency in seconds",
-            metrics.transaction_latency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_bandwidth_bytes_per_second",
-            "Interval-derived CHA transaction result bandwidth in bytes per second",
-            metrics
-                .transaction_result_bandwidth_bytes_per_second
-                .clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_inserts_per_second",
-            "Interval-derived CHA transaction result inserts per second",
-            metrics.transaction_result_inserts_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_latency_seconds",
-            "Interval-derived CHA transaction result residency latency in seconds",
-            metrics.transaction_result_latency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_occupancy_entries",
-            "Average CHA transaction result occupancy in entries",
-            metrics.transaction_result_occupancy_entries.clone(),
-        );
-
-        metrics
+        Self(super::prometheus::CommonMetrics::register_cbo(
+            registry,
+            "Haswell/Broadwell CBo LLC victims per second by state (M, E, S or F)",
+        ))
     }
 
     pub fn update(&self, metrics: HsxChaMetrics) {
-        for scope in metrics.scopes {
-            self.frequency_hz
-                .get_or_create(&HsxChaScopeLabels::from_scope(scope.scope))
-                .set(scope.frequency_hz);
-        }
-
-        for metric in metrics.llc_lookups {
-            self.llc_lookup_bytes_per_second
-                .get_or_create(&HsxChaLlcLookupLabels::from_metric(metric))
-                .set(metric.bytes_per_second);
-        }
-
-        for metric in metrics.llc_victims {
-            self.llc_victims_per_second
-                .get_or_create(&HsxChaStateLabels::from_llc_victim(metric))
-                .set(metric.per_second);
-        }
-
-        for metric in metrics.transaction_results {
-            let labels = HsxChaTransactionResultLabels::from_metric(metric);
-
-            self.transaction_result_bandwidth_bytes_per_second
-                .get_or_create(&labels)
-                .set(metric.bandwidth_bytes_per_second);
-            self.transaction_result_inserts_per_second
-                .get_or_create(&labels)
-                .set(metric.inserts_per_second);
-            self.transaction_result_latency_seconds
-                .get_or_create(&labels)
-                .set(metric.latency_seconds);
-            self.transaction_result_occupancy_entries
-                .get_or_create(&labels)
-                .set(metric.occupancy_entries);
-        }
-
-        for metric in metrics.transactions {
-            let labels = HsxChaTransactionLabels::from_metric(metric);
-
-            self.transaction_bandwidth_bytes_per_second
-                .get_or_create(&labels)
-                .set(metric.bandwidth_bytes_per_second);
-            self.transaction_hit_rate
-                .get_or_create(&labels)
-                .set(metric.hit_rate);
-            self.transaction_latency_seconds
-                .get_or_create(&labels)
-                .set(metric.latency_seconds);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct HsxChaScopeLabels {
-    die: String,
-    die_group: String,
-    package: String,
-}
-
-impl HsxChaScopeLabels {
-    fn from_scope(scope: UncoreScope) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            package: scope.package_id.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct HsxChaStateLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    state: String,
-}
-
-impl HsxChaStateLabels {
-    fn from_llc_victim(metric: ChaLlcVictimMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            state: metric.state.label().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct HsxChaLlcLookupLabels {
-    die: String,
-    die_group: String,
-    operation: String,
-    package: String,
-    state: String,
-}
-
-impl HsxChaLlcLookupLabels {
-    fn from_metric(metric: ChaLlcLookupMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            operation: metric.operation.label().to_string(),
-            package: metric.scope.package_id.to_string(),
-            state: metric.state.label().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct HsxChaTransactionLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    transaction: String,
-}
-
-impl HsxChaTransactionLabels {
-    fn from_metric(metric: ChaTransactionMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            transaction: metric.transaction.as_str().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct HsxChaTransactionResultLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    result: String,
-    transaction: String,
-}
-
-impl HsxChaTransactionResultLabels {
-    fn from_metric(metric: ChaTransactionResultMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            result: metric.result.label().to_string(),
-            transaction: metric.transaction.as_str().to_string(),
-        }
+        self.0.update(metrics);
     }
 }
 
@@ -407,34 +108,47 @@ pub struct HsxChaCollector {
     /// The PMU config counted instead of the built-in groups, with its counts
     /// so far.
     config: Option<CountAccumulator>,
-    multiplex_mode: ChaMultiplexMode,
-    next_group: usize,
-    next_partition_offset: usize,
+    phase: SamplingPhase,
     packages: Vec<HsxChaPackage>,
+    topology: config::ConfigTopology<HsxChaUnit>,
 }
 
 impl HsxChaCollector {
     pub fn new(architecture: &Architecture) -> Result<Self, String> {
         let packages = discover_packages(architecture.intel_server_model())?;
-        probe_writable_msrs(&packages)?;
+        let collector = Self::from_packages(packages, |unit| {
+            unit.probe_writable()?;
+            probe_unit_groups(unit)
+        })?;
+        probe_writable_msrs(&collector.packages)?;
+        Ok(collector)
+    }
 
+    fn from_packages(
+        mut packages: Vec<HsxChaPackage>,
+        probe: impl FnMut(HsxChaUnit) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let topology = super::probe_units(
+            "Haswell/Broadwell CBo",
+            packages.iter_mut().map(|p| (p.scope.into(), &mut p.units)),
+            |unit| unit.id,
+            probe,
+        )?;
         Ok(Self {
             config: None,
-            multiplex_mode: ChaMultiplexMode::default(),
-            next_group: 0,
-            next_partition_offset: 0,
+            phase: SamplingPhase::default(),
             packages,
+            topology,
         })
     }
 
     pub fn set_multiplex_mode(&mut self, mode: ChaMultiplexMode) {
-        if let Err(error) = self.validate_multiplex_mode(mode) {
-            eprintln!("ocellus: disabling Haswell/Broadwell CHA spatial multiplexing: {error}");
-            self.multiplex_mode = ChaMultiplexMode::Temporal;
-            return;
-        }
-
-        self.multiplex_mode = mode;
+        self.phase.set_mode(
+            mode,
+            "Haswell/Broadwell CHA",
+            "CBo",
+            self.packages.iter().map(|p| (p.scope, p.units.len())),
+        );
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<HsxChaMetrics, String> {
@@ -442,129 +156,41 @@ impl HsxChaCollector {
             return Err("Haswell/Broadwell CHA measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = HsxChaMeasurementAccumulator::new();
-        let packages = &self.packages;
-
+        let mut measurements = HsxChaMeasurementAccumulator::default();
         let slices = self.schedule(interval);
         let measured_slice_count = slices.len();
 
         for slice in slices {
-            program_packages(packages, slice)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(packages)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_packages(packages)?;
-
-            read_packages(
-                packages,
-                interval,
-                started_at.elapsed(),
-                slice,
-                &mut measurements,
-            )?;
+            let partitions = slice
+                .measure(
+                    self.packages
+                        .iter()
+                        .map(|package| (package.scope, package.units.as_slice())),
+                    HsxChaUnit::freeze_and_reset,
+                    HsxChaUnit::program,
+                )
+                .await?;
+            for partition in partitions {
+                measurements
+                    .add_partition(&partition, partition.group.events.map(|event| event.kind));
+            }
         }
 
-        self.rotate_schedule(measured_slice_count);
-
-        HsxChaMetrics::from_measurements(measurements.into_measurements())
-    }
-
-    fn rotate_schedule(&mut self, measured_slice_count: usize) {
-        self.next_group =
-            (self.next_group + self.multiplex_mode.partitions()) % HSX_CBO_EVENT_GROUPS.len();
-        self.next_partition_offset = self
-            .next_partition_offset
-            .wrapping_add(measured_slice_count);
-    }
-
-    #[cfg(test)]
-    fn rotate_group(&mut self) {
-        self.rotate_schedule(1);
+        let metrics = from_measurements(export_measurements(measurements))?;
+        self.phase
+            .advance(HSX_CBO_EVENT_GROUPS.len(), measured_slice_count);
+        Ok(metrics)
     }
 
     fn schedule(&self, interval: Duration) -> Vec<HsxChaMeasurementSlice> {
-        let group_count = HSX_CBO_EVENT_GROUPS.len();
-        let partitions = self.multiplex_mode.partitions();
-        let slice_count_per_round = group_count.div_ceil(partitions);
-        let round_count = measurement_round_count(interval, slice_count_per_round);
-        let slice_count = slice_count_per_round * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for round in 0..round_count {
-            for slice_index in 0..slice_count_per_round {
-                let first_group_offset = slice_index * partitions;
-                let groups = self.slice_groups(first_group_offset, partitions, group_count);
-
-                slices.push(HsxChaMeasurementSlice {
-                    duration: slice_duration,
-                    groups,
-                    partition_offset: self.next_partition_offset
-                        + (round * slice_count_per_round)
-                        + slice_index,
-                    partition_width: partitions,
-                });
-            }
-        }
-
-        slices
-    }
-
-    fn slice_groups(
-        &self,
-        first_group_offset: usize,
-        partitions: usize,
-        group_count: usize,
-    ) -> [Option<HsxChaEventGroup>; CHA_COUNTER_COUNT] {
-        let mut groups = [None; CHA_COUNTER_COUNT];
-
-        for (partition, group) in groups.iter_mut().enumerate().take(partitions) {
-            let group_offset = first_group_offset + partition;
-            if group_offset < group_count {
-                let group_index = (self.next_group + group_offset) % group_count;
-                *group = Some(HSX_CBO_EVENT_GROUPS[group_index]);
-            }
-        }
-
-        groups
-    }
-
-    fn validate_multiplex_mode(&self, mode: ChaMultiplexMode) -> Result<(), String> {
-        let partitions = mode.partitions();
-
-        if partitions == 0 || partitions > CHA_COUNTER_COUNT {
-            return Err(format!(
-                "CHA spatial partitions must be between 1 and {CHA_COUNTER_COUNT}"
-            ));
-        }
-
-        for package in &self.packages {
-            if partitions > package.units.len() {
-                return Err(format!(
-                    "CHA spatial partitions ({partitions}) exceed discovered CBo units ({}) for package {:?}",
-                    package.units.len(),
-                    package.scope
-                ));
-            }
-        }
-
-        Ok(())
+        self.phase.schedule(&HSX_CBO_EVENT_GROUPS, interval)
     }
 }
 
 impl HsxChaCollector {
     /// The CBo ids of each package that PMU configs can program.
     pub fn config_units(&self) -> BTreeMap<u16, BTreeSet<u16>> {
-        self.packages
-            .iter()
-            .map(|package| {
-                (
-                    package.scope.package_id as u16,
-                    package.units.iter().map(|unit| unit.id as u16).collect(),
-                )
-            })
-            .collect()
+        self.topology.units()
     }
 
     pub fn has_config(&self) -> bool {
@@ -574,44 +200,10 @@ impl HsxChaCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     ///
-    /// The default samples need no reset: they reset every CBo and program
-    /// every CBo they read in every slice.
+    /// The default samples need no reset: they reset and program every CBo
+    /// they read in every slice.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        let Some(config) = config else {
-            self.config = None;
-            return Ok(());
-        };
-
-        let program = &config.program;
-        if program.box_type != BoxType::Cha {
-            return Err(format!(
-                "CHA collector cannot run {} configs",
-                program.box_type.label()
-            ));
-        }
-        let host_units = self.config_units();
-        for group in &program.groups {
-            for (package, units) in &group.units {
-                let host = host_units.get(package).ok_or_else(|| {
-                    format!(
-                        "CHA config group {} runs in package {package}, which this host lacks",
-                        group.index
-                    )
-                })?;
-                if let Some(unit) = units.difference(host).next() {
-                    return Err(format!(
-                        "CHA config group {} runs on CBo {unit}, which package {package} lacks",
-                        group.index
-                    ));
-                }
-            }
-            cbo_config_filters(group)?;
-            for counter in &group.counters {
-                cbo_config_counter_index(counter.slot)?;
-            }
-        }
-
-        self.config = Some(CountAccumulator::new(config));
+        self.config = filtered::prepare_config(&self.topology, config, "CBo", BOXES, None)?;
         Ok(())
     }
 
@@ -622,48 +214,12 @@ impl HsxChaCollector {
         interval: Duration,
         cycle: u64,
     ) -> Result<UncoreCounts, String> {
-        let accumulator = self
-            .config
-            .as_mut()
-            .ok_or_else(|| "CHA collector has no PMU config to sample".to_string())?;
+        let accumulator = super::active_config(&mut self.config)?;
         if interval.is_zero() {
             return Err("Haswell/Broadwell CHA measure interval must be non-zero".to_string());
         }
-        let program = accumulator.config().program.clone();
-
-        for slice in cbo_config_schedule(&program, interval, cycle) {
-            let units = cbo_config_units(&self.packages, &program, &slice)?;
-            for unit in &units {
-                unit.cbo.write(&cbo_config_unit_writes(
-                    unit.cbo.id,
-                    &program.groups[unit.group],
-                )?)?;
-            }
-
-            let started_at = Instant::now();
-            for unit in &units {
-                unit.cbo.unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for unit in &units {
-                unit.cbo.freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let readings = units
-                .iter()
-                .map(|unit| unit.read(&program.groups[unit.group]))
-                .collect::<Result<Vec<_>, String>>()?;
-            add_cbo_config_slice(accumulator, &program, &slice, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        self.topology.sample(accumulator, interval, cycle).await
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HsxChaUnitReading {
-    counters: [u64; CHA_COUNTER_COUNT],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -682,73 +238,38 @@ impl HsxChaUnit {
     }
 
     fn program(self, group: HsxChaEventGroup) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-
-        msr.write(
-            cbo_filter0_offset(self.id),
-            u64::from(group.filter0.value()),
-        )?;
-        msr.write(
-            cbo_filter1_offset(self.id),
-            u64::from(group.filter1.value()),
-        )?;
-
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            msr.write(
-                cbo_control_offset(self.id, counter_index),
-                u64::from(counter_control(
-                    event.event,
-                    event.umask,
-                    event.thread_filter,
-                )),
-            )?;
-        }
-
-        Ok(())
-    }
-
-    fn read(self) -> Result<HsxChaUnitReading, String> {
-        Ok(HsxChaUnitReading {
-            counters: [
-                self.read_counter(0).map(hsx::mask_counter)?,
-                self.read_counter(1).map(hsx::mask_counter)?,
-                self.read_counter(2).map(hsx::mask_counter)?,
-                self.read_counter(3).map(hsx::mask_counter)?,
-            ],
-        })
+        let filters = ChaFilters {
+            filter0: u64::from(group.filter0.value()),
+            filter1: u64::from(group.filter1.value()),
+        };
+        let controls = group
+            .events
+            .map(|event| counter_control(event.event, event.umask, event.thread_filter));
+        uncore::write_msrs(self.cpu, msrs::event_writes(self.id, filters, controls))
     }
 
     fn unfreeze(self) -> Result<(), String> {
         self.write_unit_control(u64::from(pmon::UNIT_UNFREEZE))
     }
 
-    fn write(self, writes: &[(u64, u64)]) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for &(address, value) in writes {
-            msr.write(address, value)?;
-        }
-
-        Ok(())
-    }
-
     fn read_counter(self, counter_index: usize) -> Result<u64, String> {
-        Msr::open_readonly(self.cpu)?.read(cbo_counter_offset(self.id, counter_index))
+        Msr::open_readonly(self.cpu)?.read(msrs::counter_offset(self.id, counter_index))
     }
 
     fn write_unit_control(self, value: u64) -> Result<(), String> {
-        Msr::open(self.cpu)?.write(cbo_unit_control_offset(self.id), value)
+        Msr::open(self.cpu)?.write(msrs::unit_control_offset(self.id), value)
     }
 
     fn probe_writable(self) -> Result<(), String> {
         let msr = Msr::open(self.cpu)?;
 
         msr.write(
-            cbo_unit_control_offset(self.id),
+            msrs::unit_control_offset(self.id),
             u64::from(pmon::UNIT_FREEZE),
         )?;
-        msr.write(cbo_filter0_offset(self.id), 0)?;
-        msr.write(cbo_filter1_offset(self.id), 0)?;
-        msr.write(cbo_control_offset(self.id, 0), 0)?;
+        msr.write(msrs::filter0_offset(self.id), 0)?;
+        msr.write(msrs::filter1_offset(self.id), 0)?;
+        msr.write(msrs::control_offset(self.id, 0), 0)?;
         Ok(())
     }
 
@@ -993,59 +514,7 @@ impl HsxChaFilter1 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HsxChaEventKind {
-    Clockticks,
-    LlcLookup(ChaCacheState, ChaLookupOperation),
-    LlcVictim(ChaCacheState),
-    TransactionClockticks(HsxTransactionKind, HsxTorCounterKind),
-    TransactionInsert(HsxTransactionKind, HsxTorCounterKind),
-    TransactionOccupancy(HsxTransactionKind, HsxTorCounterKind),
-    Unused,
-}
-
-impl HsxChaEventKind {
-    const fn is_clockticks(self) -> bool {
-        matches!(self, Self::Clockticks | Self::TransactionClockticks(_, _))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HsxMeasurementKind {
-    Exported(ChaEventKind),
-    TransactionClockticks(HsxTransactionKind, HsxTorCounterKind),
-    TransactionInsert(HsxTransactionKind, HsxTorCounterKind),
-    TransactionOccupancy(HsxTransactionKind, HsxTorCounterKind),
-}
-
-impl HsxMeasurementKind {
-    const fn transaction_insert(
-        transaction: HsxTransactionKind,
-        counter_kind: HsxTorCounterKind,
-    ) -> Self {
-        Self::TransactionInsert(transaction, counter_kind)
-    }
-
-    const fn transaction_clockticks(
-        transaction: HsxTransactionKind,
-        counter_kind: HsxTorCounterKind,
-    ) -> Self {
-        Self::TransactionClockticks(transaction, counter_kind)
-    }
-
-    const fn transaction_occupancy(
-        transaction: HsxTransactionKind,
-        counter_kind: HsxTorCounterKind,
-    ) -> Self {
-        Self::TransactionOccupancy(transaction, counter_kind)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum HsxTorCounterKind {
-    Miss,
-    Total,
-}
+type HsxChaEventKind = cbo::EventKind<HsxTransactionKind>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HsxTransactionKind {
@@ -1076,354 +545,23 @@ impl HsxTransactionKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HsxChaMeasurement {
-    enabled: Duration,
-    represented_unit_count: u64,
-    running: Duration,
-    unit_scale: f64,
-}
+type HsxChaMeasurementSlice = MeasurementSlice<HsxChaEventGroup>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxChaMeasurementSlice {
-    duration: Duration,
-    groups: [Option<HsxChaEventGroup>; CHA_COUNTER_COUNT],
-    partition_offset: usize,
-    partition_width: usize,
-}
+type HsxChaMeasurementAccumulator = cbo::Measurements<HsxTransactionKind>;
 
-#[derive(Debug, Default)]
-struct HsxChaMeasurementAccumulator {
-    exported_measurements: BTreeMap<HsxUncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>>,
-    transaction_clockticks:
-        BTreeMap<(HsxUncoreScope, HsxTransactionKind, HsxTorCounterKind), ChaEventMeasurement>,
-    transaction_inserts:
-        BTreeMap<(HsxUncoreScope, HsxTransactionKind, HsxTorCounterKind), ChaEventMeasurement>,
-    transaction_occupancy:
-        BTreeMap<(HsxUncoreScope, HsxTransactionKind, HsxTorCounterKind), ChaEventMeasurement>,
-}
-
-impl HsxChaMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: HsxUncoreScope,
-        kind: HsxChaEventKind,
-        value: u64,
-        measurement: HsxChaMeasurement,
-    ) {
-        if kind == HsxChaEventKind::Unused {
-            return;
-        }
-
-        let scaled_value = if kind.is_clockticks() {
-            value
-        } else {
-            (value as f64 * measurement.unit_scale) as u64
-        };
-
-        let kind = match kind {
-            HsxChaEventKind::Clockticks => {
-                HsxMeasurementKind::Exported(ChaEventKind::EvictionClockticks)
-            }
-            HsxChaEventKind::LlcLookup(state, operation) => {
-                HsxMeasurementKind::Exported(ChaEventKind::LlcLookup(state, operation))
-            }
-            HsxChaEventKind::LlcVictim(state) => {
-                HsxMeasurementKind::Exported(ChaEventKind::LlcVictim(state))
-            }
-            HsxChaEventKind::TransactionClockticks(transaction, result) => {
-                HsxMeasurementKind::transaction_clockticks(transaction, result)
-            }
-            HsxChaEventKind::TransactionInsert(transaction, result) => {
-                HsxMeasurementKind::transaction_insert(transaction, result)
-            }
-            HsxChaEventKind::TransactionOccupancy(transaction, result) => {
-                HsxMeasurementKind::transaction_occupancy(transaction, result)
-            }
-            HsxChaEventKind::Unused => unreachable!(),
-        };
-
-        self.add_measurement(scope, kind, scaled_value, measurement);
-    }
-
-    fn into_measurements(
-        mut self,
-    ) -> BTreeMap<HsxUncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>> {
-        self.derive_ia_transaction_measurements();
-        self.export_transaction_measurements();
-
-        self.exported_measurements
-    }
-
-    fn derive_ia_transaction_measurements(&mut self) {
-        for counter_kind in [HsxTorCounterKind::Total, HsxTorCounterKind::Miss] {
-            derive_transaction_clockticks(
-                &mut self.transaction_clockticks,
-                HsxTransactionKind::TotalRfo,
-                HsxTransactionKind::IaRfo,
-                counter_kind,
-            );
-            derive_transaction_counts(
-                &mut self.transaction_inserts,
-                HsxTransactionKind::TotalRfo,
-                HsxTransactionKind::PciRfo,
-                HsxTransactionKind::IaRfo,
-                counter_kind,
-            );
-            derive_transaction_counts(
-                &mut self.transaction_occupancy,
-                HsxTransactionKind::TotalRfo,
-                HsxTransactionKind::PciRfo,
-                HsxTransactionKind::IaRfo,
-                counter_kind,
-            );
-            derive_transaction_clockticks(
-                &mut self.transaction_clockticks,
-                HsxTransactionKind::TotalItoM,
-                HsxTransactionKind::IaItoM,
-                counter_kind,
-            );
-            derive_transaction_counts(
-                &mut self.transaction_inserts,
-                HsxTransactionKind::TotalItoM,
-                HsxTransactionKind::PciItoM,
-                HsxTransactionKind::IaItoM,
-                counter_kind,
-            );
-            derive_transaction_counts(
-                &mut self.transaction_occupancy,
-                HsxTransactionKind::TotalItoM,
-                HsxTransactionKind::PciItoM,
-                HsxTransactionKind::IaItoM,
-                counter_kind,
-            );
-        }
-    }
-
-    fn export_transaction_measurements(&mut self) {
-        let mut transaction_scopes = Vec::new();
-
-        for &(scope, transaction, counter_kind) in self.transaction_inserts.keys() {
-            if counter_kind == HsxTorCounterKind::Total
-                && HSX_CBO_EXPORTED_TRANSACTIONS.contains(&transaction)
-            {
-                transaction_scopes.push((scope, transaction));
-            }
-        }
-
-        for (scope, transaction) in transaction_scopes {
-            let Some(total_clockticks) = self
-                .transaction_clockticks
-                .get(&(scope, transaction, HsxTorCounterKind::Total))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(miss_clockticks) = self
-                .transaction_clockticks
-                .get(&(scope, transaction, HsxTorCounterKind::Miss))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(total_inserts) = self
-                .transaction_inserts
-                .get(&(scope, transaction, HsxTorCounterKind::Total))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(miss_inserts) = self
-                .transaction_inserts
-                .get(&(scope, transaction, HsxTorCounterKind::Miss))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(total_occupancy) = self
-                .transaction_occupancy
-                .get(&(scope, transaction, HsxTorCounterKind::Total))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(miss_occupancy) = self
-                .transaction_occupancy
-                .get(&(scope, transaction, HsxTorCounterKind::Miss))
-                .copied()
-            else {
-                continue;
-            };
-
-            self.insert_transaction_measurements(
-                scope,
-                transaction,
-                ChaTransactionResult::Hit,
-                total_clockticks,
-                derived_measurement(total_inserts, miss_inserts),
-                derived_measurement(total_occupancy, miss_occupancy),
-            );
-            self.insert_transaction_measurements(
-                scope,
-                transaction,
-                ChaTransactionResult::Miss,
-                miss_clockticks,
-                miss_inserts,
-                miss_occupancy,
-            );
-        }
-    }
-
-    fn insert_transaction_measurements(
-        &mut self,
-        scope: HsxUncoreScope,
-        transaction: HsxTransactionKind,
-        result: ChaTransactionResult,
-        clockticks: ChaEventMeasurement,
-        inserts: ChaEventMeasurement,
-        occupancy: ChaEventMeasurement,
-    ) {
-        let scope_measurements = self.exported_measurements.entry(scope).or_default();
-
-        scope_measurements.insert(
-            ChaEventKind::TransactionClockticks(transaction.label(), result),
-            clockticks,
-        );
-        scope_measurements.insert(
-            ChaEventKind::TransactionInsert(transaction.label(), result),
-            inserts,
-        );
-        scope_measurements.insert(
-            ChaEventKind::TransactionOccupancy(transaction.label(), result),
-            occupancy,
-        );
-    }
-
-    fn add_measurement(
-        &mut self,
-        scope: HsxUncoreScope,
-        kind: HsxMeasurementKind,
-        value: u64,
-        measurement: HsxChaMeasurement,
-    ) {
-        let event_measurement = ChaEventMeasurement {
-            enabled: measurement.enabled,
-            represented_unit_count: measurement.represented_unit_count,
-            running: measurement.running,
-            value,
-        };
-
-        match kind {
-            HsxMeasurementKind::Exported(kind) => add_measurement(
-                self.exported_measurements
-                    .entry(scope)
-                    .or_default()
-                    .entry(kind),
-                event_measurement,
-            ),
-            HsxMeasurementKind::TransactionClockticks(transaction, counter_kind) => {
-                add_measurement(
-                    self.transaction_clockticks
-                        .entry((scope, transaction, counter_kind)),
-                    event_measurement,
-                )
-            }
-            HsxMeasurementKind::TransactionInsert(transaction, counter_kind) => add_measurement(
-                self.transaction_inserts
-                    .entry((scope, transaction, counter_kind)),
-                event_measurement,
-            ),
-            HsxMeasurementKind::TransactionOccupancy(transaction, counter_kind) => add_measurement(
-                self.transaction_occupancy
-                    .entry((scope, transaction, counter_kind)),
-                event_measurement,
-            ),
-        }
-    }
-}
-
-fn derive_transaction_clockticks(
-    measurements: &mut BTreeMap<
-        (HsxUncoreScope, HsxTransactionKind, HsxTorCounterKind),
-        ChaEventMeasurement,
-    >,
-    total_transaction: HsxTransactionKind,
-    derived_transaction: HsxTransactionKind,
-    counter_kind: HsxTorCounterKind,
-) {
-    let totals: Vec<_> = measurements
-        .iter()
-        .filter_map(|(&(scope, transaction, kind), &measurement)| {
-            if transaction == total_transaction && kind == counter_kind {
-                Some((scope, measurement))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for (scope, total) in totals {
-        measurements.insert((scope, derived_transaction, counter_kind), total);
-    }
-}
-
-fn derive_transaction_counts(
-    measurements: &mut BTreeMap<
-        (HsxUncoreScope, HsxTransactionKind, HsxTorCounterKind),
-        ChaEventMeasurement,
-    >,
-    total_transaction: HsxTransactionKind,
-    excluded_transaction: HsxTransactionKind,
-    derived_transaction: HsxTransactionKind,
-    counter_kind: HsxTorCounterKind,
-) {
-    let totals: Vec<_> = measurements
-        .iter()
-        .filter_map(|(&(scope, transaction, kind), &measurement)| {
-            if transaction == total_transaction && kind == counter_kind {
-                Some((scope, measurement))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for (scope, total) in totals {
-        let Some(excluded) = measurements
-            .get(&(scope, excluded_transaction, counter_kind))
-            .copied()
-        else {
-            continue;
-        };
-
-        measurements.insert(
-            (scope, derived_transaction, counter_kind),
-            derived_measurement(total, excluded),
-        );
-    }
-}
-
-fn add_measurement<K: Ord>(
-    entry: std::collections::btree_map::Entry<'_, K, ChaEventMeasurement>,
-    measurement: ChaEventMeasurement,
-) {
-    entry
-        .and_modify(|event_measurement| {
-            event_measurement.running += measurement.running;
-            event_measurement.represented_unit_count = measurement.represented_unit_count;
-            event_measurement.value += measurement.value;
-        })
-        .or_insert(measurement);
-}
-
-#[derive(Debug)]
-struct HsxTransactionScopeMetrics {
-    results: Vec<ChaTransactionResultMetrics>,
-    totals: Vec<ChaTransactionMetrics>,
+fn export_measurements(
+    measurements: HsxChaMeasurementAccumulator,
+) -> BTreeMap<HsxUncoreScope, ScopeMeasurements> {
+    use HsxTransactionKind::*;
+    measurements.export(
+        &HSX_CBO_EXPORTED_TRANSACTIONS,
+        HsxTransactionKind::label,
+        |transaction| match transaction {
+            IaRfo => (TotalRfo, Some(PciRfo)),
+            IaItoM => (TotalItoM, Some(PciItoM)),
+            other => (other, None),
+        },
+    )
 }
 
 fn discover_packages(model: IntelServerCpuModel) -> Result<Vec<HsxChaPackage>, String> {
@@ -1473,23 +611,13 @@ fn discover_units(cpu: u32) -> Result<Vec<HsxChaUnit>, String> {
     let mut units = Vec::new();
 
     for id in hsx_cbo_unit_ids()? {
-        if msr.read(cbo_unit_control_offset(id)).is_ok()
-            && msr.read(cbo_counter_offset(id, 0)).is_ok()
-            && msr.read(cbo_control_offset(id, 0)).is_ok()
-            && msr.read(cbo_filter0_offset(id)).is_ok()
-            && msr.read(cbo_filter1_offset(id)).is_ok()
+        if msr.read(msrs::unit_control_offset(id)).is_ok()
+            && msr.read(msrs::counter_offset(id, 0)).is_ok()
+            && msr.read(msrs::control_offset(id, 0)).is_ok()
+            && msr.read(msrs::filter0_offset(id)).is_ok()
+            && msr.read(msrs::filter1_offset(id)).is_ok()
         {
-            let unit = HsxChaUnit { cpu, id };
-            if let Err(error) = unit.probe_writable() {
-                eprintln!("ocellus: skipping Haswell/Broadwell CBo {id} on CPU {cpu}: {error}");
-                continue;
-            }
-            if let Err(error) = probe_unit_groups(unit) {
-                eprintln!("ocellus: skipping Haswell/Broadwell CBo {id} on CPU {cpu}: {error}");
-                continue;
-            }
-
-            units.push(unit);
+            units.push(HsxChaUnit { cpu, id });
         }
     }
 
@@ -1514,117 +642,9 @@ fn hsx_cbo_unit_ids() -> Result<Vec<usize>, String> {
     }
 }
 
-fn program_packages(
-    packages: &[HsxChaPackage],
-    slice: HsxChaMeasurementSlice,
-) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze_and_reset()?;
-        }
-    }
-
-    for package in packages {
-        for (unit_index, unit) in package.units.iter().enumerate() {
-            let partition = cha_partition(unit_index, slice, package.units.len());
-            if let Some(group) = slice.groups[partition] {
-                unit.program(group)?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
 fn probe_unit_groups(unit: HsxChaUnit) -> Result<(), String> {
     for group in HSX_CBO_EVENT_GROUPS {
         unit.probe_group(group)?;
-    }
-
-    Ok(())
-}
-
-fn read_packages(
-    packages: &[HsxChaPackage],
-    enabled: Duration,
-    running: Duration,
-    slice: HsxChaMeasurementSlice,
-    measurements: &mut HsxChaMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        let mut partition_counters = [[0_u64; CHA_COUNTER_COUNT]; CHA_COUNTER_COUNT];
-        let mut partition_unit_counts = [0_u64; CHA_COUNTER_COUNT];
-
-        for (unit_index, unit) in package.units.iter().enumerate() {
-            let partition = cha_partition(unit_index, slice, package.units.len());
-            if slice.groups[partition].is_none() {
-                continue;
-            }
-
-            let reading = unit.read()?;
-            partition_unit_counts[partition] += 1;
-
-            for (counter, value) in partition_counters[partition]
-                .iter_mut()
-                .zip(reading.counters)
-            {
-                *counter += value;
-            }
-        }
-
-        for (partition, group) in slice.groups.into_iter().enumerate() {
-            let Some(group) = group else {
-                continue;
-            };
-
-            let unit_count = partition_unit_counts[partition];
-            if unit_count == 0 {
-                continue;
-            }
-
-            let unit_scale = package.units.len() as f64 / unit_count as f64;
-
-            for (counter_index, counter) in partition_counters[partition].into_iter().enumerate() {
-                let event = group.events[counter_index];
-                let value = if event.kind.is_clockticks() {
-                    counter / unit_count
-                } else {
-                    counter
-                };
-
-                measurements.add(
-                    package.scope,
-                    event.kind,
-                    value,
-                    HsxChaMeasurement {
-                        enabled,
-                        represented_unit_count: package.units.len() as u64,
-                        running,
-                        unit_scale,
-                    },
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn freeze_packages(packages: &[HsxChaPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze()?;
-        }
-    }
-
-    Ok(())
-}
-
-fn unfreeze_packages(packages: &[HsxChaPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.unfreeze()?;
-        }
     }
 
     Ok(())
@@ -1638,406 +658,46 @@ fn probe_writable_msrs(packages: &[HsxChaPackage]) -> Result<(), String> {
     Ok(())
 }
 
-fn derived_measurement(
-    total: ChaEventMeasurement,
-    excluded: ChaEventMeasurement,
-) -> ChaEventMeasurement {
-    ChaEventMeasurement {
-        running: total.running.max(excluded.running),
-        value: total.value.saturating_sub(excluded.value),
-        ..total
-    }
-}
+impl ConfigBox for HsxChaUnit {
+    const WIDTH: u32 = hsx::COUNTER_WIDTH;
 
-fn hsx_llc_lookup_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-) -> Result<Vec<ChaLlcLookupMetrics>, String> {
-    let mut metrics = Vec::new();
-
-    for state in HSX_LLC_LOOKUP_STATES {
-        for operation in [
-            ChaLookupOperation::Read,
-            ChaLookupOperation::Write,
-            ChaLookupOperation::RemoteSnoop,
-            ChaLookupOperation::Any,
-        ] {
-            metrics.push(ChaLlcLookupMetrics {
-                bytes_per_second: bytes_per_second(required_measurement(
-                    measurements,
-                    ChaEventKind::LlcLookup(state, operation),
-                )?),
-                operation,
-                scope,
-                state,
-            });
-        }
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        uncore::write_msrs(self.cpu, msrs::config_writes(self.id, group, BOXES)?)
     }
 
-    Ok(metrics)
-}
-
-fn hsx_transaction_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-) -> Result<HsxTransactionScopeMetrics, String> {
-    let mut results = Vec::new();
-    let mut totals = Vec::new();
-
-    for transaction in HSX_CBO_EXPORTED_TRANSACTIONS {
-        let hit = hsx_transaction_result_metrics(
-            scope,
-            measurements,
-            transaction,
-            ChaTransactionResult::Hit,
-        )?;
-        let miss = hsx_transaction_result_metrics(
-            scope,
-            measurements,
-            transaction,
-            ChaTransactionResult::Miss,
-        )?;
-        let hit_inserts = required_measurement(
-            measurements,
-            ChaEventKind::TransactionInsert(transaction.label(), ChaTransactionResult::Hit),
-        )?;
-        let miss_inserts = required_measurement(
-            measurements,
-            ChaEventKind::TransactionInsert(transaction.label(), ChaTransactionResult::Miss),
-        )?;
-        let hit_insert_count = scale_measurement_value(hit_inserts) as f64;
-        let miss_insert_count = scale_measurement_value(miss_inserts) as f64;
-        let total_insert_count = hit_insert_count + miss_insert_count;
-
-        totals.push(ChaTransactionMetrics {
-            bandwidth_bytes_per_second: hit.bandwidth_bytes_per_second
-                + miss.bandwidth_bytes_per_second,
-            hit_rate: ratio(hit_insert_count as u64, total_insert_count as u64),
-            latency_seconds: if total_insert_count == 0.0 {
-                0.0
-            } else {
-                ((hit.latency_seconds * hit_insert_count)
-                    + (miss.latency_seconds * miss_insert_count))
-                    / total_insert_count
-            },
-            scope,
-            transaction: transaction.label(),
-        });
-        results.push(hit);
-        results.push(miss);
+    fn freeze_box(&self) -> Result<(), String> {
+        self.freeze()
     }
 
-    Ok(HsxTransactionScopeMetrics { results, totals })
-}
-
-fn hsx_transaction_result_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    transaction: HsxTransactionKind,
-    result: ChaTransactionResult,
-) -> Result<ChaTransactionResultMetrics, String> {
-    let clockticks = required_measurement(
-        measurements,
-        ChaEventKind::TransactionClockticks(transaction.label(), result),
-    )?;
-    let inserts = required_measurement(
-        measurements,
-        ChaEventKind::TransactionInsert(transaction.label(), result),
-    )?;
-    let occupancy = required_measurement(
-        measurements,
-        ChaEventKind::TransactionOccupancy(transaction.label(), result),
-    )?;
-    let clocktick_count = scale_measurement_value(clockticks);
-    let insert_count = scale_measurement_value(inserts);
-    let occupancy_count = scale_measurement_value(occupancy);
-
-    Ok(ChaTransactionResultMetrics {
-        bandwidth_bytes_per_second: bytes_per_second(inserts),
-        inserts_per_second: hsx::events_per_second(insert_count, inserts.enabled),
-        latency_seconds: queue_residency_seconds(
-            occupancy_count,
-            insert_count,
-            clocktick_count,
-            clockticks.enabled,
-        ),
-        occupancy_entries: ratio(occupancy_count, clocktick_count),
-        result,
-        scope,
-        transaction: transaction.label(),
-    })
-}
-
-fn counter_control(event: u8, umask: u8, thread_filter: bool) -> u32 {
-    pmon::counter_control(event, umask, true) | if thread_filter { CBO_TID_ENABLE_BIT } else { 0 }
-}
-
-pub(crate) const fn hsx_llc_lookup_state_bits(state: ChaCacheState) -> u16 {
-    match state {
-        ChaCacheState::I => 0x01,
-        ChaCacheState::S => 0x02,
-        ChaCacheState::E => 0x04,
-        ChaCacheState::M => 0x08,
-        ChaCacheState::F => 0x10,
-        ChaCacheState::All | ChaCacheState::SfE | ChaCacheState::SfH | ChaCacheState::SfS => 0x00,
-    }
-}
-
-fn cbo_control_offset(cbo_id: usize, counter_index: usize) -> u64 {
-    cbo_unit_offset(CBO_CONTROL_BASE, cbo_id) + counter_index as u64
-}
-
-fn cbo_counter_offset(cbo_id: usize, counter_index: usize) -> u64 {
-    cbo_unit_offset(CBO_COUNTER_BASE, cbo_id) + counter_index as u64
-}
-
-fn cbo_filter0_offset(cbo_id: usize) -> u64 {
-    cbo_unit_offset(CBO_FILTER0_BASE, cbo_id)
-}
-
-fn cbo_filter1_offset(cbo_id: usize) -> u64 {
-    cbo_unit_offset(CBO_FILTER1_BASE, cbo_id)
-}
-
-fn cbo_unit_control_offset(cbo_id: usize) -> u64 {
-    cbo_unit_offset(CBO_UNIT_CONTROL_BASE, cbo_id)
-}
-
-fn cbo_unit_offset(base: u64, cbo_id: usize) -> u64 {
-    base + CBO_UNIT_STRIDE * cbo_id as u64
-}
-
-fn cha_partition(unit_index: usize, slice: HsxChaMeasurementSlice, unit_count: usize) -> usize {
-    let rotated_unit_index = (unit_index + slice.partition_offset) % unit_count;
-    rotated_unit_index * slice.partition_width / unit_count
-}
-
-fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos =
-        crate::metrics::common::DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-fn to_skx_scope(scope: HsxUncoreScope) -> UncoreScope {
-    UncoreScope {
-        die_group_id: None,
-        die_id: None,
-        package_id: scope.package_id,
-    }
-}
-
-/// Config groups that count at the same time.
-#[derive(Clone, Debug, PartialEq)]
-struct CboConfigSlice {
-    duration: Duration,
-    /// Positions in the config's groups.
-    groups: Vec<usize>,
-}
-
-/// A CBo a config slice programs, with the position of its group.
-#[derive(Clone, Copy, Debug)]
-struct CboConfigUnit {
-    package: u16,
-    cbo: HsxChaUnit,
-    group: usize,
-}
-
-impl CboConfigUnit {
-    fn read(self, group: &ProgrammedGroup) -> Result<CboConfigReading, String> {
-        let msr = Msr::open_readonly(self.cbo.cpu)?;
-        let counters = group
-            .counters
-            .iter()
-            .map(|counter| {
-                let index = cbo_config_counter_index(counter.slot)?;
-                Ok((
-                    counter.slot,
-                    msr.read(cbo_counter_offset(self.cbo.id, index))?,
-                ))
-            })
-            .collect::<Result<_, String>>()?;
-
-        Ok(CboConfigReading {
-            package: self.package,
-            unit: self.cbo.id as u16,
-            group: group.index,
-            counters,
-        })
-    }
-}
-
-/// The raw values of a CBo's programmed counters after a config slice.
-#[derive(Clone, Debug, PartialEq)]
-struct CboConfigReading {
-    package: u16,
-    unit: u16,
-    group: u8,
-    counters: Vec<(CounterSlot, u64)>,
-}
-
-fn cbo_config_counter_index(slot: CounterSlot) -> Result<usize, String> {
-    match slot {
-        CounterSlot::General(index) if usize::from(index) < CHA_COUNTER_COUNT => {
-            Ok(usize::from(index))
-        }
-        _ => Err(format!(
-            "Haswell/Broadwell CBos have no counter slot {}",
-            slot.label()
-        )),
-    }
-}
-
-fn cbo_config_filters(group: &ProgrammedGroup) -> Result<ChaFilters, String> {
-    group
-        .filters
-        .ok_or_else(|| format!("CHA config group {} has no filters", group.index))
-}
-
-/// Fixed and spatial groups count for the whole interval. Temporal groups
-/// take turns, one slice each per round, in index order from the group
-/// `temporal_first_group` gives for `cycle`, wrapping around.
-fn cbo_config_schedule(
-    program: &ProgrammedBoxType,
-    interval: Duration,
-    cycle: u64,
-) -> Vec<CboConfigSlice> {
-    let group_count = program.groups.len();
-
-    match program.grouping {
-        Grouping::Fixed | Grouping::Spatial => vec![CboConfigSlice {
-            duration: interval,
-            groups: (0..group_count).collect(),
-        }],
-        Grouping::Temporal => {
-            let round_count = measurement_round_count(interval, group_count);
-            let duration = interval.div_f64((round_count * group_count) as f64);
-            let start = temporal_first_group(program.temporal_start, cycle, group_count);
-
-            (0..round_count)
-                .flat_map(|_| 0..group_count)
-                .map(|position| CboConfigSlice {
-                    duration,
-                    groups: vec![(start + position) % group_count],
-                })
-                .collect()
-        }
-    }
-}
-
-/// The CBos the groups of `slice` run on. Other CBos stay untouched.
-fn cbo_config_units(
-    packages: &[HsxChaPackage],
-    program: &ProgrammedBoxType,
-    slice: &CboConfigSlice,
-) -> Result<Vec<CboConfigUnit>, String> {
-    let mut units = Vec::new();
-
-    for &group in &slice.groups {
-        for (&package_id, unit_ids) in &program.groups[group].units {
-            let package = packages
-                .iter()
-                .find(|package| package.scope.package_id as u16 == package_id)
-                .ok_or_else(|| format!("CBo package {package_id} does not exist"))?;
-            for &unit_id in unit_ids {
-                let cbo = package
-                    .units
-                    .iter()
-                    .find(|unit| unit.id == usize::from(unit_id))
-                    .copied()
-                    .ok_or_else(|| {
-                        format!("CBo {unit_id} does not exist in package {package_id}")
-                    })?;
-                units.push(CboConfigUnit {
-                    package: package_id,
-                    cbo,
-                    group,
-                });
-            }
-        }
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.unfreeze()
     }
 
-    Ok(units)
-}
-
-/// The MSR writes, as (address, value), that program `group` on CBo `cbo_id`:
-/// freeze and reset the unit, then set its filters and its counter controls
-/// with the reset bit. Unused counters get 0.
-fn cbo_config_unit_writes(
-    cbo_id: usize,
-    group: &ProgrammedGroup,
-) -> Result<Vec<(u64, u64)>, String> {
-    let filters = cbo_config_filters(group)?;
-    let mut controls = [0_u64; CHA_COUNTER_COUNT];
-    for counter in &group.counters {
-        controls[cbo_config_counter_index(counter.slot)?] =
-            counter.control | u64::from(pmon::COUNTER_RESET);
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        self.read_counter(filtered::counter_index(slot, BOXES)?)
     }
-
-    let mut writes = vec![
-        (
-            cbo_unit_control_offset(cbo_id),
-            u64::from(pmon::UNIT_FREEZE_AND_RESET),
-        ),
-        (cbo_filter0_offset(cbo_id), filters.filter0),
-        (cbo_filter1_offset(cbo_id), filters.filter1),
-    ];
-    writes.extend(
-        controls
-            .into_iter()
-            .enumerate()
-            .map(|(index, control)| (cbo_control_offset(cbo_id, index), control)),
-    );
-
-    Ok(writes)
-}
-
-/// Adds the readings of one slice, masked to the counter width, and gives
-/// each group of the slice `running` in every package it runs in.
-fn add_cbo_config_slice(
-    accumulator: &mut CountAccumulator,
-    program: &ProgrammedBoxType,
-    slice: &CboConfigSlice,
-    readings: &[CboConfigReading],
-    running: Duration,
-) -> Result<(), String> {
-    for &group in &slice.groups {
-        let group = &program.groups[group];
-        for &package in group.units.keys() {
-            accumulator.add_running(package, group.index, running)?;
-        }
-    }
-    for reading in readings {
-        for &(slot, value) in &reading.counters {
-            accumulator.add_count(
-                reading.package,
-                reading.unit,
-                reading.group,
-                slot,
-                hsx::mask_counter(value),
-            )?;
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metrics::ConfigurableCollector;
+    use crate::metrics::cha::{
+        ChaEventKind, ChaEventMeasurement, ChaTransactionResult, transaction_metrics,
+    };
+    use crate::metrics::uncore::config::{
+        ConfigSlice, UnitReading, config_schedule, config_targets, fold_timed_readings,
+    };
+    use crate::metrics::uncore::skx::{UncoreScope, mask_counter};
     use crate::pmu_config::types::{
-        Aggregate, CountUnit, EventLabels, ProgrammedCounter, TemporalStart,
+        Aggregate, BoxType, CountUnit, EventLabels, Grouping, ProgrammedBoxType, ProgrammedCounter,
+        TemporalStart,
     };
 
     #[test]
     fn computes_hsx_cha_metrics() {
         let scope = HsxUncoreScope { package_id: 0 };
-        let metrics =
-            HsxChaMetrics::from_measurements(BTreeMap::from([(scope, test_measurements())]))
-                .unwrap();
+        let metrics = from_measurements(BTreeMap::from([(scope, test_measurements())])).unwrap();
 
         assert_eq!(metrics.scopes[0].frequency_hz, 10_000.0);
         assert_eq!(metrics.llc_lookups.len(), 20);
@@ -2057,14 +717,98 @@ mod tests {
     }
 
     #[test]
+    fn exports_cbo_clocks_as_means_and_transactions_as_sums() {
+        let scope = HsxUncoreScope { package_id: 2 };
+        let mut measurements = HsxChaMeasurementAccumulator::default();
+        for (index, group) in HSX_CBO_EVENT_GROUPS.into_iter().enumerate() {
+            let mut partition = crate::metrics::cha::sampling::Partition::new(scope, group, 2);
+            // First transaction counts totals and misses in consecutive groups.
+            let counts = match index {
+                0 => [8, 0, 0, 0],
+                6 => [12, 4, 8, 0],
+                7 => [4, 1, 8, 0],
+                _ => [0; 4],
+            };
+            partition.add(counts, Duration::from_secs(1));
+            partition.add(counts.map(|count| count * 2), Duration::from_secs(2));
+            measurements.add_partition(&partition, group.events.map(|event| event.kind));
+        }
+        let sample = from_measurements(export_measurements(measurements)).unwrap();
+        assert_eq!(sample.scopes[0].frequency_hz, 8.0);
+        assert_eq!(sample.transactions[0].hit_rate, 0.75);
+        assert_eq!(sample.transaction_results[0].inserts_per_second, 6.0);
+        assert_eq!(sample.transaction_results[0].occupancy_entries, 2.0);
+        let mut registry = Registry::default();
+        HsxChaPrometheusMetrics::register(&mut registry).update(sample);
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        assert!(
+            text.contains("Haswell/Broadwell CBo LLC victims per second by state (M, E, S or F)")
+        );
+        assert!(text.contains("across represented CBos"));
+        assert!(text.contains(r#"ocellus_cha_transaction_bandwidth_bytes_per_second{die="unknown",die_group="unknown",package="2",transaction="io_pcirdcur"} 512.0"#));
+        assert!(!text.contains("ocellus_cha_request_queue_occupancy_entries"));
+    }
+
+    #[test]
+    fn subtracts_pcie_and_misses_on_matching_time_bases_without_truncation() {
+        use HsxTorCounterKind::{Miss, Total};
+        use HsxTransactionKind::{IaRfo, PciRfo, TotalRfo};
+        let scope = HsxUncoreScope { package_id: 0 };
+        let mut measurements = HsxChaMeasurementAccumulator::default();
+        for (transaction, kind, ms, inserts, occupancy) in [
+            (TotalRfo, Total, 2, 2, 4),
+            (PciRfo, Total, 4, 1, 2),
+            (TotalRfo, Miss, 2, 1, 2),
+            (PciRfo, Miss, 8, 1, 2),
+        ] {
+            let measurement = |value: u64| ChaEventMeasurement {
+                represented_unit_count: 1,
+                running_seconds: Duration::from_millis(ms).as_secs_f64(),
+                value: value as f64,
+            };
+            measurements.add(
+                scope,
+                HsxChaEventKind::TransactionInsert(transaction, kind),
+                measurement(inserts),
+            );
+            measurements.add(
+                scope,
+                HsxChaEventKind::TransactionOccupancy(transaction, kind),
+                measurement(occupancy),
+            );
+            measurements.add(
+                scope,
+                HsxChaEventKind::TransactionClockticks(transaction, kind),
+                measurement(ms),
+            );
+        }
+        let exported = export_measurements(measurements);
+        let metrics = transaction_metrics(
+            UncoreScope::from(scope),
+            &exported[&scope],
+            [IaRfo.label()],
+            None,
+        )
+        .unwrap();
+        // (1000 - 250) inserts/s in total and (500 - 125) misses/s.
+        assert_eq!(metrics.totals[0].hit_rate, 0.5);
+        assert_eq!(metrics.totals[0].bandwidth_bytes_per_second, 48_000.0);
+        assert_eq!(metrics.totals[0].latency_seconds, 0.002);
+        for result in metrics.results {
+            assert_eq!(result.inserts_per_second, 375.0);
+            assert_eq!(result.occupancy_entries, 0.75);
+        }
+    }
+
+    #[test]
     fn derives_ia_transactions_from_total_and_pcie_transactions() {
         let scope = HsxUncoreScope { package_id: 0 };
-        let mut measurements = HsxChaMeasurementAccumulator::new();
-        let measurement = HsxChaMeasurement {
-            enabled: Duration::from_millis(100),
+        let mut measurements = HsxChaMeasurementAccumulator::default();
+        let measurement = |value: u64| ChaEventMeasurement {
             represented_unit_count: 1,
-            running: Duration::from_millis(100),
-            unit_scale: 1.0,
+            running_seconds: 0.1,
+            value: value as f64,
         };
 
         for (transaction, total_insert, miss_insert, total_occupancy, miss_occupancy) in [
@@ -2076,42 +820,36 @@ mod tests {
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionInsert(transaction, HsxTorCounterKind::Total),
-                total_insert,
-                measurement,
+                measurement(total_insert),
             );
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionInsert(transaction, HsxTorCounterKind::Miss),
-                miss_insert,
-                measurement,
+                measurement(miss_insert),
             );
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionOccupancy(transaction, HsxTorCounterKind::Total),
-                total_occupancy,
-                measurement,
+                measurement(total_occupancy),
             );
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionOccupancy(transaction, HsxTorCounterKind::Miss),
-                miss_occupancy,
-                measurement,
+                measurement(miss_occupancy),
             );
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionClockticks(transaction, HsxTorCounterKind::Total),
-                1_000,
-                measurement,
+                measurement(1_000),
             );
             measurements.add(
                 scope,
                 HsxChaEventKind::TransactionClockticks(transaction, HsxTorCounterKind::Miss),
-                1_000,
-                measurement,
+                measurement(1_000),
             );
         }
 
-        let measurements = measurements.into_measurements().remove(&scope).unwrap();
+        let measurements = export_measurements(measurements).remove(&scope).unwrap();
 
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2119,7 +857,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            250
+            250.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2127,7 +865,7 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            500
+            500.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2135,7 +873,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            500
+            500.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2143,7 +881,7 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            500
+            500.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2151,7 +889,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            500
+            500.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2159,7 +897,7 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            1_000
+            1_000.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2167,7 +905,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            800
+            800.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2175,32 +913,29 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            1_500
+            1_500.0
         );
     }
 
     #[test]
     fn derives_hsx_hits_from_total_minus_miss() {
         let scope = HsxUncoreScope { package_id: 0 };
-        let mut measurements = HsxChaMeasurementAccumulator::new();
-        let measurement = HsxChaMeasurement {
-            enabled: Duration::from_millis(100),
+        let mut measurements = HsxChaMeasurementAccumulator::default();
+        let measurement = |value: u64| ChaEventMeasurement {
             represented_unit_count: 1,
-            running: Duration::from_millis(100),
-            unit_scale: 1.0,
+            running_seconds: 0.1,
+            value: value as f64,
         };
 
         measurements.add(
             scope,
             HsxChaEventKind::TransactionInsert(HsxTransactionKind::IaCrd, HsxTorCounterKind::Total),
-            1_000,
-            measurement,
+            measurement(1_000),
         );
         measurements.add(
             scope,
             HsxChaEventKind::TransactionInsert(HsxTransactionKind::IaCrd, HsxTorCounterKind::Miss),
-            250,
-            measurement,
+            measurement(250),
         );
         measurements.add(
             scope,
@@ -2208,8 +943,7 @@ mod tests {
                 HsxTransactionKind::IaCrd,
                 HsxTorCounterKind::Total,
             ),
-            2_000,
-            measurement,
+            measurement(2_000),
         );
         measurements.add(
             scope,
@@ -2217,8 +951,7 @@ mod tests {
                 HsxTransactionKind::IaCrd,
                 HsxTorCounterKind::Miss,
             ),
-            700,
-            measurement,
+            measurement(700),
         );
         measurements.add(
             scope,
@@ -2226,8 +959,7 @@ mod tests {
                 HsxTransactionKind::IaCrd,
                 HsxTorCounterKind::Total,
             ),
-            1_000,
-            measurement,
+            measurement(1_000),
         );
         measurements.add(
             scope,
@@ -2235,11 +967,10 @@ mod tests {
                 HsxTransactionKind::IaCrd,
                 HsxTorCounterKind::Miss,
             ),
-            1_000,
-            measurement,
+            measurement(1_000),
         );
 
-        let measurements = measurements.into_measurements().remove(&scope).unwrap();
+        let measurements = export_measurements(measurements).remove(&scope).unwrap();
 
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2247,7 +978,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            750
+            750.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionInsert(
@@ -2255,7 +986,7 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            250
+            250.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2263,7 +994,7 @@ mod tests {
                 ChaTransactionResult::Hit,
             )]
                 .value,
-            1_300
+            1_300.0
         );
         assert_eq!(
             measurements[&ChaEventKind::TransactionOccupancy(
@@ -2271,7 +1002,7 @@ mod tests {
                 ChaTransactionResult::Miss,
             )]
                 .value,
-            700
+            700.0
         );
     }
 
@@ -2288,15 +1019,15 @@ mod tests {
 
     #[test]
     fn uses_hsx_cbo_address_map() {
-        assert_eq!(cbo_unit_control_offset(0), 0x0e00);
-        assert_eq!(cbo_control_offset(0, 0), 0x0e01);
-        assert_eq!(cbo_filter0_offset(0), 0x0e05);
-        assert_eq!(cbo_filter1_offset(0), 0x0e06);
-        assert_eq!(cbo_counter_offset(0, 0), 0x0e08);
+        assert_eq!(msrs::unit_control_offset(0), 0x0e00);
+        assert_eq!(msrs::control_offset(0, 0), 0x0e01);
+        assert_eq!(msrs::filter0_offset(0), 0x0e05);
+        assert_eq!(msrs::filter1_offset(0), 0x0e06);
+        assert_eq!(msrs::counter_offset(0, 0), 0x0e08);
 
-        assert_eq!(cbo_unit_control_offset(23), 0x0f70);
-        assert_eq!(cbo_control_offset(23, 3), 0x0f74);
-        assert_eq!(cbo_counter_offset(23, 3), 0x0f7b);
+        assert_eq!(msrs::unit_control_offset(23), 0x0f70);
+        assert_eq!(msrs::control_offset(23, 3), 0x0f74);
+        assert_eq!(msrs::counter_offset(23, 3), 0x0f7b);
     }
 
     #[test]
@@ -2542,7 +1273,7 @@ mod tests {
     fn rotates_starting_event_group() {
         let mut collector = test_collector();
 
-        collector.rotate_group();
+        collector.phase.advance(HSX_CBO_EVENT_GROUPS.len(), 1);
         assert_eq!(
             collector.schedule(Duration::from_millis(100))[0].groups[0],
             Some(HSX_CBO_EVENT_GROUPS[1])
@@ -2561,7 +1292,7 @@ mod tests {
         });
 
         assert_eq!(
-            cbo_config_unit_writes(5, &group).unwrap(),
+            msrs::config_writes(5, &group, BOXES).unwrap(),
             vec![
                 (0x0e50, 0x3_0103),
                 (0x0e55, 0x3e),
@@ -2584,7 +1315,7 @@ mod tests {
         });
 
         assert_eq!(
-            cbo_config_unit_writes(5, &group).unwrap(),
+            msrs::config_writes(5, &group, BOXES).unwrap(),
             vec![
                 (0x0e50, 0x3_0103),
                 (0x0e55, 0x02_0000),
@@ -2599,7 +1330,7 @@ mod tests {
 
     #[test]
     fn schedules_config_slices_by_grouping() {
-        let slice = |milliseconds, groups: &[usize]| CboConfigSlice {
+        let slice = |milliseconds, groups: &[usize]| ConfigSlice {
             duration: Duration::from_millis(milliseconds),
             groups: groups.to_vec(),
         };
@@ -2626,19 +1357,19 @@ mod tests {
         );
 
         assert_eq!(
-            cbo_config_schedule(&fixed, Duration::from_secs(1), 0),
+            config_schedule(&fixed, Duration::from_secs(1), 0),
             vec![slice(1_000, &[0])]
         );
         assert_eq!(
-            cbo_config_schedule(&spatial, Duration::from_secs(1), 0),
+            config_schedule(&spatial, Duration::from_secs(1), 0),
             vec![slice(1_000, &[0, 1, 2])]
         );
         assert_eq!(
-            cbo_config_schedule(&temporal, Duration::from_millis(300), 0),
+            config_schedule(&temporal, Duration::from_millis(300), 0),
             vec![slice(100, &[0]), slice(100, &[1]), slice(100, &[2])]
         );
         assert_eq!(
-            cbo_config_schedule(&temporal, Duration::from_millis(600), 0),
+            config_schedule(&temporal, Duration::from_millis(600), 0),
             vec![
                 slice(100, &[0]),
                 slice(100, &[1]),
@@ -2655,7 +1386,7 @@ mod tests {
         interval: Duration,
         cycle: u64,
     ) -> Vec<crate::metrics::testing::ScheduledSlice> {
-        cbo_config_schedule(program, interval, cycle)
+        config_schedule(program, interval, cycle)
             .into_iter()
             .map(|slice| (slice.duration, slice.groups))
             .collect()
@@ -2683,6 +1414,7 @@ mod tests {
                 (0..6).map(|id| HsxChaUnit { cpu: 30, id }).collect(),
             ),
         ];
+        let collector = HsxChaCollector::from_packages(packages, |_| Ok(())).unwrap();
         let mut program = config_program(
             Grouping::Spatial,
             Aggregate::Sum,
@@ -2690,14 +1422,16 @@ mod tests {
         );
         program.groups[1].units.insert(1, BTreeSet::from([4]));
         let units = |groups: &[usize]| {
-            let slice = CboConfigSlice {
+            let slice = ConfigSlice {
                 duration: Duration::from_secs(1),
                 groups: groups.to_vec(),
             };
-            cbo_config_units(&packages, &program, &slice)
-                .unwrap()
+            config_targets(&program, &slice)
                 .into_iter()
-                .map(|unit| (unit.package, unit.cbo.cpu, unit.cbo.id, unit.group))
+                .map(|target| {
+                    let unit = collector.topology.get(target.package, target.unit).unwrap();
+                    (target.package, unit.cpu, unit.id, target.group.index)
+                })
                 .collect::<Vec<_>>()
         };
 
@@ -2720,25 +1454,32 @@ mod tests {
                 ],
             );
             let mut accumulator = CountAccumulator::new(test_config(program.clone()));
-            let slice = CboConfigSlice {
-                duration: Duration::from_millis(100),
-                groups: vec![0, 1],
-            };
+            let times = [50, 150, 100].map(Duration::from_millis);
             let readings = [
                 config_reading(1, 0, &[(0, 10), (2, (1 << 48) | 7)]),
                 config_reading(2, 0, &[(0, 5), (2, 1)]),
                 config_reading(4, 1, &[(1, 3)]),
             ];
             let mut counts = Vec::new();
-            for _ in 0..2 {
-                add_cbo_config_slice(
-                    &mut accumulator,
-                    &program,
-                    &slice,
-                    &readings,
-                    Duration::from_millis(100),
-                )
+            for rounds in 1..=2 {
+                fold_timed_readings(&mut accumulator, &readings, &times, |raw| {
+                    mask_counter(raw, HsxChaUnit::WIDTH)
+                })
                 .unwrap();
+                let snapshot = accumulator.counts();
+                if aggregate == Aggregate::Box {
+                    let seconds = snapshot
+                        .unit_running
+                        .iter()
+                        .map(|time| time.seconds)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        seconds,
+                        times.map(|time| time.as_secs_f64() * rounds as f64)
+                    );
+                } else {
+                    assert!(snapshot.unit_running.is_empty());
+                }
                 counts.push(accumulator.counts());
             }
 
@@ -2809,16 +1550,15 @@ mod tests {
         let mut accumulator = CountAccumulator::new(test_config(program.clone()));
 
         for (group, milliseconds) in [(0, 30), (1, 70), (0, 30)] {
-            let slice = CboConfigSlice {
-                duration: Duration::from_millis(milliseconds),
-                groups: vec![group],
-            };
-            add_cbo_config_slice(
+            let readings = [0, 1].map(|package| UnitReading {
+                package,
+                ..config_reading(1, group, &[(0, 0)])
+            });
+            fold_timed_readings(
                 &mut accumulator,
-                &program,
-                &slice,
-                &[],
-                Duration::from_millis(milliseconds),
+                &readings,
+                &[Duration::from_millis(milliseconds); 2],
+                |raw| mask_counter(raw, HsxChaUnit::WIDTH),
             )
             .unwrap();
         }
@@ -2831,16 +1571,35 @@ mod tests {
 
     #[test]
     fn reports_discovered_cbos_as_config_units() {
-        let mut collector = test_collector_with_units(3);
-        collector.packages.push(HsxChaPackage::new(
+        let mut packages = test_collector_with_units(3).packages;
+        packages.push(HsxChaPackage::new(
             HsxUncoreScope { package_id: 1 },
             vec![HsxChaUnit { cpu: 30, id: 0 }, HsxChaUnit { cpu: 30, id: 2 }],
         ));
+        let collector = HsxChaCollector::from_packages(packages, |_| Ok(())).unwrap();
 
         assert_eq!(
             collector.config_units(),
             BTreeMap::from([(0, BTreeSet::from([0, 1, 2])), (1, BTreeSet::from([0, 2]))])
         );
+        super::super::assert_config_targets(
+            super::super::ChaCollector::Hsx(collector),
+            "CBo",
+            config_group(9, &[0], &[3]).filters,
+            1,
+        );
+    }
+
+    #[test]
+    fn rejects_wide_packages_before_probing_cbos() {
+        let mut packages = test_collector().packages;
+        packages.push(HsxChaPackage::new(
+            HsxUncoreScope { package_id: 65536 },
+            vec![HsxChaUnit { cpu: 30, id: 0 }],
+        ));
+        let error =
+            HsxChaCollector::from_packages(packages, |_| panic!("unexpected probe")).unwrap_err();
+        assert!(error.contains("package ID 65536"), "{error}");
     }
 
     #[test]
@@ -2902,18 +1661,18 @@ mod tests {
         );
         let count_one_slice =
             |collector: &mut HsxChaCollector, program: &ProgrammedBoxType, slot: u8| {
-                let slice = cbo_config_schedule(program, Duration::from_secs(1), 0).remove(0);
-                add_cbo_config_slice(
+                let slice = config_schedule(program, Duration::from_secs(1), 0).remove(0);
+                fold_timed_readings(
                     collector.config.as_mut().unwrap(),
-                    program,
-                    &slice,
                     &[config_reading(1, 0, &[(slot, 9)])],
-                    Duration::from_secs(1),
+                    &[slice.duration],
+                    |raw| mask_counter(raw, HsxChaUnit::WIDTH),
                 )
                 .unwrap();
             };
         let counts = |collector: &HsxChaCollector| {
             let counts = collector.config.as_ref().unwrap().counts();
+            assert_eq!(counts.unit_running[0].seconds, counts.running[0].seconds);
             (
                 counts.config.program.groups[0].counters[0].slot,
                 counts.counts[0].value,
@@ -2977,10 +1736,9 @@ mod tests {
         (
             kind,
             ChaEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
+                running_seconds: Duration::from_millis(milliseconds).as_secs_f64(),
                 represented_unit_count: 1,
-                running: Duration::from_millis(milliseconds),
-                value,
+                value: value as f64,
             },
         )
     }
@@ -2990,18 +1748,16 @@ mod tests {
     }
 
     fn test_collector_with_units(unit_count: usize) -> HsxChaCollector {
-        HsxChaCollector {
-            config: None,
-            multiplex_mode: ChaMultiplexMode::default(),
-            next_group: 0,
-            next_partition_offset: 0,
-            packages: vec![HsxChaPackage::new(
+        HsxChaCollector::from_packages(
+            vec![HsxChaPackage::new(
                 HsxUncoreScope { package_id: 0 },
                 (0..unit_count)
                     .map(|id| HsxChaUnit { cpu: 0, id })
                     .collect(),
             )],
-        }
+            |_| Ok(()),
+        )
+        .unwrap()
     }
 
     fn config_group(index: u8, units: &[u16], slots: &[u8]) -> ProgrammedGroup {
@@ -3045,8 +1801,8 @@ mod tests {
         }
     }
 
-    fn config_reading(unit: u16, group: u8, counters: &[(u8, u64)]) -> CboConfigReading {
-        CboConfigReading {
+    fn config_reading(unit: u16, group: u8, counters: &[(u8, u64)]) -> UnitReading {
+        UnitReading {
             package: 0,
             unit,
             group,
@@ -3069,7 +1825,7 @@ mod tests {
         let mut measurements =
             BTreeMap::from([measurement(ChaEventKind::EvictionClockticks, 1_000, 100)]);
 
-        for state in HSX_LLC_LOOKUP_STATES {
+        for state in cbo::LLC_LOOKUP_STATES {
             measurements.extend([
                 measurement(
                     ChaEventKind::LlcLookup(state, ChaLookupOperation::Read),
@@ -3103,10 +1859,9 @@ mod tests {
             measurements.insert(
                 ChaEventKind::LlcVictim(state),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value,
+                    value: value as f64,
                 },
             );
         }
@@ -3117,55 +1872,49 @@ mod tests {
             measurements.insert(
                 ChaEventKind::TransactionInsert(transaction, ChaTransactionResult::Hit),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 300,
+                    value: 300.0,
                 },
             );
             measurements.insert(
                 ChaEventKind::TransactionOccupancy(transaction, ChaTransactionResult::Hit),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 400,
+                    value: 400.0,
                 },
             );
             measurements.insert(
                 ChaEventKind::TransactionClockticks(transaction, ChaTransactionResult::Hit),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 1_000,
+                    value: 1_000.0,
                 },
             );
             measurements.insert(
                 ChaEventKind::TransactionInsert(transaction, ChaTransactionResult::Miss),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 600,
+                    value: 600.0,
                 },
             );
             measurements.insert(
                 ChaEventKind::TransactionOccupancy(transaction, ChaTransactionResult::Miss),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 800,
+                    value: 800.0,
                 },
             );
             measurements.insert(
                 ChaEventKind::TransactionClockticks(transaction, ChaTransactionResult::Miss),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value: 1_000,
+                    value: 1_000.0,
                 },
             );
         }

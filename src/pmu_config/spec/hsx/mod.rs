@@ -17,13 +17,6 @@ use crate::pmu_config::types::{BoxType, ChaFilters, CounterSlot, EventLabels, Pr
 
 const MODEL: &str = "Haswell-EP/Broadwell-EP";
 
-/// Cn_MSR_PMON_CTL ([V4] Table 2-16): ev_sel [7:0], umask [15:8], tid_en 19,
-/// en 22, and bits 21:20 "Reserved; SW must write to 0". The HA, IMC and IRP
-/// controls (Tables 2-64, 2-115, 2-148) ignore bit 19 and have an overflow
-/// enable at bit 20, which configs leave 0 on every box.
-const COUNTER_TID_ENABLE: u64 = 1 << 19;
-const COUNTER_ENABLE: u64 = 1 << 22;
-
 /// Cn_MSR_PMON_BOX_FILTER0 ([V4] Table 2-18): tid [5:0], state [23:17]; the
 /// other bits are reserved.
 const FILTER0_TID_MASK: u64 = 0x3f;
@@ -434,7 +427,9 @@ pub(super) fn program_group(
         }
         counters.push(ProgrammedCounter {
             slot: CounterSlot::General(slot as u8),
-            control: control(&encoding, event.tid_en),
+            // [V4] Tables 2-64, 2-115 and 2-148 leave TID unused on HA,
+            // IMC and IRP. Configs keep overflow disabled on all boxes.
+            control: encoding.snb_hsx_control(event.tid_en),
             labels: labels(&encoding, event.tid_en, filters),
         });
     }
@@ -676,12 +671,6 @@ fn masked_filter(value: &Number, mask: u64, path: &str) -> Result<u64, String> {
     }
 
     Ok(value.0)
-}
-
-fn control(encoding: &Encoding, tid_en: bool) -> u64 {
-    let tid_enable = if tid_en { COUNTER_TID_ENABLE } else { 0 };
-
-    u64::from(encoding.event) | (u64::from(encoding.umask) << 8) | tid_enable | COUNTER_ENABLE
 }
 
 fn labels(encoding: &Encoding, tid_en: bool, filters: Option<CboFilters>) -> EventLabels {
@@ -1261,10 +1250,7 @@ mod tests {
 
             assert_eq!(
                 controls(&group),
-                [(
-                    CounterSlot::General(0),
-                    code | (umask << 8) | COUNTER_ENABLE
-                )],
+                [(CounterSlot::General(0), code | (umask << 8) | (1 << 22))],
                 "{event}"
             );
         }

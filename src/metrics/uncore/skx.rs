@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
+pub use super::{mask_counter, wrapping_delta};
 use crate::metal;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
-use crate::metrics::common::DEFAULT_MAX_SLICE;
 
 pub const SKX_IIO_STACK_COUNT: usize = 6;
 pub const SKX_UNCORE_COUNTER_WIDTH: u32 = 48;
@@ -79,62 +78,6 @@ pub struct UncoreLeader {
     pub scope: UncoreScope,
 }
 
-pub fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-pub fn frequency_hz(ticks: u64, duration: Duration) -> f64 {
-    events_per_second(ticks, duration)
-}
-
-pub fn mask_counter(counter: u64, width: u32) -> u64 {
-    counter & ((1_u64 << width) - 1)
-}
-
-pub fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos = DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-pub fn queue_residency_seconds(
-    occupancy: u64,
-    inserts: u64,
-    ticks: u64,
-    duration: Duration,
-) -> f64 {
-    if inserts == 0 || ticks == 0 {
-        return 0.0;
-    }
-
-    let seconds_per_tick = duration.as_secs_f64() / ticks as f64;
-    seconds_per_tick * occupancy as f64 / inserts as f64
-}
-
-pub fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-pub fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
-}
-
 pub fn uncore_leaders() -> Result<Vec<UncoreLeader>, String> {
     let mut leaders = BTreeMap::new();
 
@@ -154,10 +97,6 @@ pub fn uncore_leaders() -> Result<Vec<UncoreLeader>, String> {
         .collect())
 }
 
-pub fn wrapping_delta(previous: u64, current: u64, width: u32) -> u64 {
-    current.wrapping_sub(previous) & ((1_u64 << width) - 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,14 +107,13 @@ mod tests {
     }
 
     #[test]
-    fn scales_to_enabled_time() {
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::from_millis(100)),
-            1_000
-        );
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::ZERO),
-            0
-        );
+    fn counter_limits_and_rollover_include_full_width() {
+        for (width, max) in [(36, 0xf_ffff_ffff), (48, 0xffff_ffff_ffff), (64, u64::MAX)] {
+            assert_eq!(mask_counter(u64::MAX, width), max);
+            assert_eq!(mask_counter(max.wrapping_add(1), width), 0);
+            assert_eq!(wrapping_delta(0, max, width), max);
+            assert_eq!(wrapping_delta(max, 0, width), 1);
+            assert_eq!(wrapping_delta(max - 2, 3, width), 6);
+        }
     }
 }

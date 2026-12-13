@@ -1,34 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal;
-use crate::metrics::common::BYTES_PER_CACHE_LINE;
-use crate::metrics::uncore::hsx::{
-    self, HsxConfigBox, HsxUncoreScope, HsxUncoreSpec, HsxUncoreUnit, events_per_second,
-    measurement_round_count, scale_to_enabled,
+use crate::metal::arch::skx::pmon;
+use crate::metal::pci::{PciBus, PciDeviceSpec};
+use crate::metrics::common::{
+    BYTES_PER_CACHE_LINE, events_per_second, measurement_schedule, ratio_f64,
 };
+use crate::metrics::ha::{REQUEST_UMASKS, REQUESTS_EVENT, RequestMeasurements};
+use crate::metrics::uncore;
+use crate::metrics::uncore::hsx::{
+    self, HsxConfigBox, HsxUncoreScope, HsxUncoreSpec, HsxUncoreUnit,
+};
+use crate::metrics::uncore::timing::measure_units;
 use crate::pmu_config::types::{BoxType, CountAccumulator, PmuConfig, UncoreCounts};
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-const HA_CONFIG_BOX: HsxConfigBox = HsxConfigBox {
+pub(super) const HA_CONFIG_BOX: HsxConfigBox = HsxConfigBox {
     box_type: BoxType::Ha,
     name: "HA",
     unit: "unit",
     fixed: false,
 };
 
-const HA_EVENT_GROUPS: [HsxHaEventGroup; 1] = [HsxHaEventGroup {
-    events: [
-        HsxHaEventSpec::new(HsxHaEventKind::LocalRead, 0x01, 0x01),
-        HsxHaEventSpec::new(HsxHaEventKind::RemoteRead, 0x01, 0x02),
-        HsxHaEventSpec::new(HsxHaEventKind::LocalWrite, 0x01, 0x04),
-        HsxHaEventSpec::new(HsxHaEventKind::RemoteWrite, 0x01, 0x08),
-    ],
-}];
+const HA_EVENT_GROUPS: [[u8; hsx::COUNTER_COUNT]; 1] = [REQUEST_UMASKS];
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct HsxHaMetricsByScope {
@@ -43,26 +42,17 @@ pub struct HsxHaMetricsByScope {
 }
 
 impl HsxHaMetricsByScope {
-    fn from_measurements(
-        scope: HsxUncoreScope,
-        measurements: &BTreeMap<HsxHaEventKind, HsxHaEventMeasurement>,
-    ) -> Result<Self, String> {
-        let local_read = required_measurement(measurements, HsxHaEventKind::LocalRead)?;
-        let remote_read = required_measurement(measurements, HsxHaEventKind::RemoteRead)?;
-        let local_write = required_measurement(measurements, HsxHaEventKind::LocalWrite)?;
-        let remote_write = required_measurement(measurements, HsxHaEventKind::RemoteWrite)?;
-        let read_count = scaled_count(local_read) + scaled_count(remote_read);
-        let write_count = scaled_count(local_write) + scaled_count(remote_write);
-
-        Ok(Self {
-            local_read_bytes_per_second: bytes_per_second(local_read),
-            local_read_ratio: hsx::ratio(scaled_count(local_read), read_count),
-            local_write_bytes_per_second: bytes_per_second(local_write),
-            local_write_ratio: hsx::ratio(scaled_count(local_write), write_count),
-            remote_read_bytes_per_second: bytes_per_second(remote_read),
-            remote_write_bytes_per_second: bytes_per_second(remote_write),
+    fn from_rates(scope: HsxUncoreScope, rates: [f64; 4]) -> Self {
+        let [local_read, remote_read, local_write, remote_write] = rates;
+        Self {
+            local_read_bytes_per_second: local_read * BYTES_PER_CACHE_LINE,
+            local_read_ratio: ratio_f64(local_read, local_read + remote_read),
+            local_write_bytes_per_second: local_write * BYTES_PER_CACHE_LINE,
+            local_write_ratio: ratio_f64(local_write, local_write + remote_write),
+            remote_read_bytes_per_second: remote_read * BYTES_PER_CACHE_LINE,
+            remote_write_bytes_per_second: remote_write * BYTES_PER_CACHE_LINE,
             scope,
-        })
+        }
     }
 }
 
@@ -72,16 +62,19 @@ pub struct HsxHaMetrics {
 }
 
 impl HsxHaMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<HsxUncoreScope, BTreeMap<HsxHaEventKind, HsxHaEventMeasurement>>,
-    ) -> Result<Self, String> {
-        measurements
+    pub(super) fn from_measurements(measurements: RequestMeasurements) -> Self {
+        let mut rates = BTreeMap::<HsxUncoreScope, [f64; 4]>::new();
+        for ((scope, _), counts) in measurements {
+            let totals = rates.entry(scope).or_default();
+            for (total, value) in totals.iter_mut().zip(counts.values) {
+                *total += events_per_second(value, counts.running);
+            }
+        }
+        let scopes = rates
             .into_iter()
-            .map(|(scope, scope_measurements)| {
-                HsxHaMetricsByScope::from_measurements(scope, &scope_measurements)
-            })
-            .collect::<Result<_, _>>()
-            .map(|scopes| Self { scopes })
+            .map(|(scope, rates)| HsxHaMetricsByScope::from_rates(scope, rates))
+            .collect();
+        Self { scopes }
     }
 }
 
@@ -155,54 +148,34 @@ impl HsxHaCollector {
             return Err("HSX HA measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = HsxHaMeasurementAccumulator::new();
+        let mut measurements = RequestMeasurements::new();
 
-        for slice in self.schedule(interval) {
-            program_units(&self.units, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_units(&self.units)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_units(&self.units)?;
-
-            read_units(
+        for (group, duration) in self.schedule(interval) {
+            program_units(&self.units, group)?;
+            let running = measure_units(
                 &self.units,
-                HsxHaMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
+                duration,
+                |unit| unit.unit.unfreeze(),
+                |unit| unit.unit.freeze(),
+            )
+            .await?;
+            read_units(&self.units, &running, &mut measurements)?;
         }
 
         self.rotate_group();
 
-        HsxHaMetrics::from_measurements(measurements.into_measurements())
+        Ok(HsxHaMetrics::from_measurements(measurements))
     }
 
     fn rotate_group(&mut self) {
         self.next_group = (self.next_group + 1) % HA_EVENT_GROUPS.len();
     }
 
-    fn schedule(&self, interval: Duration) -> Vec<HsxHaMeasurementSlice> {
-        let group_count = HA_EVENT_GROUPS.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(HsxHaMeasurementSlice {
-                    duration: slice_duration,
-                    group: HA_EVENT_GROUPS[rotated_index],
-                });
-            }
-        }
-
-        slices
+    fn schedule(
+        &self,
+        interval: Duration,
+    ) -> impl ExactSizeIterator<Item = ([u8; hsx::COUNTER_COUNT], Duration)> {
+        measurement_schedule(&HA_EVENT_GROUPS, self.next_group, interval)
     }
 }
 
@@ -306,258 +279,123 @@ impl HsxHaScopeLabels {
 
 #[derive(Debug)]
 struct HsxHaUnit {
-    /// Index in `HA_UNITS`, kept when the other home agent is absent.
+    /// Index in the model's HA table, kept when the other home agent is absent.
     id: u16,
     scope: HsxUncoreScope,
     unit: HsxUncoreUnit,
 }
 
 impl HsxHaUnit {
-    fn new(
-        id: u16,
-        location: metal::pci::PciLocation,
-        scope: HsxUncoreScope,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            id,
-            scope,
-            unit: HsxUncoreUnit::new(location)?,
-        })
-    }
-
     /// The home agent's package and unit id in PMU configs.
     fn config_unit(&self) -> (u16, u16) {
         (self.scope.package_id as u16, self.id)
     }
-
-    fn program(&self, group: HsxHaEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            self.unit
-                .program_counter(counter_index, event.event, event.umask)?;
-        }
-
-        Ok(())
-    }
-
-    fn read(&self) -> Result<HsxHaUnitReading, String> {
-        Ok(HsxHaUnitReading {
-            counters: [
-                self.unit.read_counter(0)?,
-                self.unit.read_counter(1)?,
-                self.unit.read_counter(2)?,
-                self.unit.read_counter(3)?,
-            ],
-        })
-    }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HsxHaUnitReading {
-    counters: [u64; hsx::COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxHaEventGroup {
-    events: [HsxHaEventSpec; hsx::COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxHaEventSpec {
-    event: u8,
-    kind: HsxHaEventKind,
-    umask: u8,
-}
-
-impl HsxHaEventSpec {
-    const fn new(kind: HsxHaEventKind, event: u8, umask: u8) -> Self {
-        Self { event, kind, umask }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum HsxHaEventKind {
-    LocalRead,
-    LocalWrite,
-    RemoteRead,
-    RemoteWrite,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HsxHaEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    value: u64,
-}
-
-impl HsxHaEventMeasurement {
-    fn add(&mut self, value: u64, running: Duration) {
-        self.running += running;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HsxHaMeasurement {
-    enabled: Duration,
-    group: HsxHaEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxHaMeasurementSlice {
-    duration: Duration,
-    group: HsxHaEventGroup,
-}
-
-#[derive(Debug, Default)]
-struct HsxHaMeasurementAccumulator {
-    measurements: BTreeMap<HsxUncoreScope, BTreeMap<HsxHaEventKind, HsxHaEventMeasurement>>,
-}
-
-impl HsxHaMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: HsxUncoreScope,
-        kind: HsxHaEventKind,
-        value: u64,
-        measurement: HsxHaMeasurement,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| event_measurement.add(value, measurement.running))
-            .or_insert(HsxHaEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<HsxUncoreScope, BTreeMap<HsxHaEventKind, HsxHaEventMeasurement>> {
-        self.measurements
-    }
+pub(super) fn request_writes(
+    umasks: [u8; hsx::COUNTER_COUNT],
+) -> impl Iterator<Item = (u64, u32)> + Clone {
+    uncore::default_counter_writes(
+        hsx::CTL_OFFSETS,
+        umasks.map(|umask| Some((REQUESTS_EVENT, umask))),
+        None,
+        None,
+    )
 }
 
 fn discover_units(model: IntelServerCpuModel) -> Result<Vec<HsxHaUnit>, String> {
     let spec = HsxUncoreSpec::from_model(model)
         .ok_or_else(|| format!("HSX HA collection is not supported for {model:?}"))?;
-    let bus_scopes = hsx::bus_scopes(spec)?;
-    let mut units = Vec::with_capacity(bus_scopes.len() * metal::arch::hsx::pci::HA_UNITS.len());
+    discover_units_on_buses(model, &hsx::bus_scopes(spec)?, |ha, bus| {
+        metal::pci::probe_intel_device_matching_spec_on_bus(ha, bus)?
+            .map(HsxUncoreUnit::new)
+            .transpose()
+    })
+}
 
-    for bus_scope in bus_scopes {
-        for (id, location) in
-            hsx::present_units(&metal::arch::hsx::pci::HA_UNITS, |(device, function)| {
-                metal::pci::find_intel_device_at_address_on_bus(device, function, bus_scope.bus)
-                    .ok()
-            })
-        {
-            units.push(HsxHaUnit::new(id, location, bus_scope.scope)?);
+fn discover_units_on_buses(
+    model: IntelServerCpuModel,
+    buses: &[hsx::HsxSocketBusScope],
+    mut open: impl FnMut(PciDeviceSpec, PciBus) -> Result<Option<HsxUncoreUnit>, String>,
+) -> Result<Vec<HsxHaUnit>, String> {
+    let agents = metal::arch::hsx::pci::ha_units(model)
+        .ok_or_else(|| format!("HSX HA collection is not supported for {model:?}"))?;
+    let mut units = Vec::with_capacity(buses.len() * agents.len());
+    for &hsx::HsxSocketBusScope { bus, scope } in buses {
+        let start = units.len();
+        for (id, ha) in agents.into_iter().enumerate() {
+            let context =
+                |error| format!("{model:?} HA{id} on package {}: {error}", scope.package_id);
+            let Some(unit) = open(ha, bus).map_err(context)? else {
+                continue;
+            };
+            // Recheck on the writable handle before it can reach either sampler.
+            let ids = unit.read_dword(0).map_err(context)?;
+            ha.verify_on_bus(bus, ids).map_err(context)?;
+            units.push(HsxHaUnit {
+                id: id as u16,
+                scope,
+                unit,
+            });
+        }
+        if units.len() == start {
+            return Err(format!(
+                "no {model:?} HA units on package {} (PCI bus {bus})",
+                scope.package_id
+            ));
         }
     }
-
     if units.is_empty() {
-        return Err(format!("failed to discover any {} HA units", spec.name));
+        return Err(format!("failed to discover any {model:?} HA units"));
     }
 
     Ok(units)
 }
 
-fn program_units(units: &[HsxHaUnit], group: HsxHaEventGroup) -> Result<(), String> {
-    for unit in units {
-        unit.unit.freeze_and_reset()?;
-    }
-
-    for unit in units {
-        unit.program(group)?;
-    }
-
-    Ok(())
+fn program_units(units: &[HsxHaUnit], group: [u8; hsx::COUNTER_COUNT]) -> Result<(), String> {
+    uncore::program_pci_units(
+        units
+            .iter()
+            .map(|unit| (&unit.unit.device, pmon::UNIT_FREEZE_AND_RESET)),
+        request_writes(group),
+    )
 }
 
 fn read_units(
     units: &[HsxHaUnit],
-    measurement: HsxHaMeasurement,
-    measurements: &mut HsxHaMeasurementAccumulator,
+    running: &[Duration],
+    measurements: &mut RequestMeasurements,
 ) -> Result<(), String> {
-    let mut readings = BTreeMap::<HsxUncoreScope, Vec<HsxHaUnitReading>>::new();
-
-    for unit in units {
-        readings.entry(unit.scope).or_default().push(unit.read()?);
-    }
-
-    for (scope, unit_readings) in readings {
-        for counter_index in 0..measurement.group.events.len() {
-            let event = measurement.group.events[counter_index];
-            let value = unit_readings
-                .iter()
-                .map(|reading| reading.counters[counter_index])
-                .sum();
-
-            measurements.add(scope, event.kind, value, measurement);
+    for (unit, &time) in units.iter().zip(running) {
+        let mut values = [0; hsx::COUNTER_COUNT];
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = unit.unit.read_counter(index)?;
         }
+        measurements
+            .entry((unit.scope, unit.id))
+            .or_default()
+            .add(values, time);
     }
-
     Ok(())
-}
-
-fn freeze_units(units: &[HsxHaUnit]) -> Result<(), String> {
-    for unit in units {
-        unit.unit.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn unfreeze_units(units: &[HsxHaUnit]) -> Result<(), String> {
-    for unit in units {
-        unit.unit.unfreeze()?;
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<HsxHaEventKind, HsxHaEventMeasurement>,
-    kind: HsxHaEventKind,
-) -> Result<&HsxHaEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("HSX HA measurement {kind:?} is missing"))
-}
-
-fn bytes_per_second(measurement: &HsxHaEventMeasurement) -> f64 {
-    events_per_second(scaled_count(measurement), measurement.enabled) * BYTES_PER_CACHE_LINE
-}
-
-fn scaled_count(measurement: &HsxHaEventMeasurement) -> u64 {
-    scale_to_enabled(measurement.value, measurement.enabled, measurement.running)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::ha::RequestCounts;
+    use crate::metrics::uncore::config::{ConfigTarget, config_schedule, config_targets};
     use crate::metrics::uncore::hsx::config_fixtures::*;
     use crate::pmu_config::types::{ChaFilters, CountUnit, CounterSlot, Grouping};
 
     #[test]
     fn computes_hsx_ha_metrics() {
         let metrics = HsxHaMetrics::from_measurements(BTreeMap::from([(
-            test_scope(),
-            BTreeMap::from([
-                measurement(HsxHaEventKind::LocalRead, 100, 100),
-                measurement(HsxHaEventKind::RemoteRead, 300, 100),
-                measurement(HsxHaEventKind::LocalWrite, 200, 100),
-                measurement(HsxHaEventKind::RemoteWrite, 200, 100),
-            ]),
-        )]))
-        .unwrap();
+            (test_scope(), 0),
+            RequestCounts {
+                values: [100, 300, 200, 200],
+                running: Duration::from_millis(100),
+            },
+        )]));
 
         let ha = metrics.scopes[0];
 
@@ -571,56 +409,91 @@ mod tests {
 
     #[test]
     fn sums_events_over_the_units_of_a_package() {
-        let mut measurements = HsxHaMeasurementAccumulator::new();
-        let measurement = HsxHaMeasurement {
-            enabled: Duration::from_millis(100),
-            group: HA_EVENT_GROUPS[0],
-            running: Duration::from_millis(50),
-        };
-
+        let mut measurements = RequestMeasurements::new();
+        let ms = Duration::from_millis;
         for value in [10, 30] {
-            measurements.add(test_scope(), HsxHaEventKind::LocalRead, value, measurement);
+            measurements
+                .entry((test_scope(), 0))
+                .or_default()
+                .add([value, 0, 0, 0], ms(50));
         }
-        let measurements = measurements.into_measurements();
-        let local_read = measurements[&test_scope()][&HsxHaEventKind::LocalRead];
+        let local_read = measurements[&(test_scope(), 0)];
+        assert_eq!(local_read.values[0], 40);
+        assert_eq!(local_read.running, ms(100));
+        measurements
+            .entry((test_scope(), 1))
+            .or_default()
+            .add([1, 2, 0, 0], ms(2));
+        let ha = HsxHaMetrics::from_measurements(measurements).scopes[0];
+        assert_eq!(ha.local_read_bytes_per_second, (400.0 + 500.0) * 64.0);
+        assert_eq!(ha.local_read_ratio, 900.0 / 1_900.0);
+        assert_eq!(ha.local_write_ratio, 0.0);
+    }
 
-        assert_eq!(local_read.value, 40);
-        assert_eq!(local_read.running, Duration::from_millis(100));
-        assert_eq!(local_read.enabled, Duration::from_millis(100));
+    #[test]
+    fn pairs_unequal_agent_windows_with_masked_registers_across_rounds() {
+        let mut first = [0_u8; 0x100];
+        first[0xa0..0xa8].copy_from_slice(&((1_u64 << 48) | 3).to_le_bytes());
+        let mut second = [0_u8; 0x100];
+        second[0xa8] = 1;
+        let units = [test_unit(0, 1, &first), test_unit(0, 0, &second)];
+        let mut measurements = RequestMeasurements::new();
+        for times in [[300, 1], [500, 3]] {
+            read_units(&units, &times.map(Duration::from_millis), &mut measurements).unwrap();
+        }
+        let ha = HsxHaMetrics::from_measurements(measurements).scopes[0];
+        assert_eq!(ha.local_read_bytes_per_second, 480.0);
+        assert_eq!(ha.remote_read_bytes_per_second, 32_000.0);
+        assert_eq!(ha.local_read_ratio, 7.5 / 507.5);
     }
 
     #[test]
     fn schedules_the_request_group_in_bounded_slices() {
         let collector = test_collector();
 
-        let slices = collector.schedule(Duration::from_millis(100));
-        assert_eq!(
-            slices,
-            vec![HsxHaMeasurementSlice {
-                duration: Duration::from_millis(100),
-                group: HA_EVENT_GROUPS[0],
-            }]
-        );
+        let request = (HA_EVENT_GROUPS[0], Duration::from_millis(100));
+        assert!(collector.schedule(Duration::from_millis(100)).eq([request]));
+        assert!(collector.schedule(Duration::from_secs(1)).eq([request; 10]));
+    }
 
-        let slices = collector.schedule(Duration::from_secs(1));
-        assert_eq!(slices.len(), 10);
-        assert!(
-            slices
-                .iter()
-                .all(|slice| slice.duration == Duration::from_millis(100)
-                    && slice.group == HA_EVENT_GROUPS[0])
+    #[test]
+    fn default_requests_program_only_the_four_general_slots_in_order() {
+        assert_eq!(
+            request_writes(HA_EVENT_GROUPS[0]).collect::<Vec<_>>(),
+            [
+                (0xd8, 0x52_0101),
+                (0xdc, 0x52_0201),
+                (0xe0, 0x52_0401),
+                (0xe4, 0x52_0801),
+            ]
+        );
+        let units = [test_unit(0, 0, &[0xff; 0x100])];
+        program_units(&units, HA_EVENT_GROUPS[0]).unwrap();
+        assert_eq!(
+            [0xf4, 0xd8, 0xdc, 0xe0, 0xe4, 0xf0]
+                .map(|offset| units[0].unit.read_dword(offset).unwrap()),
+            [
+                0x3_0103,
+                0x52_0101,
+                0x52_0201,
+                0x52_0401,
+                0x52_0801,
+                u32::MAX
+            ]
         );
     }
 
     #[test]
     fn programs_three_counters_on_unit_1() {
         let program = snoop_program();
-        let ids = [(0, 0), (0, 1), (1, 0), (1, 1)];
-        let slices = hsx::config_schedule(&program, Duration::from_secs(1), 0);
-
+        let slices = config_schedule(&program, Duration::from_secs(1), 0);
         assert_eq!(
-            hsx::slice_units(&ids, &program, &slices[0]).unwrap(),
-            vec![(1, 0)]
+            config_targets(&program, &slices[0]),
+            [ConfigTarget {
+                package: 0,
+                unit: 1,
+                group: &program.groups[0],
+            }]
         );
         assert_eq!(
             HA_CONFIG_BOX.unit_writes(&program.groups[0]).unwrap(),
@@ -634,23 +507,93 @@ mod tests {
         );
     }
 
+    fn ha_bus(bus: u8, package_id: u32) -> hsx::HsxSocketBusScope {
+        hsx::HsxSocketBusScope {
+            bus: PciBus { bus, group: 1 },
+            scope: HsxUncoreScope { package_id },
+        }
+    }
+
+    fn ha_with_id(ids: u32) -> HsxUncoreUnit {
+        HsxUncoreUnit::from_config_space(&ids.to_le_bytes())
+    }
+
+    #[test]
+    fn verifies_both_models_home_agents_on_each_package() {
+        for (model, ids) in [
+            (IntelServerCpuModel::HaswellXeon, [0x2f30_8086, 0x2f38_8086]),
+            (
+                IntelServerCpuModel::BroadwellXeon,
+                [0x6f30_8086, 0x6f38_8086],
+            ),
+        ] {
+            let buses = [ha_bus(0xff, 0), ha_bus(0x7f, 1)];
+            let units = discover_units_on_buses(model, &buses, |spec, bus| {
+                assert_eq!(spec.device, 18);
+                assert_eq!(bus.group, 1);
+                let index = match spec.function {
+                    1 => 0,
+                    5 => 1,
+                    _ => panic!("unexpected HA function"),
+                };
+                Ok(Some(ha_with_id(ids[index])))
+            })
+            .unwrap();
+            assert_eq!(
+                units.iter().map(HsxHaUnit::config_unit).collect::<Vec<_>>(),
+                [(0, 0), (0, 1), (1, 0), (1, 1)]
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_model_function_vendor_and_failed_ha_probes() {
+        let buses = [ha_bus(0x7f, 1)];
+        for (model, ids, expected) in [
+            (IntelServerCpuModel::HaswellXeon, 0x6f30_8086, "8086:2f30"),
+            (IntelServerCpuModel::BroadwellXeon, 0x2f30_8086, "8086:6f30"),
+            (IntelServerCpuModel::HaswellXeon, 0x2f38_8086, "8086:2f30"),
+            (IntelServerCpuModel::HaswellXeon, 0x2f30_1234, "8086:2f30"),
+        ] {
+            let error = discover_units_on_buses(model, &buses, |_, _| Ok(Some(ha_with_id(ids))))
+                .unwrap_err();
+            assert!(
+                error.contains("0001:7f:12.1") && error.contains(expected) && error.contains("HA0"),
+                "{error}"
+            );
+        }
+        let model = IntelServerCpuModel::HaswellXeon;
+        let error = discover_units_on_buses(model, &buses, |spec, _| match spec.function {
+            1 => Ok(Some(ha_with_id(0x2f30_8086))),
+            _ => Err("permission denied".to_string()),
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("HA1") && error.contains("permission denied"),
+            "{error}"
+        );
+        let error = discover_units_on_buses(model, &[ha_bus(0xff, 0), buses[0]], |spec, bus| {
+            Ok((bus.bus == 0xff && spec.function == 1).then(|| ha_with_id(0x2f30_8086)))
+        })
+        .unwrap_err();
+        assert!(error.contains("package 1"), "{error}");
+    }
+
     #[test]
     fn numbers_home_agents_by_function() {
         // D18:F1 is absent.
-        let present = hsx::present_units(&metal::arch::hsx::pci::HA_UNITS, |(device, function)| {
-            (function != 1).then_some(metal::pci::PciLocation {
-                bus: 0x7f,
-                device,
-                function,
-                group: 0,
-            })
-        });
+        let present = discover_units_on_buses(
+            IntelServerCpuModel::HaswellXeon,
+            &[ha_bus(0x7f, 0)],
+            |spec, _| Ok((spec.function != 1).then(|| ha_with_id(0x2f38_8086))),
+        )
+        .unwrap();
         assert_eq!(
             present
                 .iter()
-                .map(|(id, location)| (*id, location.device, location.function))
+                .map(HsxHaUnit::config_unit)
                 .collect::<Vec<_>>(),
-            vec![(1, 18, 5)]
+            [(0, 1)]
         );
 
         let mut collector = test_collector();
@@ -801,21 +744,6 @@ mod tests {
             scope: HsxUncoreScope { package_id },
             unit: HsxUncoreUnit::from_config_space(config_space),
         }
-    }
-
-    fn measurement(
-        kind: HsxHaEventKind,
-        value: u64,
-        milliseconds: u64,
-    ) -> (HsxHaEventKind, HsxHaEventMeasurement) {
-        (
-            kind,
-            HsxHaEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
-                running: Duration::from_millis(milliseconds),
-                value,
-            },
-        )
     }
 
     fn test_collector() -> HsxHaCollector {

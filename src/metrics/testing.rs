@@ -1,16 +1,62 @@
-//! Test fixtures for PMU configs.
+//! Test fixtures for PMU configs and collector samples.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use crate::metrics::{ConfigurableCollector, MetricUpdate};
+use crate::metrics::{ConfigurableCollector, MetricEvent, MetricUpdate, SampleWindow};
 use crate::pmu_config::types::{
-    Aggregate, BoxType, ChaFilters, CountAccumulator, CountUnit, CounterSlot, EventLabels,
-    GroupRunning, Grouping, PmuConfig, ProgrammedBoxType, ProgrammedCounter, ProgrammedGroup,
-    TemporalStart, UncoreCounts, UnitCount,
+    Aggregate, BoxType, ChaFilters, CountAccumulator, CounterSlot, EventLabels, Grouping,
+    PmuConfig, ProgrammedBoxType, ProgrammedCounter, ProgrammedGroup, TemporalStart, UncoreCounts,
 };
+
+pub fn info_metadata() -> crate::metrics::InfoMetadata {
+    crate::metrics::InfoMetadata {
+        collectors: crate::metrics::CollectorMetadata {
+            event_profile: crate::metrics::EventProfile::Default,
+            cha_group_count: None,
+            cha_multiplex_mode: crate::metrics::cha::ChaMultiplexMode::Temporal,
+            cha_request_locality: crate::metrics::cha::ChaRequestLocality::All,
+            cha_supported: true,
+            ha_supported: true,
+            iio_supported: true,
+            imc_supported: true,
+            interconnect_supported: false,
+            irp_supported: true,
+            pcu_supported: true,
+            rdt_supported: true,
+        },
+        processor: crate::metrics::ProcessorMetadata {
+            brand: "Intel(R) Xeon(R) Gold 6252 CPU @ 2.10GHz".to_string(),
+            family: 6,
+            invariant_tsc_supported: true,
+            model: 85,
+            package_rapl_supported: true,
+            vendor: "GenuineIntel".to_string(),
+        },
+    }
+}
+
+pub fn event(update: MetricUpdate, start_ms: u64, end_ms: u64) -> MetricEvent {
+    MetricEvent::Update(
+        Box::new(update),
+        SampleWindow {
+            start: UNIX_EPOCH + Duration::from_millis(start_ms),
+            end: UNIX_EPOCH + Duration::from_millis(end_ms),
+        },
+    )
+}
+
+pub fn tsc_event(sequence: u64) -> MetricEvent {
+    event(
+        MetricUpdate::Tsc(Box::new(crate::metrics::tsc::TscMetrics {
+            frequency_hz: sequence as f64,
+        })),
+        sequence * 1000,
+        (sequence + 1) * 1000,
+    )
+}
 
 /// A config of two counters in one group on units 0-2 and 4 of package 0,
 /// started `started_at_ms` after the Unix epoch. CHA configs carry filters.
@@ -54,28 +100,23 @@ pub fn pmu_config(box_type: BoxType, config_id: u64, started_at_ms: u64) -> PmuC
     }
 }
 
-/// Counts `value` on counter 0 and `2 * value` on counter 1, over half a
-/// second.
+/// Populate just the configured series, with `value` on slot 0 and twice
+/// that on slot 1, over half a second.
 pub fn uncore_counts(config: PmuConfig, value: u64) -> UncoreCounts {
-    UncoreCounts {
-        config,
-        counts: [(0, value), (1, 2 * value)]
-            .into_iter()
-            .map(|(slot, value)| UnitCount {
-                package: 0,
-                unit: CountUnit::Sum,
-                group: 0,
-                slot: CounterSlot::General(slot),
-                value,
-            })
-            .collect(),
-        running: vec![GroupRunning {
-            package: 0,
-            group: 0,
-            seconds: 0.5,
-        }],
-        first_group: None,
+    let mut counts = CountAccumulator::new(config).counts();
+    for count in &mut counts.counts {
+        count.value = match count.slot {
+            CounterSlot::General(index) => (u64::from(index) + 1) * value,
+            CounterSlot::Fixed => value,
+        };
     }
+    for time in &mut counts.running {
+        time.seconds = 0.5;
+    }
+    for time in &mut counts.unit_running {
+        time.seconds = 0.5;
+    }
+    counts
 }
 
 /// A slice of a config sample: its duration and the positions of its groups
@@ -325,7 +366,11 @@ fn phase_locked_rates(
                 let group = &program.groups[position];
                 for (&package, units) in &group.units {
                     accumulator
-                        .add_running(package, group.index, duration)
+                        .add_unit_running(
+                            units
+                                .iter()
+                                .map(|&unit| (package, group.index, unit, duration)),
+                        )
                         .unwrap();
                     for &unit in units {
                         for counter in &group.counters {
@@ -425,6 +470,7 @@ pub fn assert_unbiased_over_windows(
 /// loop does with it. A config's counts grow by 10 on each sample.
 pub struct FakeCollector {
     log: mpsc::UnboundedSender<String>,
+    clock: Option<watch::Receiver<SystemTime>>,
     default: MetricUpdate,
     set_config_error: Option<String>,
     config: Option<(PmuConfig, u64)>,
@@ -436,12 +482,19 @@ impl FakeCollector {
         let (log, log_rx) = mpsc::unbounded_channel();
         let collector = Self {
             log,
+            clock: None,
             default,
             set_config_error: None,
             config: None,
         };
 
         (collector, log_rx)
+    }
+
+    /// Drive both the collector's wall clock and its dwells from the test.
+    pub fn with_clock(mut self, clock: watch::Receiver<SystemTime>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Fails every `set_config` with `error`.
@@ -453,10 +506,15 @@ impl FakeCollector {
     }
 
     async fn sleep(&self, sample: &str, interval: Duration) {
+        let target = self.now() + interval;
         let _ = self.log.send(format!("{sample} started"));
         let mut cancelled =
             CancelledSample(Some((self.log.clone(), format!("{sample} cancelled"))));
-        tokio::time::sleep(interval).await;
+        if let Some(mut clock) = self.clock.clone() {
+            clock.wait_for(|&now| now >= target).await.unwrap();
+        } else {
+            tokio::time::sleep(interval).await;
+        }
         cancelled.0 = None;
     }
 }
@@ -473,6 +531,12 @@ impl Drop for CancelledSample {
 }
 
 impl ConfigurableCollector for FakeCollector {
+    fn now(&self) -> SystemTime {
+        self.clock
+            .as_ref()
+            .map_or_else(SystemTime::now, |clock| *clock.borrow())
+    }
+
     async fn sample_update(&mut self, interval: Duration) -> Result<MetricUpdate, String> {
         self.sleep("sample", interval).await;
         Ok(self.default.clone())
@@ -493,6 +557,18 @@ impl ConfigurableCollector for FakeCollector {
         });
         if let Some(error) = &self.set_config_error {
             return Err(error.clone());
+        }
+        if let Some(config) = &config
+            && config.program.box_type == BoxType::Irp
+        {
+            // Use the Skylake IRP collector's validation against the fake topology.
+            super::uncore::config::check_config(
+                config,
+                BoxType::Irp,
+                &self.config_units(),
+                2,
+                false,
+            )?;
         }
         self.config = config.map(|config| (config, 0));
         Ok(())

@@ -6,16 +6,20 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+use super::filtered;
+use super::hsx_skx as msrs;
+use super::prometheus::{self, ChaScopeLabels};
+use super::sampling::{MeasurementSlice, Partition, SamplingPhase};
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal::arch::skx::pmon;
 use crate::metal::msr::Msr;
 use crate::metal::pci;
 use crate::metrics::EventProfile;
 use crate::metrics::cha::{
-    CHA_COUNTER_COUNT, ChaEventKind, ChaEventMeasurement, ChaRequestLocality, ChaTransactionLabel,
-    LLC_LOOKUP_STATES, bytes_per_second, event_rate, linux_uncore_unit_ids,
-    llc_lookup_metrics_for_states, llc_victim_metrics, pci_location_for_cpu, required_measurement,
-    scale_measurement_value,
+    CHA_COUNTER_COUNT, ChaEventKind, ChaEventMeasurement, ChaMeasurementAccumulator,
+    ChaRequestLocality, ChaTransactionLabel, LLC_LOOKUP_STATES, event_rate, ha_request_metrics,
+    linux_uncore_unit_ids, llc_lookup_metrics_for_states, llc_victim_metrics, pci_location_for_cpu,
+    request_queue_metrics, required_measurement, sf_eviction_metrics, transaction_metrics,
 };
 pub use crate::metrics::cha::{
     ChaCacheState, ChaEvictionMetrics, ChaHaRequestLocality, ChaHaRequestMetrics,
@@ -25,14 +29,12 @@ pub use crate::metrics::cha::{
     ChaTorInsertMetrics, ChaTorOpcode, ChaTorResult, ChaTransactionMetrics, ChaTransactionResult,
     ChaTransactionResultMetrics,
 };
-use crate::metrics::common::topology_label;
-use crate::metrics::uncore::skx::{
-    SKX_UNCORE_COUNTER_WIDTH, UncoreScope, frequency_hz, mask_counter, measurement_round_count,
-    queue_residency_seconds, ratio, uncore_leaders,
-};
+use crate::metrics::common::{BYTES_PER_CACHE_LINE, ratio_f64, topology_label};
+use crate::metrics::uncore;
+use crate::metrics::uncore::config::{self, ConfigBox};
+use crate::metrics::uncore::skx::{UncoreScope, uncore_leaders};
 use crate::pmu_config::types::{
-    BoxType, ChaFilters, CountAccumulator, CounterSlot, Grouping, PmuConfig, ProgrammedBoxType,
-    ProgrammedGroup, UncoreCounts, temporal_first_group,
+    ChaFilters, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
 const SKX_CHA_EVENT_GROUP_COUNT: usize = 37;
@@ -41,12 +43,7 @@ const SKX_CAPID_DEVICE_ID: u16 = 0x2083;
 const SKX_CHA_CAPID6_MASK: u32 = (1_u32 << SKX_MAX_CHA_COUNT) - 1;
 const SKX_MAX_CHA_COUNT: usize = 28;
 
-const CHA_COUNTER_BASE: u64 = 0x0e08;
-const CHA_CONTROL_BASE: u64 = 0x0e01;
-const CHA_FILTER0_BASE: u64 = 0x0e05;
-const CHA_FILTER1_BASE: u64 = 0x0e06;
-const CHA_UNIT_CONTROL_BASE: u64 = 0x0e00;
-const CHA_UNIT_STRIDE: u64 = 0x10;
+const BOXES: &str = "Skylake-SP CHA boxes";
 
 pub(crate) const CHA_FILTER0_STATE_SHIFT: u32 = 17;
 pub(crate) const CHA_FILTER1_REMOTE_BIT: u32 = 1 << 0;
@@ -753,11 +750,6 @@ pub(crate) fn event_group_count(profile: EventProfile) -> usize {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ChaUnitReading {
-    counters: [u64; CHA_COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug)]
 struct ChaUnit {
     cpu: u32,
     id: usize,
@@ -773,57 +765,26 @@ impl ChaUnit {
     }
 
     fn program(self, group: ChaEventGroup, locality: ChaRequestLocality) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-
-        msr.write(
-            cha_filter0_offset(self.id),
-            u64::from(group.filter0.value()),
-        )?;
-        msr.write(
-            cha_filter1_offset(self.id),
-            u64::from(programmed_filter1(group, locality)),
-        )?;
-
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            msr.write(
-                cha_control_offset(self.id, counter_index),
-                u64::from(pmon::counter_control(event.event, event.umask, true)),
-            )?;
-        }
-
-        Ok(())
-    }
-
-    fn read(self) -> Result<ChaUnitReading, String> {
-        Ok(ChaUnitReading {
-            counters: [
-                self.read_counter(0).map(mask_cha_counter)?,
-                self.read_counter(1).map(mask_cha_counter)?,
-                self.read_counter(2).map(mask_cha_counter)?,
-                self.read_counter(3).map(mask_cha_counter)?,
-            ],
-        })
+        let filters = ChaFilters {
+            filter0: u64::from(group.filter0.value()),
+            filter1: u64::from(programmed_filter1(group, locality)),
+        };
+        let controls = group
+            .events
+            .map(|event| u64::from(pmon::counter_control(event.event, event.umask, true)));
+        uncore::write_msrs(self.cpu, msrs::event_writes(self.id, filters, controls))
     }
 
     fn unfreeze(self) -> Result<(), String> {
         self.write_unit_control(u64::from(pmon::UNIT_UNFREEZE))
     }
 
-    fn write(self, writes: &[(u64, u64)]) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for &(address, value) in writes {
-            msr.write(address, value)?;
-        }
-
-        Ok(())
-    }
-
     fn read_counter(self, counter_index: usize) -> Result<u64, String> {
-        Msr::open_readonly(self.cpu)?.read(cha_counter_offset(self.id, counter_index))
+        Msr::open_readonly(self.cpu)?.read(msrs::counter_offset(self.id, counter_index))
     }
 
     fn write_unit_control(self, value: u64) -> Result<(), String> {
-        Msr::open(self.cpu)?.write(cha_unit_control_offset(self.id), value)
+        Msr::open(self.cpu)?.write(msrs::unit_control_offset(self.id), value)
     }
 }
 
@@ -843,82 +804,9 @@ impl ChaPackage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ChaMeasurementSlice {
-    duration: Duration,
-    groups: [Option<ChaEventGroup>; CHA_COUNTER_COUNT],
-    partition_offset: usize,
-    partition_width: usize,
-}
+type ChaMeasurementSlice = MeasurementSlice<ChaEventGroup>;
 
-#[derive(Clone, Copy, Debug)]
-struct ChaMeasurement {
-    enabled: Duration,
-    represented_unit_count: u64,
-    running: Duration,
-    unit_scale: f64,
-}
-
-#[derive(Debug, Default)]
-struct ChaMeasurementAccumulator {
-    measurements: BTreeMap<UncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>>,
-}
-
-impl ChaMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: UncoreScope,
-        kind: ChaEventKind,
-        value: u64,
-        measurement: ChaMeasurement,
-    ) {
-        if kind == ChaEventKind::Unused {
-            return;
-        }
-
-        let scaled_value = if kind.is_clockticks() {
-            value
-        } else {
-            (value as f64 * measurement.unit_scale) as u64
-        };
-
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| {
-                event_measurement.add(
-                    scaled_value,
-                    measurement.running,
-                    measurement.represented_unit_count,
-                )
-            })
-            .or_insert(ChaEventMeasurement {
-                enabled: measurement.enabled,
-                represented_unit_count: measurement.represented_unit_count,
-                running: measurement.running,
-                value: scaled_value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<UncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>> {
-        self.measurements
-    }
-}
-
-#[derive(Debug)]
-struct ChaTransactionScopeMetrics {
-    results: Vec<ChaTransactionResultMetrics>,
-    totals: Vec<ChaTransactionMetrics>,
-}
-
-/// How long one CHA event group counted during a sample.
+/// Sum of each slice's mean enabled seconds over the group's participating CHAs.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ChaEventGroupTiming {
     pub group: String,
@@ -994,15 +882,7 @@ impl SkxChaMetrics {
 
         for (scope, scope_measurements) in measurements {
             if measured.contains(&ChaEventKind::EvictionClockticks) {
-                let eviction_clockticks =
-                    required_measurement(&scope_measurements, ChaEventKind::EvictionClockticks)?;
-                scopes.push(ChaScopeMetrics {
-                    frequency_hz: frequency_hz(
-                        eviction_clockticks.value,
-                        eviction_clockticks.running,
-                    ),
-                    scope,
-                });
+                scopes.push(super::scope_metrics(scope, &scope_measurements)?);
                 evictions.push(eviction_metrics(scope, &scope_measurements)?);
             }
             if measured.contains(&ChaEventKind::HaRequest(
@@ -1046,8 +926,12 @@ impl SkxChaMetrics {
                 &tor_opcodes,
             )?);
 
-            let transaction_scope_metrics =
-                transaction_metrics(scope, &scope_measurements, &measured)?;
+            let transaction_scope_metrics = transaction_metrics(
+                scope,
+                &scope_measurements,
+                CHA_TRANSACTIONS.map(ChaTransactionKind::label),
+                Some(&measured),
+            )?;
             transaction_results.extend(transaction_scope_metrics.results);
             transactions.extend(transaction_scope_metrics.totals);
         }
@@ -1080,19 +964,34 @@ fn measured_event_kinds(groups: &[ChaEventGroup]) -> BTreeSet<ChaEventKind> {
         .collect()
 }
 
+fn record_slice(
+    partitions: &[Partition<UncoreScope, ChaEventGroup>],
+    measurements: &mut ChaMeasurementAccumulator,
+    group_running: &mut BTreeMap<ChaGroupId, f64>,
+) {
+    // Group timing has no package label. Weight each physical CHA equally
+    // even when packages have different numbers of participants.
+    let mut times = BTreeMap::new();
+    for partition in partitions {
+        let (seconds, participants) = times.entry(partition.group.id).or_insert((0.0, 0));
+        *seconds += partition.unit_seconds;
+        *participants += partition.participants;
+        measurements.add_partition(partition, partition.group.events.map(|event| event.kind));
+    }
+    for (group, (seconds, participants)) in times {
+        *group_running.entry(group).or_default() += ratio_f64(seconds, participants as f64);
+    }
+}
+
 fn event_group_timings(
     groups: &[ChaEventGroup],
-    group_running: &BTreeMap<ChaGroupId, Duration>,
+    group_running: &BTreeMap<ChaGroupId, f64>,
 ) -> Vec<ChaEventGroupTiming> {
     groups
         .iter()
         .map(|group| ChaEventGroupTiming {
             group: group.id.label(),
-            running_seconds: group_running
-                .get(&group.id)
-                .copied()
-                .unwrap_or_default()
-                .as_secs_f64(),
+            running_seconds: group_running.get(&group.id).copied().unwrap_or_default(),
         })
         .collect()
 }
@@ -1102,25 +1001,16 @@ pub struct SkxChaCollector {
     /// The PMU config counted instead of `groups`, with its counts so far.
     config: Option<CountAccumulator>,
     groups: &'static [ChaEventGroup],
-    multiplex_mode: ChaMultiplexMode,
-    next_group: usize,
-    next_partition_offset: usize,
+    phase: SamplingPhase,
     packages: Vec<ChaPackage>,
     request_locality: ChaRequestLocality,
+    topology: config::ConfigTopology<ChaUnit>,
 }
 
 impl SkxChaCollector {
     /// The CHA ids of each package that PMU configs can program.
     pub fn config_units(&self) -> BTreeMap<u16, BTreeSet<u16>> {
-        self.packages
-            .iter()
-            .map(|package| {
-                (
-                    package.scope.package_id as u16,
-                    package.units.iter().map(|unit| unit.id as u16).collect(),
-                )
-            })
-            .collect()
+        self.topology.units()
     }
 
     pub fn has_config(&self) -> bool {
@@ -1133,41 +1023,7 @@ impl SkxChaCollector {
     /// The default samples need no reset: they program every CHA they read
     /// in every slice.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        let Some(config) = config else {
-            self.config = None;
-            return Ok(());
-        };
-
-        let program = &config.program;
-        if program.box_type != BoxType::Cha {
-            return Err(format!(
-                "CHA collector cannot run {} configs",
-                program.box_type.label()
-            ));
-        }
-        let host_units = self.config_units();
-        for group in &program.groups {
-            for (package, units) in &group.units {
-                let host = host_units.get(package).ok_or_else(|| {
-                    format!(
-                        "CHA config group {} runs in package {package}, which this host lacks",
-                        group.index
-                    )
-                })?;
-                if let Some(unit) = units.difference(host).next() {
-                    return Err(format!(
-                        "CHA config group {} runs on CHA {unit}, which package {package} lacks",
-                        group.index
-                    ));
-                }
-            }
-            cha_config_filters(group)?;
-            for counter in &group.counters {
-                cha_config_counter_index(counter.slot)?;
-            }
-        }
-
-        self.config = Some(CountAccumulator::new(config));
+        self.config = filtered::prepare_config(&self.topology, config, "CHA", BOXES, None)?;
         Ok(())
     }
 
@@ -1178,58 +1034,34 @@ impl SkxChaCollector {
         interval: Duration,
         cycle: u64,
     ) -> Result<UncoreCounts, String> {
-        let accumulator = self
-            .config
-            .as_mut()
-            .ok_or_else(|| "CHA collector has no PMU config to sample".to_string())?;
+        let accumulator = super::active_config(&mut self.config)?;
         if interval.is_zero() {
             return Err("CHA measure interval must be non-zero".to_string());
         }
-        let program = accumulator.config().program.clone();
-
-        for slice in cha_config_schedule(&program, interval, cycle) {
-            let units = cha_config_units(&self.packages, &program, &slice)?;
-            for unit in &units {
-                unit.cha.write(&cha_config_unit_writes(
-                    unit.cha.id,
-                    &program.groups[unit.group],
-                )?)?;
-            }
-
-            let started_at = Instant::now();
-            for unit in &units {
-                unit.cha.unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for unit in &units {
-                unit.cha.freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let readings = units
-                .iter()
-                .map(|unit| unit.read(&program.groups[unit.group]))
-                .collect::<Result<Vec<_>, String>>()?;
-            add_cha_config_slice(accumulator, &program, &slice, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        self.topology.sample(accumulator, interval, cycle).await
     }
 }
 
 impl SkxChaCollector {
     pub fn new(architecture: &Architecture) -> Result<Self, String> {
-        let packages = discover_packages(architecture.intel_server_model())?;
-        probe_writable_msrs(&packages)?;
+        let collector = Self::from_packages(discover_packages(architecture.intel_server_model())?)?;
+        probe_writable_msrs(&collector.packages)?;
+        Ok(collector)
+    }
 
+    fn from_packages(packages: Vec<ChaPackage>) -> Result<Self, String> {
+        let topology = config::ConfigTopology::from_units(
+            "SKX CHA",
+            packages.iter().map(|p| (p.scope, p.units.as_slice())),
+            |unit| unit.id,
+        )?;
         Ok(Self {
             config: None,
             groups: &SKX_CHA_EVENT_GROUPS,
-            multiplex_mode: ChaMultiplexMode::default(),
-            next_group: 0,
-            next_partition_offset: 0,
+            phase: SamplingPhase::default(),
             packages,
             request_locality: ChaRequestLocality::default(),
+            topology,
         })
     }
 
@@ -1243,7 +1075,7 @@ impl SkxChaCollector {
 
     pub fn set_event_profile(&mut self, profile: EventProfile) {
         self.groups = skx_cha_event_groups(profile);
-        self.next_group = 0;
+        self.phase.restart_groups();
     }
 
     pub fn set_request_locality(&mut self, locality: ChaRequestLocality) {
@@ -1251,13 +1083,12 @@ impl SkxChaCollector {
     }
 
     pub fn set_multiplex_mode(&mut self, mode: ChaMultiplexMode) {
-        if let Err(error) = self.validate_multiplex_mode(mode) {
-            eprintln!("ocellus: disabling CHA spatial multiplexing: {error}");
-            self.multiplex_mode = ChaMultiplexMode::Temporal;
-            return;
-        }
-
-        self.multiplex_mode = mode;
+        self.phase.set_mode(
+            mode,
+            "CHA",
+            "CHA",
+            self.packages.iter().map(|p| (p.scope, p.units.len())),
+        );
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<SkxChaMetrics, String> {
@@ -1265,184 +1096,38 @@ impl SkxChaCollector {
             return Err("CHA measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = ChaMeasurementAccumulator::new();
-        let packages = &self.packages;
-
+        let mut measurements = ChaMeasurementAccumulator::default();
         let slices = self.schedule(interval);
         let measured_slice_count = slices.len();
-        let mut group_running = BTreeMap::<ChaGroupId, Duration>::new();
+        let mut group_running = BTreeMap::<ChaGroupId, f64>::new();
         let window_started_at = Instant::now();
 
         for slice in slices {
-            program_packages(packages, slice, self.request_locality)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(packages)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_packages(packages)?;
-            let running = started_at.elapsed();
-
-            for group in slice.groups.into_iter().flatten() {
-                *group_running.entry(group.id).or_default() += running;
-            }
-            read_packages(packages, interval, running, slice, &mut measurements)?;
+            let partitions = slice
+                .measure(
+                    self.packages
+                        .iter()
+                        .map(|package| (package.scope, package.units.as_slice())),
+                    ChaUnit::freeze_and_reset,
+                    |unit, group| unit.program(group, self.request_locality),
+                )
+                .await?;
+            record_slice(&partitions, &mut measurements, &mut group_running);
         }
 
         let sample_window = window_started_at.elapsed();
-        self.rotate_schedule(measured_slice_count);
-
-        SkxChaMetrics::from_measurements(
+        let metrics = SkxChaMetrics::from_measurements(
             self.groups,
-            measurements.into_measurements(),
+            measurements.scopes,
             event_group_timings(self.groups, &group_running),
             sample_window,
-        )
-    }
-
-    fn rotate_schedule(&mut self, measured_slice_count: usize) {
-        self.next_group = (self.next_group + self.multiplex_mode.partitions()) % self.groups.len();
-        self.next_partition_offset = self
-            .next_partition_offset
-            .wrapping_add(measured_slice_count);
-    }
-
-    #[cfg(test)]
-    fn rotate_group(&mut self) {
-        self.rotate_schedule(1);
+        )?;
+        self.phase.advance(self.groups.len(), measured_slice_count);
+        Ok(metrics)
     }
 
     fn schedule(&self, interval: Duration) -> Vec<ChaMeasurementSlice> {
-        let group_count = self.groups.len();
-        let partitions = self.multiplex_mode.partitions();
-        let slice_count_per_round = group_count.div_ceil(partitions);
-        let round_count = measurement_round_count(interval, slice_count_per_round);
-        let slice_count = slice_count_per_round * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for round in 0..round_count {
-            for slice_index in 0..slice_count_per_round {
-                let first_group_offset = slice_index * partitions;
-                let groups = self.slice_groups(first_group_offset, partitions, group_count);
-
-                slices.push(ChaMeasurementSlice {
-                    duration: slice_duration,
-                    groups,
-                    partition_offset: self.next_partition_offset
-                        + (round * slice_count_per_round)
-                        + slice_index,
-                    partition_width: partitions,
-                });
-            }
-        }
-
-        slices
-    }
-
-    fn slice_groups(
-        &self,
-        first_group_offset: usize,
-        partitions: usize,
-        group_count: usize,
-    ) -> [Option<ChaEventGroup>; CHA_COUNTER_COUNT] {
-        let mut groups = [None; CHA_COUNTER_COUNT];
-
-        for (partition, group) in groups.iter_mut().enumerate().take(partitions) {
-            let group_offset = first_group_offset + partition;
-            if group_offset < group_count {
-                let group_index = (self.next_group + group_offset) % group_count;
-                *group = Some(self.groups[group_index]);
-            }
-        }
-
-        groups
-    }
-
-    fn validate_multiplex_mode(&self, mode: ChaMultiplexMode) -> Result<(), String> {
-        let partitions = mode.partitions();
-
-        if partitions == 0 || partitions > CHA_COUNTER_COUNT {
-            return Err(format!(
-                "CHA spatial partitions must be between 1 and {CHA_COUNTER_COUNT}"
-            ));
-        }
-
-        for package in &self.packages {
-            if partitions > package.units.len() {
-                return Err(format!(
-                    "CHA spatial partitions ({partitions}) exceed discovered CHA units ({}) for package {:?}",
-                    package.units.len(),
-                    package.scope
-                ));
-            }
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaHaRequestBandwidthLabels {
-    die: String,
-    die_group: String,
-    locality: String,
-    operation: String,
-    package: String,
-}
-
-impl ChaHaRequestBandwidthLabels {
-    fn new(
-        scope: UncoreScope,
-        locality: ChaHaRequestLocality,
-        operation: ChaRequestOperation,
-    ) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            locality: locality.label().to_string(),
-            operation: operation.label().to_string(),
-            package: scope.package_id.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaHaRequestRatioLabels {
-    die: String,
-    die_group: String,
-    operation: String,
-    package: String,
-}
-
-impl ChaHaRequestRatioLabels {
-    fn new(scope: UncoreScope, operation: ChaRequestOperation) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            operation: operation.label().to_string(),
-            package: scope.package_id.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaLlcLookupLabels {
-    die: String,
-    die_group: String,
-    operation: String,
-    package: String,
-    state: String,
-}
-
-impl ChaLlcLookupLabels {
-    fn from_metric(metric: ChaLlcLookupMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            operation: metric.operation.label().to_string(),
-            package: metric.scope.package_id.to_string(),
-            state: metric.state.label().to_string(),
-        }
+        self.phase.schedule(self.groups, interval)
     }
 }
 
@@ -1466,25 +1151,6 @@ impl ChaNoCreditLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaRequestQueueLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    source: String,
-}
-
-impl ChaRequestQueueLabels {
-    fn from_metric(metric: ChaRequestQueueMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            source: metric.source.label().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
 struct ChaRxcLabels {
     die: String,
     die_group: String,
@@ -1499,51 +1165,6 @@ impl ChaRxcLabels {
             die_group: topology_label(metric.scope.die_group_id),
             package: metric.scope.package_id.to_string(),
             queue: metric.queue.label().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaScopeLabels {
-    die: String,
-    die_group: String,
-    package: String,
-}
-
-impl ChaScopeLabels {
-    fn from_scope(scope: UncoreScope) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            package: scope.package_id.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaStateLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    state: String,
-}
-
-impl ChaStateLabels {
-    fn from_llc_victim(metric: ChaLlcVictimMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            state: metric.state.label().to_string(),
-        }
-    }
-
-    fn from_sf_eviction(metric: ChaSfEvictionMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            state: metric.state.label().to_string(),
         }
     }
 }
@@ -1576,128 +1197,39 @@ impl ChaTorInsertLabels {
     }
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaTransactionLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    transaction: String,
-}
-
-impl ChaTransactionLabels {
-    fn from_metric(metric: ChaTransactionMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            transaction: metric.transaction.as_str().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaTransactionResultLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    result: String,
-    transaction: String,
-}
-
-impl ChaTransactionResultLabels {
-    fn from_metric(metric: ChaTransactionResultMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            package: metric.scope.package_id.to_string(),
-            result: metric.result.label().to_string(),
-            transaction: metric.transaction.as_str().to_string(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct SkxChaPrometheusMetrics {
+    cha: prometheus::Metrics,
     eviction_bandwidth_bytes_per_second: Family<ChaScopeLabels, Gauge<f64, AtomicU64>>,
     eviction_latency_seconds: Family<ChaScopeLabels, Gauge<f64, AtomicU64>>,
     eviction_occupancy_entries: Family<ChaScopeLabels, Gauge<f64, AtomicU64>>,
-    frequency_hz: Family<ChaScopeLabels, Gauge<f64, AtomicU64>>,
     group_running_seconds: Family<ChaEventGroupLabels, Gauge<f64, AtomicU64>>,
-    ha_request_bandwidth_bytes_per_second:
-        Family<ChaHaRequestBandwidthLabels, Gauge<f64, AtomicU64>>,
-    ha_request_local_ratio: Family<ChaHaRequestRatioLabels, Gauge<f64, AtomicU64>>,
-    llc_lookup_bytes_per_second: Family<ChaLlcLookupLabels, Gauge<f64, AtomicU64>>,
-    llc_victims_per_second: Family<ChaStateLabels, Gauge<f64, AtomicU64>>,
     no_credit_ratio: Family<ChaNoCreditLabels, Gauge<f64, AtomicU64>>,
-    request_queue_occupancy_entries: Family<ChaRequestQueueLabels, Gauge<f64, AtomicU64>>,
     rxc_inserts_per_second: Family<ChaRxcLabels, Gauge<f64, AtomicU64>>,
     rxc_latency_seconds: Family<ChaRxcLabels, Gauge<f64, AtomicU64>>,
     rxc_occupancy_entries: Family<ChaRxcLabels, Gauge<f64, AtomicU64>>,
     sample_window_seconds: Gauge<f64, AtomicU64>,
-    sf_eviction_bytes_per_second: Family<ChaStateLabels, Gauge<f64, AtomicU64>>,
     tor_inserts_per_second: Family<ChaTorInsertLabels, Gauge<f64, AtomicU64>>,
-    transaction_bandwidth_bytes_per_second: Family<ChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_hit_rate: Family<ChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_latency_seconds: Family<ChaTransactionLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_bandwidth_bytes_per_second:
-        Family<ChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_inserts_per_second:
-        Family<ChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_latency_seconds: Family<ChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
-    transaction_result_occupancy_entries: Family<ChaTransactionResultLabels, Gauge<f64, AtomicU64>>,
 }
 
 impl SkxChaPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
         let metrics = Self {
-            eviction_bandwidth_bytes_per_second:
-                Family::<ChaScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            eviction_latency_seconds: Family::<ChaScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            eviction_occupancy_entries: Family::<ChaScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            frequency_hz: Family::<ChaScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            group_running_seconds: Family::<ChaEventGroupLabels, Gauge<f64, AtomicU64>>::default(),
-            ha_request_bandwidth_bytes_per_second: Family::<
-                ChaHaRequestBandwidthLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            ha_request_local_ratio:
-                Family::<ChaHaRequestRatioLabels, Gauge<f64, AtomicU64>>::default(),
-            llc_lookup_bytes_per_second:
-                Family::<ChaLlcLookupLabels, Gauge<f64, AtomicU64>>::default(),
-            llc_victims_per_second: Family::<ChaStateLabels, Gauge<f64, AtomicU64>>::default(),
-            no_credit_ratio: Family::<ChaNoCreditLabels, Gauge<f64, AtomicU64>>::default(),
-            request_queue_occupancy_entries:
-                Family::<ChaRequestQueueLabels, Gauge<f64, AtomicU64>>::default(),
-            rxc_inserts_per_second: Family::<ChaRxcLabels, Gauge<f64, AtomicU64>>::default(),
-            rxc_latency_seconds: Family::<ChaRxcLabels, Gauge<f64, AtomicU64>>::default(),
-            rxc_occupancy_entries: Family::<ChaRxcLabels, Gauge<f64, AtomicU64>>::default(),
-            sample_window_seconds: Gauge::<f64, AtomicU64>::default(),
-            sf_eviction_bytes_per_second: Family::<ChaStateLabels, Gauge<f64, AtomicU64>>::default(
+            cha: prometheus::Metrics::register(
+                registry,
+                "Skylake-SP LLC victims per second by state (M, E, S or F). The default profile counts local and remote lines unless restricted to local requests. The mem-io-basic profile selects local lines only",
+                prometheus::SF_COMPONENTS_HELP,
             ),
-            tor_inserts_per_second: Family::<ChaTorInsertLabels, Gauge<f64, AtomicU64>>::default(),
-            transaction_bandwidth_bytes_per_second: Family::<
-                ChaTransactionLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_hit_rate: Family::<ChaTransactionLabels, Gauge<f64, AtomicU64>>::default(),
-            transaction_latency_seconds:
-                Family::<ChaTransactionLabels, Gauge<f64, AtomicU64>>::default(),
-            transaction_result_bandwidth_bytes_per_second: Family::<
-                ChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_inserts_per_second: Family::<
-                ChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_latency_seconds: Family::<
-                ChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            transaction_result_occupancy_entries: Family::<
-                ChaTransactionResultLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
+            eviction_bandwidth_bytes_per_second: Family::default(),
+            eviction_latency_seconds: Family::default(),
+            eviction_occupancy_entries: Family::default(),
+            group_running_seconds: Family::default(),
+            no_credit_ratio: Family::default(),
+            rxc_inserts_per_second: Family::default(),
+            rxc_latency_seconds: Family::default(),
+            rxc_occupancy_entries: Family::default(),
+            sample_window_seconds: Gauge::default(),
+            tor_inserts_per_second: Family::default(),
         };
 
         registry.register(
@@ -1712,48 +1244,18 @@ impl SkxChaPrometheusMetrics {
         );
         registry.register(
             "ocellus_cha_eviction_occupancy_entries",
-            "Average CHA eviction occupancy in entries",
+            "Time-average of aggregate eviction occupancy in entries across represented CHAs",
             metrics.eviction_occupancy_entries.clone(),
         );
         registry.register(
-            "ocellus_cha_frequency_hz",
-            "Interval-derived CHA clock frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
             "ocellus_cha_group_running_seconds",
-            "Time each CHA event group counted during the last sample in seconds; divide by ocellus_cha_sample_window_seconds for its duty cycle",
+            "Sum of per-slice mean enabled seconds across participating CHAs for each group in the last sample. Divide by ocellus_cha_sample_window_seconds for its duty cycle",
             metrics.group_running_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_cha_ha_request_bandwidth_bytes_per_second",
-            "Interval-derived CHA HA request bandwidth in bytes per second",
-            metrics.ha_request_bandwidth_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_ha_request_local_ratio",
-            "Interval-derived CHA HA request local ratio",
-            metrics.ha_request_local_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_cha_llc_lookup_bytes_per_second",
-            "Interval-derived CHA LLC lookup bandwidth in bytes per second",
-            metrics.llc_lookup_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_llc_victims_per_second",
-            "Interval-derived CHA LLC victims per second",
-            metrics.llc_victims_per_second.clone(),
         );
         registry.register(
             "ocellus_cha_no_credit_ratio",
             "Average CHA no-credit cycles ratio",
             metrics.no_credit_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_cha_request_queue_occupancy_entries",
-            "Average CHA request queue occupancy in entries",
-            metrics.request_queue_occupancy_entries.clone(),
         );
         registry.register(
             "ocellus_cha_rxc_inserts_per_second",
@@ -1767,60 +1269,18 @@ impl SkxChaPrometheusMetrics {
         );
         registry.register(
             "ocellus_cha_rxc_occupancy_entries",
-            "Average CHA RxC queue occupancy in entries",
+            "Time-average of aggregate RxC queue occupancy in entries across represented CHAs",
             metrics.rxc_occupancy_entries.clone(),
         );
         registry.register(
             "ocellus_cha_sample_window_seconds",
-            "Wall time the last CHA sample took in seconds, including programming",
+            "Wall time in seconds of the last CHA sample including programming and reads, independent of scrape cadence",
             metrics.sample_window_seconds.clone(),
         );
         registry.register(
-            "ocellus_cha_sf_eviction_bytes_per_second",
-            "Interval-derived CHA snoop filter eviction bandwidth in bytes per second",
-            metrics.sf_eviction_bytes_per_second.clone(),
-        );
-        registry.register(
             "ocellus_cha_tor_inserts_per_second",
-            "Interval-derived CHA TOR inserts per second by opcode; the four counts of one opcode share a time slice",
+            "CHA TOR inserts per second by opcode. The four counts of one opcode share a slice. All includes misses",
             metrics.tor_inserts_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_bandwidth_bytes_per_second",
-            "Interval-derived CHA transaction bandwidth in bytes per second",
-            metrics.transaction_bandwidth_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_hit_rate",
-            "Interval-derived CHA transaction hit rate",
-            metrics.transaction_hit_rate.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_latency_seconds",
-            "Interval-derived CHA transaction latency in seconds",
-            metrics.transaction_latency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_bandwidth_bytes_per_second",
-            "Interval-derived CHA transaction result bandwidth in bytes per second",
-            metrics
-                .transaction_result_bandwidth_bytes_per_second
-                .clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_inserts_per_second",
-            "Interval-derived CHA transaction result inserts per second",
-            metrics.transaction_result_inserts_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_latency_seconds",
-            "Interval-derived CHA transaction result residency latency in seconds",
-            metrics.transaction_result_latency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_cha_transaction_result_occupancy_entries",
-            "Average CHA transaction result occupancy in entries",
-            metrics.transaction_result_occupancy_entries.clone(),
         );
 
         metrics
@@ -1843,11 +1303,16 @@ impl SkxChaPrometheusMetrics {
                 .set(metric.inserts_per_second);
         }
 
-        for scope in metrics.scopes {
-            self.frequency_hz
-                .get_or_create(&ChaScopeLabels::from_scope(scope.scope))
-                .set(scope.frequency_hz);
-        }
+        self.cha.update(super::ChaSample {
+            scopes: metrics.scopes,
+            llc_lookups: metrics.llc_lookups,
+            llc_victims: metrics.llc_victims,
+            transaction_results: metrics.transaction_results,
+            transactions: metrics.transactions,
+            ha_requests: metrics.ha_requests,
+            request_queues: metrics.request_queues,
+            sf_evictions: metrics.sf_evictions,
+        });
 
         for metric in metrics.evictions {
             let labels = ChaScopeLabels::from_scope(metric.scope);
@@ -1863,71 +1328,10 @@ impl SkxChaPrometheusMetrics {
                 .set(metric.occupancy_entries);
         }
 
-        for metric in metrics.ha_requests {
-            self.ha_request_bandwidth_bytes_per_second
-                .get_or_create(&ChaHaRequestBandwidthLabels::new(
-                    metric.scope,
-                    ChaHaRequestLocality::Local,
-                    ChaRequestOperation::Read,
-                ))
-                .set(metric.local_read_bytes_per_second);
-            self.ha_request_bandwidth_bytes_per_second
-                .get_or_create(&ChaHaRequestBandwidthLabels::new(
-                    metric.scope,
-                    ChaHaRequestLocality::Local,
-                    ChaRequestOperation::Write,
-                ))
-                .set(metric.local_write_bytes_per_second);
-            self.ha_request_bandwidth_bytes_per_second
-                .get_or_create(&ChaHaRequestBandwidthLabels::new(
-                    metric.scope,
-                    ChaHaRequestLocality::Remote,
-                    ChaRequestOperation::Read,
-                ))
-                .set(metric.remote_read_bytes_per_second);
-            self.ha_request_bandwidth_bytes_per_second
-                .get_or_create(&ChaHaRequestBandwidthLabels::new(
-                    metric.scope,
-                    ChaHaRequestLocality::Remote,
-                    ChaRequestOperation::Write,
-                ))
-                .set(metric.remote_write_bytes_per_second);
-            self.ha_request_local_ratio
-                .get_or_create(&ChaHaRequestRatioLabels::new(
-                    metric.scope,
-                    ChaRequestOperation::Read,
-                ))
-                .set(metric.local_read_ratio);
-            self.ha_request_local_ratio
-                .get_or_create(&ChaHaRequestRatioLabels::new(
-                    metric.scope,
-                    ChaRequestOperation::Write,
-                ))
-                .set(metric.local_write_ratio);
-        }
-
-        for metric in metrics.llc_lookups {
-            self.llc_lookup_bytes_per_second
-                .get_or_create(&ChaLlcLookupLabels::from_metric(metric))
-                .set(metric.bytes_per_second);
-        }
-
-        for metric in metrics.llc_victims {
-            self.llc_victims_per_second
-                .get_or_create(&ChaStateLabels::from_llc_victim(metric))
-                .set(metric.per_second);
-        }
-
         for metric in metrics.no_credits {
             self.no_credit_ratio
                 .get_or_create(&ChaNoCreditLabels::from_metric(metric))
                 .set(metric.ratio);
-        }
-
-        for metric in metrics.request_queues {
-            self.request_queue_occupancy_entries
-                .get_or_create(&ChaRequestQueueLabels::from_metric(metric))
-                .set(metric.occupancy_entries);
         }
 
         for metric in metrics.rxc {
@@ -1942,43 +1346,6 @@ impl SkxChaPrometheusMetrics {
             self.rxc_occupancy_entries
                 .get_or_create(&labels)
                 .set(metric.occupancy_entries);
-        }
-
-        for metric in metrics.sf_evictions {
-            self.sf_eviction_bytes_per_second
-                .get_or_create(&ChaStateLabels::from_sf_eviction(metric))
-                .set(metric.bytes_per_second);
-        }
-
-        for metric in metrics.transaction_results {
-            let labels = ChaTransactionResultLabels::from_metric(metric);
-
-            self.transaction_result_bandwidth_bytes_per_second
-                .get_or_create(&labels)
-                .set(metric.bandwidth_bytes_per_second);
-            self.transaction_result_inserts_per_second
-                .get_or_create(&labels)
-                .set(metric.inserts_per_second);
-            self.transaction_result_latency_seconds
-                .get_or_create(&labels)
-                .set(metric.latency_seconds);
-            self.transaction_result_occupancy_entries
-                .get_or_create(&labels)
-                .set(metric.occupancy_entries);
-        }
-
-        for metric in metrics.transactions {
-            let labels = ChaTransactionLabels::from_metric(metric);
-
-            self.transaction_bandwidth_bytes_per_second
-                .get_or_create(&labels)
-                .set(metric.bandwidth_bytes_per_second);
-            self.transaction_hit_rate
-                .get_or_create(&labels)
-                .set(metric.hit_rate);
-            self.transaction_latency_seconds
-                .get_or_create(&labels)
-                .set(metric.latency_seconds);
         }
     }
 }
@@ -2006,11 +1373,11 @@ fn discover_units(cpu: u32) -> Result<Vec<ChaUnit>, String> {
     let mut units = Vec::new();
 
     for id in skx_cha_unit_ids(cpu)? {
-        if msr.read(cha_unit_control_offset(id)).is_ok()
-            && msr.read(cha_counter_offset(id, 0)).is_ok()
-            && msr.read(cha_control_offset(id, 0)).is_ok()
-            && msr.read(cha_filter0_offset(id)).is_ok()
-            && msr.read(cha_filter1_offset(id)).is_ok()
+        if msr.read(msrs::unit_control_offset(id)).is_ok()
+            && msr.read(msrs::counter_offset(id, 0)).is_ok()
+            && msr.read(msrs::control_offset(id, 0)).is_ok()
+            && msr.read(msrs::filter0_offset(id)).is_ok()
+            && msr.read(msrs::filter1_offset(id)).is_ok()
         {
             units.push(ChaUnit { cpu, id });
         }
@@ -2071,58 +1438,16 @@ fn eviction_metrics(
     scope: UncoreScope,
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
 ) -> Result<ChaEvictionMetrics, String> {
-    let clockticks = required_measurement(measurements, ChaEventKind::EvictionClockticks)?;
-    let inserts = required_measurement(measurements, ChaEventKind::EvictionInsert)?;
-    let occupancy = required_measurement(measurements, ChaEventKind::EvictionOccupancy)?;
-    let clocktick_count = scale_measurement_value(clockticks);
-    let insert_count = scale_measurement_value(inserts);
-    let occupancy_count = scale_measurement_value(occupancy);
-
+    let queue = super::queue_metrics(
+        measurements,
+        ChaEventKind::EvictionClockticks,
+        ChaEventKind::EvictionInsert,
+        ChaEventKind::EvictionOccupancy,
+    )?;
     Ok(ChaEvictionMetrics {
-        bandwidth_bytes_per_second: bytes_per_second(inserts),
-        latency_seconds: queue_residency_seconds(
-            occupancy_count,
-            insert_count,
-            clocktick_count,
-            inserts.enabled,
-        ),
-        occupancy_entries: ratio(occupancy_count, clocktick_count),
-        scope,
-    })
-}
-
-fn ha_request_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-) -> Result<ChaHaRequestMetrics, String> {
-    let local_read = required_measurement(
-        measurements,
-        ChaEventKind::HaRequest(ChaHaRequestLocality::Local, ChaRequestOperation::Read),
-    )?;
-    let local_write = required_measurement(
-        measurements,
-        ChaEventKind::HaRequest(ChaHaRequestLocality::Local, ChaRequestOperation::Write),
-    )?;
-    let remote_read = required_measurement(
-        measurements,
-        ChaEventKind::HaRequest(ChaHaRequestLocality::Remote, ChaRequestOperation::Read),
-    )?;
-    let remote_write = required_measurement(
-        measurements,
-        ChaEventKind::HaRequest(ChaHaRequestLocality::Remote, ChaRequestOperation::Write),
-    )?;
-    let local_read_count = scale_measurement_value(local_read);
-    let local_write_count = scale_measurement_value(local_write);
-    let remote_read_count = scale_measurement_value(remote_read);
-    let remote_write_count = scale_measurement_value(remote_write);
-
-    Ok(ChaHaRequestMetrics {
-        local_read_bytes_per_second: bytes_per_second(local_read),
-        local_read_ratio: ratio(local_read_count, local_read_count + remote_read_count),
-        local_write_bytes_per_second: bytes_per_second(local_write),
-        local_write_ratio: ratio(local_write_count, local_write_count + remote_write_count),
-        remote_read_bytes_per_second: bytes_per_second(remote_read),
-        remote_write_bytes_per_second: bytes_per_second(remote_write),
+        bandwidth_bytes_per_second: queue.inserts_per_second * BYTES_PER_CACHE_LINE,
+        latency_seconds: queue.latency_seconds,
+        occupancy_entries: queue.occupancy_entries,
         scope,
     })
 }
@@ -2132,49 +1457,22 @@ fn no_credit_metrics(
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
 ) -> Result<Vec<ChaNoCreditMetrics>, String> {
     let clockticks = required_measurement(measurements, ChaEventKind::NoCreditsClockticks)?;
-    let clocktick_count = scale_measurement_value(clockticks);
+    let ticks_per_second = event_rate(clockticks);
     let mut metrics = Vec::new();
 
     for direction in [ChaNoCreditDirection::Read, ChaNoCreditDirection::Write] {
-        let no_credit_cycles = scale_measurement_value(required_measurement(
+        let no_credit_cycles = event_rate(required_measurement(
             measurements,
             ChaEventKind::NoCredits(direction),
         )?);
 
         metrics.push(ChaNoCreditMetrics {
             direction,
-            ratio: ratio(
+            ratio: ratio_f64(
                 no_credit_cycles,
-                clocktick_count * clockticks.represented_unit_count,
+                ticks_per_second * clockticks.represented_unit_count as f64,
             ),
             scope,
-        });
-    }
-
-    Ok(metrics)
-}
-
-fn request_queue_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    sources: &[ChaRequestSource],
-) -> Result<Vec<ChaRequestQueueMetrics>, String> {
-    let mut metrics = Vec::new();
-
-    for &source in sources {
-        metrics.push(ChaRequestQueueMetrics {
-            occupancy_entries: ratio(
-                scale_measurement_value(required_measurement(
-                    measurements,
-                    ChaEventKind::RequestQueueOccupancy(source),
-                )?),
-                scale_measurement_value(required_measurement(
-                    measurements,
-                    ChaEventKind::RequestQueueClockticks(source),
-                )?),
-            ),
-            scope,
-            source,
         });
     }
 
@@ -2189,47 +1487,20 @@ fn rxc_metrics(
     let mut metrics = Vec::new();
 
     for &queue in queues {
-        let clockticks = required_measurement(measurements, ChaEventKind::RxcClockticks(queue))?;
-        let inserts = required_measurement(measurements, ChaEventKind::RxcInsert(queue))?;
-        let occupancy = required_measurement(measurements, ChaEventKind::RxcOccupancy(queue))?;
-        let clocktick_count = scale_measurement_value(clockticks);
-        let insert_count = scale_measurement_value(inserts);
-        let occupancy_count = scale_measurement_value(occupancy);
-
+        let values = super::queue_metrics(
+            measurements,
+            ChaEventKind::RxcClockticks(queue),
+            ChaEventKind::RxcInsert(queue),
+            ChaEventKind::RxcOccupancy(queue),
+        )?;
         metrics.push(ChaRxcMetrics {
-            inserts_per_second: event_rate(inserts),
-            latency_seconds: queue_residency_seconds(
-                occupancy_count,
-                insert_count,
-                clocktick_count,
-                clockticks.enabled,
-            ),
-            occupancy_entries: ratio(occupancy_count, clocktick_count),
+            inserts_per_second: values.inserts_per_second,
+            latency_seconds: values.latency_seconds,
+            occupancy_entries: values.occupancy_entries,
             queue,
             scope,
         });
     }
-
-    Ok(metrics)
-}
-
-fn sf_eviction_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-) -> Result<Vec<ChaSfEvictionMetrics>, String> {
-    let mut metrics = Vec::new();
-
-    for state in [ChaCacheState::M, ChaCacheState::E, ChaCacheState::S] {
-        metrics.push(ChaSfEvictionMetrics {
-            bytes_per_second: bytes_per_second(required_measurement(
-                measurements,
-                ChaEventKind::SfEviction(state),
-            )?),
-            scope,
-            state,
-        });
-    }
-
     Ok(metrics)
 }
 
@@ -2260,170 +1531,9 @@ fn tor_insert_metrics(
     Ok(metrics)
 }
 
-/// Transaction results for every (transaction, result) group in `measured`,
-/// and the hit/miss totals for transactions that measure both.
-fn transaction_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    measured: &BTreeSet<ChaEventKind>,
-) -> Result<ChaTransactionScopeMetrics, String> {
-    let mut results = Vec::new();
-    let mut totals = Vec::new();
-
-    for transaction in CHA_TRANSACTIONS {
-        let measures = |result| {
-            measured.contains(&ChaEventKind::TransactionInsert(
-                transaction.label(),
-                result,
-            ))
-        };
-        match (
-            measures(ChaTransactionResult::Hit),
-            measures(ChaTransactionResult::Miss),
-        ) {
-            (true, true) => {}
-            (false, false) => continue,
-            (hit, _) => {
-                let result = if hit {
-                    ChaTransactionResult::Hit
-                } else {
-                    ChaTransactionResult::Miss
-                };
-                results.push(transaction_result_metrics(
-                    scope,
-                    measurements,
-                    transaction,
-                    result,
-                )?);
-                continue;
-            }
-        }
-
-        let hit = transaction_result_metrics(
-            scope,
-            measurements,
-            transaction,
-            ChaTransactionResult::Hit,
-        )?;
-        let miss = transaction_result_metrics(
-            scope,
-            measurements,
-            transaction,
-            ChaTransactionResult::Miss,
-        )?;
-        let hit_inserts = required_measurement(
-            measurements,
-            ChaEventKind::TransactionInsert(transaction.label(), ChaTransactionResult::Hit),
-        )?;
-        let miss_inserts = required_measurement(
-            measurements,
-            ChaEventKind::TransactionInsert(transaction.label(), ChaTransactionResult::Miss),
-        )?;
-        let hit_insert_count = scale_measurement_value(hit_inserts) as f64;
-        let miss_insert_count = scale_measurement_value(miss_inserts) as f64;
-
-        let total_insert_count = hit_insert_count + miss_insert_count;
-
-        totals.push(ChaTransactionMetrics {
-            bandwidth_bytes_per_second: hit.bandwidth_bytes_per_second
-                + miss.bandwidth_bytes_per_second,
-            hit_rate: ratio(hit_insert_count as u64, total_insert_count as u64),
-            latency_seconds: if total_insert_count == 0.0 {
-                0.0
-            } else {
-                ((hit.latency_seconds * hit_insert_count)
-                    + (miss.latency_seconds * miss_insert_count))
-                    / total_insert_count
-            },
-            scope,
-            transaction: transaction.label(),
-        });
-        results.push(hit);
-        results.push(miss);
-    }
-
-    Ok(ChaTransactionScopeMetrics { results, totals })
-}
-
-fn transaction_result_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    transaction: ChaTransactionKind,
-    result: ChaTransactionResult,
-) -> Result<ChaTransactionResultMetrics, String> {
-    let clockticks = required_measurement(
-        measurements,
-        ChaEventKind::TransactionClockticks(transaction.label(), result),
-    )?;
-    let inserts = required_measurement(
-        measurements,
-        ChaEventKind::TransactionInsert(transaction.label(), result),
-    )?;
-    let occupancy = required_measurement(
-        measurements,
-        ChaEventKind::TransactionOccupancy(transaction.label(), result),
-    )?;
-    let clocktick_count = scale_measurement_value(clockticks);
-    let insert_count = scale_measurement_value(inserts);
-    let occupancy_count = scale_measurement_value(occupancy);
-
-    Ok(ChaTransactionResultMetrics {
-        bandwidth_bytes_per_second: bytes_per_second(inserts),
-        inserts_per_second: event_rate(inserts),
-        latency_seconds: queue_residency_seconds(
-            occupancy_count,
-            insert_count,
-            clocktick_count,
-            clockticks.enabled,
-        ),
-        occupancy_entries: ratio(occupancy_count, clocktick_count),
-        result,
-        scope,
-        transaction: transaction.label(),
-    })
-}
-
-fn cha_control_offset(cha_id: usize, counter_index: usize) -> u64 {
-    cha_unit_offset(CHA_CONTROL_BASE, cha_id) + counter_index as u64
-}
-
-fn cha_counter_offset(cha_id: usize, counter_index: usize) -> u64 {
-    cha_unit_offset(CHA_COUNTER_BASE, cha_id) + counter_index as u64
-}
-
-fn cha_filter0_offset(cha_id: usize) -> u64 {
-    cha_unit_offset(CHA_FILTER0_BASE, cha_id)
-}
-
-fn cha_filter1_offset(cha_id: usize) -> u64 {
-    cha_unit_offset(CHA_FILTER1_BASE, cha_id)
-}
-
-fn cha_unit_control_offset(cha_id: usize) -> u64 {
-    cha_unit_offset(CHA_UNIT_CONTROL_BASE, cha_id)
-}
-
-fn cha_unit_offset(base: u64, cha_id: usize) -> u64 {
-    base + CHA_UNIT_STRIDE * cha_id as u64
-}
-
-fn mask_cha_counter(counter: u64) -> u64 {
-    mask_counter(counter, SKX_UNCORE_COUNTER_WIDTH)
-}
-
 fn probe_writable_msrs(packages: &[ChaPackage]) -> Result<(), String> {
     for package in packages {
         Msr::open(package.cpu())?;
-    }
-
-    Ok(())
-}
-
-fn freeze_packages(packages: &[ChaPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze()?;
-        }
     }
 
     Ok(())
@@ -2435,310 +1545,34 @@ fn programmed_filter1(group: ChaEventGroup, locality: ChaRequestLocality) -> u32
     group.filter1.with_locality(locality).value()
 }
 
-fn program_packages(
-    packages: &[ChaPackage],
-    slice: ChaMeasurementSlice,
-    locality: ChaRequestLocality,
-) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze_and_reset()?;
-        }
+impl ConfigBox for ChaUnit {
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        uncore::write_msrs(self.cpu, msrs::config_writes(self.id, group, BOXES)?)
     }
 
-    for package in packages {
-        for (unit_index, unit) in package.units.iter().enumerate() {
-            let partition = cha_partition(unit_index, slice, package.units.len());
-            if let Some(group) = slice.groups[partition] {
-                unit.program(group, locality)?;
-            }
-        }
+    fn freeze_box(&self) -> Result<(), String> {
+        self.freeze()
     }
 
-    Ok(())
-}
-
-fn read_packages(
-    packages: &[ChaPackage],
-    enabled: Duration,
-    running: Duration,
-    slice: ChaMeasurementSlice,
-    measurements: &mut ChaMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        let mut partition_counters = [[0_u64; CHA_COUNTER_COUNT]; CHA_COUNTER_COUNT];
-        let mut partition_unit_counts = [0_u64; CHA_COUNTER_COUNT];
-
-        for (unit_index, unit) in package.units.iter().enumerate() {
-            let partition = cha_partition(unit_index, slice, package.units.len());
-            if slice.groups[partition].is_none() {
-                continue;
-            }
-
-            let reading = unit.read()?;
-            partition_unit_counts[partition] += 1;
-
-            for (counter, value) in partition_counters[partition]
-                .iter_mut()
-                .zip(reading.counters)
-            {
-                *counter += value;
-            }
-        }
-
-        for (partition, group) in slice.groups.into_iter().enumerate() {
-            let Some(group) = group else {
-                continue;
-            };
-
-            let unit_count = partition_unit_counts[partition];
-            if unit_count == 0 {
-                continue;
-            }
-
-            let unit_scale = package.units.len() as f64 / unit_count as f64;
-
-            for (counter_index, counter) in partition_counters[partition].into_iter().enumerate() {
-                let event = group.events[counter_index];
-                let value = if event.kind.is_clockticks() {
-                    counter / unit_count
-                } else {
-                    counter
-                };
-
-                measurements.add(
-                    package.scope,
-                    event.kind,
-                    value,
-                    ChaMeasurement {
-                        enabled,
-                        represented_unit_count: package.units.len() as u64,
-                        running,
-                        unit_scale,
-                    },
-                );
-            }
-        }
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.unfreeze()
     }
 
-    Ok(())
-}
-
-fn cha_partition(unit_index: usize, slice: ChaMeasurementSlice, unit_count: usize) -> usize {
-    let rotated_unit_index = (unit_index + slice.partition_offset) % unit_count;
-    rotated_unit_index * slice.partition_width / unit_count
-}
-
-fn unfreeze_packages(packages: &[ChaPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.unfreeze()?;
-        }
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        self.read_counter(filtered::counter_index(slot, BOXES)?)
     }
-
-    Ok(())
-}
-
-/// Config groups that count at the same time.
-#[derive(Clone, Debug, PartialEq)]
-struct ChaConfigSlice {
-    duration: Duration,
-    /// Positions in the config's groups.
-    groups: Vec<usize>,
-}
-
-/// A CHA a config slice programs, with the position of its group.
-#[derive(Clone, Copy, Debug)]
-struct ChaConfigUnit {
-    package: u16,
-    cha: ChaUnit,
-    group: usize,
-}
-
-impl ChaConfigUnit {
-    fn read(self, group: &ProgrammedGroup) -> Result<ChaConfigReading, String> {
-        let msr = Msr::open_readonly(self.cha.cpu)?;
-        let counters = group
-            .counters
-            .iter()
-            .map(|counter| {
-                let index = cha_config_counter_index(counter.slot)?;
-                Ok((
-                    counter.slot,
-                    msr.read(cha_counter_offset(self.cha.id, index))?,
-                ))
-            })
-            .collect::<Result<_, String>>()?;
-
-        Ok(ChaConfigReading {
-            package: self.package,
-            unit: self.cha.id as u16,
-            group: group.index,
-            counters,
-        })
-    }
-}
-
-/// The raw values of a CHA's programmed counters after a config slice.
-#[derive(Clone, Debug, PartialEq)]
-struct ChaConfigReading {
-    package: u16,
-    unit: u16,
-    group: u8,
-    counters: Vec<(CounterSlot, u64)>,
-}
-
-fn cha_config_counter_index(slot: CounterSlot) -> Result<usize, String> {
-    match slot {
-        CounterSlot::General(index) if usize::from(index) < CHA_COUNTER_COUNT => {
-            Ok(usize::from(index))
-        }
-        _ => Err(format!(
-            "Skylake-SP CHA boxes have no counter slot {}",
-            slot.label()
-        )),
-    }
-}
-
-fn cha_config_filters(group: &ProgrammedGroup) -> Result<ChaFilters, String> {
-    group
-        .filters
-        .ok_or_else(|| format!("CHA config group {} has no filters", group.index))
-}
-
-/// Fixed and spatial groups count for the whole interval. Temporal groups
-/// take turns, one slice each per round, in index order from the group
-/// `temporal_first_group` gives for `cycle`, wrapping around.
-fn cha_config_schedule(
-    program: &ProgrammedBoxType,
-    interval: Duration,
-    cycle: u64,
-) -> Vec<ChaConfigSlice> {
-    let group_count = program.groups.len();
-
-    match program.grouping {
-        Grouping::Fixed | Grouping::Spatial => vec![ChaConfigSlice {
-            duration: interval,
-            groups: (0..group_count).collect(),
-        }],
-        Grouping::Temporal => {
-            let round_count = measurement_round_count(interval, group_count);
-            let duration = interval.div_f64((round_count * group_count) as f64);
-            let start = temporal_first_group(program.temporal_start, cycle, group_count);
-
-            (0..round_count)
-                .flat_map(|_| 0..group_count)
-                .map(|position| ChaConfigSlice {
-                    duration,
-                    groups: vec![(start + position) % group_count],
-                })
-                .collect()
-        }
-    }
-}
-
-/// The CHAs the groups of `slice` run on. Other CHAs stay untouched.
-fn cha_config_units(
-    packages: &[ChaPackage],
-    program: &ProgrammedBoxType,
-    slice: &ChaConfigSlice,
-) -> Result<Vec<ChaConfigUnit>, String> {
-    let mut units = Vec::new();
-
-    for &group in &slice.groups {
-        for (&package_id, unit_ids) in &program.groups[group].units {
-            let package = packages
-                .iter()
-                .find(|package| package.scope.package_id as u16 == package_id)
-                .ok_or_else(|| format!("CHA package {package_id} does not exist"))?;
-            for &unit_id in unit_ids {
-                let cha = package
-                    .units
-                    .iter()
-                    .find(|unit| unit.id == usize::from(unit_id))
-                    .copied()
-                    .ok_or_else(|| {
-                        format!("CHA {unit_id} does not exist in package {package_id}")
-                    })?;
-                units.push(ChaConfigUnit {
-                    package: package_id,
-                    cha,
-                    group,
-                });
-            }
-        }
-    }
-
-    Ok(units)
-}
-
-/// The MSR writes, as (address, value), that program `group` on CHA `cha_id`:
-/// freeze and reset the unit, then set its filters and its counter controls
-/// with the reset bit. Unused counters get 0.
-fn cha_config_unit_writes(
-    cha_id: usize,
-    group: &ProgrammedGroup,
-) -> Result<Vec<(u64, u64)>, String> {
-    let filters = cha_config_filters(group)?;
-    let mut controls = [0_u64; CHA_COUNTER_COUNT];
-    for counter in &group.counters {
-        controls[cha_config_counter_index(counter.slot)?] =
-            counter.control | u64::from(pmon::COUNTER_RESET);
-    }
-
-    let mut writes = vec![
-        (
-            cha_unit_control_offset(cha_id),
-            u64::from(pmon::UNIT_FREEZE_AND_RESET),
-        ),
-        (cha_filter0_offset(cha_id), filters.filter0),
-        (cha_filter1_offset(cha_id), filters.filter1),
-    ];
-    writes.extend(
-        controls
-            .into_iter()
-            .enumerate()
-            .map(|(index, control)| (cha_control_offset(cha_id, index), control)),
-    );
-
-    Ok(writes)
-}
-
-/// Adds the readings of one slice, masked to the counter width, and gives
-/// each group of the slice `running` in every package it runs in.
-fn add_cha_config_slice(
-    accumulator: &mut CountAccumulator,
-    program: &ProgrammedBoxType,
-    slice: &ChaConfigSlice,
-    readings: &[ChaConfigReading],
-    running: Duration,
-) -> Result<(), String> {
-    for &group in &slice.groups {
-        let group = &program.groups[group];
-        for &package in group.units.keys() {
-            accumulator.add_running(package, group.index, running)?;
-        }
-    }
-    for reading in readings {
-        for &(slot, value) in &reading.counters {
-            accumulator.add_count(
-                reading.package,
-                reading.unit,
-                reading.group,
-                slot,
-                mask_cha_counter(value),
-            )?;
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::uncore::config::{
+        ConfigSlice, UnitReading, config_schedule, config_targets, fold_timed_readings,
+    };
+    use crate::metrics::uncore::skx::mask_counter;
     use crate::pmu_config::types::{
-        Aggregate, CountUnit, EventLabels, ProgrammedCounter, TemporalStart,
+        Aggregate, BoxType, CountUnit, EventLabels, Grouping, ProgrammedBoxType, ProgrammedCounter,
+        TemporalStart,
     };
 
     #[test]
@@ -2759,6 +1593,83 @@ mod tests {
                 .iter()
                 .any(|state| state.filter0_bits() == 0x08 && state.label() == "sf_h")
         );
+    }
+
+    #[test]
+    fn normalizes_each_cha_before_extrapolating_queue_and_no_credit_metrics() {
+        let groups = [
+            ChaEventGroup::eviction(),
+            ChaEventGroup::no_credits(),
+            ChaEventGroup::rxc(ChaRxcQueue::Irq),
+            ChaEventGroup::request_queue(ChaRequestSource::Ia),
+            ChaEventGroup::ha_requests(),
+        ];
+        let mut measurements = ChaMeasurementAccumulator::default();
+        let mut times = BTreeMap::new();
+        for group in groups {
+            // This partition samples two of three CHAs. One tick in 2 ms
+            // and three in 4 ms give a mean frequency of 625 Hz.
+            let mut partition = Partition::new(test_scope(), group, 3);
+            let (first, second) = match group.id {
+                ChaGroupId::NoCredits => ([1, 0, 1, 0], [0, 1, 3, 0]),
+                ChaGroupId::HaRequests => ([1, 0, 0, 0], [0, 1, 0, 0]),
+                _ => ([1, 1, 1, 0], [1, 0, 3, 0]),
+            };
+            partition.add(first, Duration::from_millis(2));
+            partition.add(second, Duration::from_millis(4));
+            record_slice(&[partition], &mut measurements, &mut times);
+        }
+        let sample = SkxChaMetrics::from_measurements(
+            &groups,
+            measurements.scopes,
+            event_group_timings(&groups, &times),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        assert!(
+            sample
+                .event_groups
+                .iter()
+                .all(|g| g.running_seconds == 0.003)
+        );
+        assert_eq!(sample.scopes[0].frequency_hz, 625.0);
+        assert_eq!(sample.no_credits[0].ratio, 0.4);
+        assert_eq!(sample.no_credits[1].ratio, 0.2);
+        assert_eq!(sample.ha_requests[0].local_read_ratio, 2.0 / 3.0);
+        assert_eq!(sample.ha_requests[0].local_write_ratio, 0.0);
+        assert_eq!(sample.evictions[0].bandwidth_bytes_per_second, 48_000.0);
+        assert_eq!(sample.rxc[0].inserts_per_second, 750.0);
+        assert_eq!(sample.request_queues[0].occupancy_entries, 1.8);
+        assert_eq!(sample.evictions[0].occupancy_entries, 1.8);
+        assert_eq!(sample.rxc[0].occupancy_entries, 1.8);
+        assert!((sample.rxc[0].latency_seconds - 0.0024).abs() < 1e-12);
+        assert!((sample.evictions[0].latency_seconds - 0.0024).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weights_repeated_rounds_by_scope_time_and_group_time_by_participants() {
+        let group = ChaEventGroup::eviction();
+        let mut measurements = ChaMeasurementAccumulator::default();
+        let mut times = BTreeMap::new();
+        let other = UncoreScope {
+            package_id: 1,
+            ..test_scope()
+        };
+        for (first, second, other_ms) in [(125, 250, 375), (250, 250, 250)] {
+            let mut local = Partition::new(test_scope(), group, 2);
+            local.add([0, 1, 1, 0], Duration::from_millis(first));
+            local.add([0, 3, 1, 0], Duration::from_millis(second));
+            let mut remote = Partition::new(other, group, 1);
+            remote.add([0, 1, 1, 0], Duration::from_millis(other_ms));
+            record_slice(&[local, remote], &mut measurements, &mut times);
+        }
+        assert_eq!(times[&group.id], 0.5);
+        let inserts = |scope| measurements.scopes[&scope][&ChaEventKind::EvictionInsert];
+        // The first scope sees 20/s for 187.5 ms, then 16/s for 250 ms.
+        assert_eq!(inserts(test_scope()).running_seconds, 0.4375);
+        assert_eq!(event_rate(&inserts(test_scope())), 124.0 / 7.0);
+        assert_eq!(inserts(other).running_seconds, 0.625);
+        assert_eq!(event_rate(&inserts(other)), 3.2);
     }
 
     #[test]
@@ -2789,28 +1700,25 @@ mod tests {
                     (
                         ChaEventKind::NoCredits(ChaNoCreditDirection::Read),
                         ChaEventMeasurement {
-                            enabled: Duration::from_millis(100),
+                            running_seconds: Duration::from_millis(100).as_secs_f64(),
                             represented_unit_count: 4,
-                            running: Duration::from_millis(100),
-                            value: 400,
+                            value: 400.0
                         },
                     ),
                     (
                         ChaEventKind::NoCredits(ChaNoCreditDirection::Write),
                         ChaEventMeasurement {
-                            enabled: Duration::from_millis(100),
+                            running_seconds: Duration::from_millis(100).as_secs_f64(),
                             represented_unit_count: 4,
-                            running: Duration::from_millis(100),
-                            value: 800,
+                            value: 800.0
                         },
                     ),
                     (
                         ChaEventKind::NoCreditsClockticks,
                         ChaEventMeasurement {
-                            enabled: Duration::from_millis(100),
+                            running_seconds: Duration::from_millis(100).as_secs_f64(),
                             represented_unit_count: 4,
-                            running: Duration::from_millis(100),
-                            value: 1_000,
+                            value: 1_000.0
                         },
                     ),
                 ]),
@@ -3305,10 +2213,7 @@ mod tests {
     fn reports_running_time_of_every_profile_group() {
         let timings = event_group_timings(
             skx_cha_event_groups(EventProfile::MemIo2Hit),
-            &BTreeMap::from([(
-                ChaGroupId::Tor(ChaTorOpcode::ItoM),
-                Duration::from_millis(160),
-            )]),
+            &BTreeMap::from([(ChaGroupId::Tor(ChaTorOpcode::ItoM), 0.16)]),
         );
 
         assert_eq!(timings.len(), 6);
@@ -3374,15 +2279,15 @@ mod tests {
 
     #[test]
     fn uses_full_skx_cha_address_map() {
-        assert_eq!(cha_unit_control_offset(0), 0x0e00);
-        assert_eq!(cha_control_offset(0, 0), 0x0e01);
-        assert_eq!(cha_filter0_offset(0), 0x0e05);
-        assert_eq!(cha_filter1_offset(0), 0x0e06);
-        assert_eq!(cha_counter_offset(0, 0), 0x0e08);
+        assert_eq!(msrs::unit_control_offset(0), 0x0e00);
+        assert_eq!(msrs::control_offset(0, 0), 0x0e01);
+        assert_eq!(msrs::filter0_offset(0), 0x0e05);
+        assert_eq!(msrs::filter1_offset(0), 0x0e06);
+        assert_eq!(msrs::counter_offset(0, 0), 0x0e08);
 
-        assert_eq!(cha_unit_control_offset(27), 0x0fb0);
-        assert_eq!(cha_control_offset(27, 3), 0x0fb4);
-        assert_eq!(cha_counter_offset(27, 3), 0x0fbb);
+        assert_eq!(msrs::unit_control_offset(27), 0x0fb0);
+        assert_eq!(msrs::control_offset(27, 3), 0x0fb4);
+        assert_eq!(msrs::counter_offset(27, 3), 0x0fbb);
     }
 
     #[test]
@@ -3424,7 +2329,7 @@ mod tests {
             SKX_CHA_EVENT_GROUPS.to_vec()
         );
 
-        collector.rotate_group();
+        collector.phase.advance(collector.groups.len(), 1);
         let mut expected = SKX_CHA_EVENT_GROUPS.to_vec();
         expected.rotate_left(1);
         assert_eq!(
@@ -3445,7 +2350,7 @@ mod tests {
             SKX_CHA_EVENT_GROUPS[0..4].to_vec()
         );
 
-        collector.rotate_group();
+        collector.phase.advance(collector.groups.len(), 1);
         let rotated_groups = slice_group_partitions(collector.schedule(Duration::from_millis(100)));
         let flattened_groups: Vec<ChaEventGroup> =
             rotated_groups.iter().flatten().copied().collect();
@@ -3477,10 +2382,53 @@ mod tests {
         for _ in 0..3 {
             let slices = collector.schedule(Duration::from_millis(100));
             sampled_units.push(sampled_units_for_group(&slices, group, SKX_MAX_CHA_COUNT));
-            collector.rotate_schedule(slices.len());
+            collector
+                .phase
+                .advance(collector.groups.len(), slices.len());
         }
 
         assert_ne!(sampled_units[1], sampled_units[2]);
+    }
+
+    #[tokio::test]
+    async fn spatial_phase_tracks_each_die_and_the_selected_profile() {
+        let mut packages = test_collector_with_units(5).packages;
+        packages.push(ChaPackage::new(
+            UncoreScope {
+                die_id: Some(2),
+                ..test_scope()
+            },
+            [6, 8, 11, 13].map(|id| ChaUnit { cpu: 30, id }).to_vec(),
+        ));
+        let mut collector = SkxChaCollector::from_packages(packages).unwrap();
+        collector.set_multiplex_mode(ChaMultiplexMode::spatial(4));
+        let interval = Duration::from_millis(100);
+        let spatial = collector.schedule(interval);
+        assert_eq!(spatial.len(), 10);
+        assert!(collector.sample(Duration::ZERO).await.is_err());
+        assert_eq!(collector.schedule(interval), spatial);
+        collector
+            .phase
+            .advance(collector.groups.len(), spatial.len());
+
+        // Changing profile restarts the group order but retains the unit offset.
+        collector.set_multiplex_mode(ChaMultiplexMode::Temporal);
+        collector.set_event_profile(EventProfile::MemIo2Hit);
+        let groups = skx_cha_event_groups(EventProfile::MemIo2Hit);
+        for (round, start) in [0, 1, 2, 3, 4, 5, 0].into_iter().enumerate() {
+            let slices = collector.schedule(interval);
+            assert_eq!(slices.len(), 6);
+            assert_eq!(slices[0].partition_offset, 10 + round * 6);
+            assert_eq!(slices[0].groups[0], Some(groups[start]));
+            collector
+                .phase
+                .advance(collector.groups.len(), slices.len());
+        }
+        collector.set_event_profile(EventProfile::MemIoItom);
+        let slices = collector.schedule(interval);
+        assert_eq!(slices[0].partition_offset, 52);
+        assert_eq!(slices[0].groups[0].unwrap().id.label(), "tor_itom");
+        assert_eq!(slices[0].groups[1..], [None; 3]);
     }
 
     #[test]
@@ -3488,7 +2436,7 @@ mod tests {
         let mut collector = test_collector_with_units(3);
         collector.set_multiplex_mode(ChaMultiplexMode::spatial(4));
 
-        assert_eq!(collector.multiplex_mode, ChaMultiplexMode::Temporal);
+        assert_eq!(collector.phase.mode, ChaMultiplexMode::Temporal);
         assert_eq!(
             slice_groups(collector.schedule(Duration::from_millis(100))),
             SKX_CHA_EVENT_GROUPS.to_vec()
@@ -3508,7 +2456,7 @@ mod tests {
         group.counters[1].control = 0x40_0f36;
 
         assert_eq!(
-            cha_config_unit_writes(5, &group).unwrap(),
+            msrs::config_writes(5, &group, BOXES).unwrap(),
             vec![
                 (0x0e50, 0x3_0103),
                 (0x0e55, 0x1fe_0000),
@@ -3533,7 +2481,7 @@ mod tests {
         });
 
         assert_eq!(
-            cha_config_unit_writes(5, &group).unwrap(),
+            msrs::config_writes(5, &group, BOXES).unwrap(),
             vec![
                 (0x0e50, 0x3_0103),
                 (0x0e55, 0x8),
@@ -3559,7 +2507,7 @@ mod tests {
         }
 
         assert_eq!(
-            cha_config_unit_writes(5, &group).unwrap()[3..],
+            msrs::config_writes(5, &group, BOXES).unwrap()[3..],
             [
                 (0x0e51, 0x52_2436),
                 (0x0e52, 0x0156_001f),
@@ -3571,7 +2519,7 @@ mod tests {
 
     #[test]
     fn schedules_config_slices_by_grouping() {
-        let slice = |milliseconds, groups: &[usize]| ChaConfigSlice {
+        let slice = |milliseconds, groups: &[usize]| ConfigSlice {
             duration: Duration::from_millis(milliseconds),
             groups: groups.to_vec(),
         };
@@ -3598,19 +2546,19 @@ mod tests {
         );
 
         assert_eq!(
-            cha_config_schedule(&fixed, Duration::from_secs(1), 0),
+            config_schedule(&fixed, Duration::from_secs(1), 0),
             vec![slice(1_000, &[0])]
         );
         assert_eq!(
-            cha_config_schedule(&spatial, Duration::from_secs(1), 0),
+            config_schedule(&spatial, Duration::from_secs(1), 0),
             vec![slice(1_000, &[0, 1, 2])]
         );
         assert_eq!(
-            cha_config_schedule(&temporal, Duration::from_millis(300), 0),
+            config_schedule(&temporal, Duration::from_millis(300), 0),
             vec![slice(100, &[0]), slice(100, &[1]), slice(100, &[2])]
         );
         assert_eq!(
-            cha_config_schedule(&temporal, Duration::from_millis(600), 0),
+            config_schedule(&temporal, Duration::from_millis(600), 0),
             vec![
                 slice(100, &[0]),
                 slice(100, &[1]),
@@ -3627,7 +2575,7 @@ mod tests {
         interval: Duration,
         cycle: u64,
     ) -> Vec<crate::metrics::testing::ScheduledSlice> {
-        cha_config_schedule(program, interval, cycle)
+        config_schedule(program, interval, cycle)
             .into_iter()
             .map(|slice| (slice.duration, slice.groups))
             .collect()
@@ -3658,6 +2606,7 @@ mod tests {
                 (0..6).map(|id| ChaUnit { cpu: 30, id }).collect(),
             ),
         ];
+        let collector = SkxChaCollector::from_packages(packages).unwrap();
         let mut program = config_program(
             Grouping::Spatial,
             Aggregate::Sum,
@@ -3665,14 +2614,16 @@ mod tests {
         );
         program.groups[1].units.insert(1, BTreeSet::from([4]));
         let units = |groups: &[usize]| {
-            let slice = ChaConfigSlice {
+            let slice = ConfigSlice {
                 duration: Duration::from_secs(1),
                 groups: groups.to_vec(),
             };
-            cha_config_units(&packages, &program, &slice)
-                .unwrap()
+            config_targets(&program, &slice)
                 .into_iter()
-                .map(|unit| (unit.package, unit.cha.cpu, unit.cha.id, unit.group))
+                .map(|target| {
+                    let unit = collector.topology.get(target.package, target.unit).unwrap();
+                    (target.package, unit.cpu, unit.id, target.group.index)
+                })
                 .collect::<Vec<_>>()
         };
 
@@ -3695,25 +2646,32 @@ mod tests {
                 ],
             );
             let mut accumulator = CountAccumulator::new(test_config(program.clone()));
-            let slice = ChaConfigSlice {
-                duration: Duration::from_millis(100),
-                groups: vec![0, 1],
-            };
+            let times = [50, 150, 100].map(Duration::from_millis);
             let readings = [
                 config_reading(1, 0, &[(0, 10), (2, (1 << 48) | 7)]),
                 config_reading(2, 0, &[(0, 5), (2, 1)]),
                 config_reading(4, 1, &[(1, 3)]),
             ];
             let mut counts = Vec::new();
-            for _ in 0..2 {
-                add_cha_config_slice(
-                    &mut accumulator,
-                    &program,
-                    &slice,
-                    &readings,
-                    Duration::from_millis(100),
-                )
+            for rounds in 1..=2 {
+                fold_timed_readings(&mut accumulator, &readings, &times, |raw| {
+                    mask_counter(raw, ChaUnit::WIDTH)
+                })
                 .unwrap();
+                let snapshot = accumulator.counts();
+                if aggregate == Aggregate::Box {
+                    let seconds = snapshot
+                        .unit_running
+                        .iter()
+                        .map(|time| time.seconds)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        seconds,
+                        times.map(|time| time.as_secs_f64() * rounds as f64)
+                    );
+                } else {
+                    assert!(snapshot.unit_running.is_empty());
+                }
                 counts.push(accumulator.counts());
             }
 
@@ -3784,16 +2742,15 @@ mod tests {
         let mut accumulator = CountAccumulator::new(test_config(program.clone()));
 
         for (group, milliseconds) in [(0, 30), (1, 70), (0, 30)] {
-            let slice = ChaConfigSlice {
-                duration: Duration::from_millis(milliseconds),
-                groups: vec![group],
-            };
-            add_cha_config_slice(
+            let readings = [0, 1].map(|package| UnitReading {
+                package,
+                ..config_reading(1, group, &[(0, 0)])
+            });
+            fold_timed_readings(
                 &mut accumulator,
-                &program,
-                &slice,
-                &[],
-                Duration::from_millis(milliseconds),
+                &readings,
+                &[Duration::from_millis(milliseconds); 2],
+                |raw| mask_counter(raw, ChaUnit::WIDTH),
             )
             .unwrap();
         }
@@ -3806,19 +2763,49 @@ mod tests {
 
     #[test]
     fn reports_discovered_chas_as_config_units() {
-        let mut collector = test_collector_with_units(3);
-        collector.packages.push(ChaPackage::new(
+        let mut packages = test_collector_with_units(3).packages;
+        packages.push(ChaPackage::new(
             UncoreScope {
                 package_id: 1,
                 ..test_scope()
             },
             vec![ChaUnit { cpu: 30, id: 0 }, ChaUnit { cpu: 30, id: 2 }],
         ));
+        let collector = SkxChaCollector::from_packages(packages).unwrap();
 
         assert_eq!(
             collector.config_units(),
             BTreeMap::from([(0, BTreeSet::from([0, 1, 2])), (1, BTreeSet::from([0, 2]))])
         );
+        super::super::assert_config_targets(
+            super::super::ChaCollector::Skx(collector),
+            "CHA",
+            config_group(9, &[0], &[3]).filters,
+            1,
+        );
+    }
+
+    #[test]
+    fn checks_ids_across_dies_before_exposing_chas() {
+        let other = UncoreScope {
+            die_id: Some(3),
+            ..test_scope()
+        };
+        for (id, reason) in [(0, "duplicate SKX CHA 0"), (65536, "ID 65536")] {
+            let mut packages = test_collector_with_units(2).packages;
+            packages.push(ChaPackage::new(other, vec![ChaUnit { cpu: 30, id }]));
+            let error = SkxChaCollector::from_packages(packages).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let mut packages = test_collector_with_units(2).packages;
+        packages.push(ChaPackage::new(other, vec![ChaUnit { cpu: 30, id: 5 }]));
+        let mut collector = SkxChaCollector::from_packages(packages).unwrap();
+        assert_eq!(collector.config_units()[&0], BTreeSet::from([0, 1, 5]));
+        assert_eq!(collector.topology.get(0, 5).unwrap().cpu, 30);
+
+        // The config sees three CHAs, but the second die has just one.
+        collector.set_multiplex_mode(ChaMultiplexMode::spatial(2));
+        assert_eq!(collector.phase.mode, ChaMultiplexMode::Temporal);
     }
 
     #[test]
@@ -3880,18 +2867,18 @@ mod tests {
         );
         let count_one_slice =
             |collector: &mut SkxChaCollector, program: &ProgrammedBoxType, slot: u8| {
-                let slice = cha_config_schedule(program, Duration::from_secs(1), 0).remove(0);
-                add_cha_config_slice(
+                let slice = config_schedule(program, Duration::from_secs(1), 0).remove(0);
+                fold_timed_readings(
                     collector.config.as_mut().unwrap(),
-                    program,
-                    &slice,
                     &[config_reading(1, 0, &[(slot, 9)])],
-                    Duration::from_secs(1),
+                    &[slice.duration],
+                    |raw| mask_counter(raw, ChaUnit::WIDTH),
                 )
                 .unwrap();
             };
         let counts = |collector: &SkxChaCollector| {
             let counts = collector.config.as_ref().unwrap().counts();
+            assert_eq!(counts.unit_running[0].seconds, counts.running[0].seconds);
             (
                 counts.config.program.groups[0].counters[0].slot,
                 counts.counts[0].value,
@@ -3969,8 +2956,8 @@ mod tests {
         }
     }
 
-    fn config_reading(unit: u16, group: u8, counters: &[(u8, u64)]) -> ChaConfigReading {
-        ChaConfigReading {
+    fn config_reading(unit: u16, group: u8, counters: &[(u8, u64)]) -> UnitReading {
+        UnitReading {
             package: 0,
             unit,
             group,
@@ -3997,10 +2984,9 @@ mod tests {
         (
             kind,
             ChaEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
+                running_seconds: Duration::from_millis(milliseconds).as_secs_f64(),
                 represented_unit_count: 1,
-                running: Duration::from_millis(milliseconds),
-                value,
+                value: value as f64,
             },
         )
     }
@@ -4042,7 +3028,7 @@ mod tests {
             .expect("group should be assigned to a partition");
 
         (0..unit_count)
-            .filter(|unit_index| cha_partition(*unit_index, *slice, unit_count) == partition)
+            .filter(|unit_index| slice.partition(*unit_index, unit_count) == partition)
             .collect()
     }
 
@@ -4088,18 +3074,11 @@ mod tests {
     }
 
     fn test_collector_with_units(unit_count: usize) -> SkxChaCollector {
-        SkxChaCollector {
-            config: None,
-            groups: &SKX_CHA_EVENT_GROUPS,
-            multiplex_mode: ChaMultiplexMode::default(),
-            next_group: 0,
-            next_partition_offset: 0,
-            packages: vec![ChaPackage::new(
-                test_scope(),
-                (0..unit_count).map(|id| ChaUnit { cpu: 0, id }).collect(),
-            )],
-            request_locality: ChaRequestLocality::default(),
-        }
+        SkxChaCollector::from_packages(vec![ChaPackage::new(
+            test_scope(),
+            (0..unit_count).map(|id| ChaUnit { cpu: 0, id }).collect(),
+        )])
+        .unwrap()
     }
 
     fn test_measurements() -> BTreeMap<ChaEventKind, ChaEventMeasurement> {
@@ -4213,10 +3192,9 @@ mod tests {
             measurements.insert(
                 ChaEventKind::LlcVictim(state),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value,
+                    value: value as f64,
                 },
             );
         }
@@ -4229,10 +3207,9 @@ mod tests {
             measurements.insert(
                 ChaEventKind::SfEviction(state),
                 ChaEventMeasurement {
-                    enabled: Duration::from_millis(100),
+                    running_seconds: Duration::from_millis(100).as_secs_f64(),
                     represented_unit_count: 1,
-                    running: Duration::from_millis(100),
-                    value,
+                    value: value as f64,
                 },
             );
         }

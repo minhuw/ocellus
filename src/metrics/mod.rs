@@ -18,7 +18,7 @@ mod uncore_counts;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use prometheus_client::registry::Registry;
@@ -28,13 +28,13 @@ use tokio::sync::mpsc;
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::pmu_config::types::{BoxType, PmuConfig, UncoreCounts};
 use crate::runtime::pmu_control::{ConfigRequest, ConfigRequests};
-pub use sample::SampleWindow;
+pub use sample::{SampleMetadata, SampleWindow};
 
 /// Which fixed set of CHA and IMC event groups the collectors measure.
 ///
-/// `Default` measures every group Ocellus knows. The `MemIo*` profiles
-/// measure only the groups one mem-io experiment needs, so each group gets a
-/// larger share of the sample interval.
+/// `Default` uses the architecture's default groups. The `MemIo*` profiles
+/// select the groups needed by a particular mem-io experiment on model 0x55
+/// with temporal CHA multiplexing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EventProfile {
     #[default]
@@ -118,23 +118,6 @@ pub struct MetricsState {
 }
 
 impl MetricsState {
-    /// Forgets a stopped collector's last metrics.
-    pub fn clear(&mut self, collector: &str) {
-        match collector {
-            "cha" => self.cha = None,
-            "ha" => self.ha = None,
-            "iio" => self.iio = None,
-            "imc" => self.imc = None,
-            "interconnect" => self.interconnect = None,
-            "irp" => self.irp = None,
-            "pcu" => self.pcu = None,
-            "rapl" => self.rapl = None,
-            "rdt" => self.rdt = None,
-            "tsc" => self.tsc = None,
-            _ => {}
-        }
-    }
-
     pub fn apply(&mut self, update: MetricUpdate) {
         match update {
             MetricUpdate::Cha(cha) => self.cha = Some(*cha),
@@ -153,12 +136,30 @@ impl MetricsState {
         }
     }
 
-    /// Forgets a box type's metrics when its PMU config changes: its default
-    /// metrics when a config replaces them, its counts when the config
-    /// changes or goes.
-    pub fn config_changed(&mut self, box_type: BoxType) {
-        self.clear(box_type.label());
-        self.uncore.remove(&box_type);
+    #[cfg(test)]
+    pub fn into_updates(self) -> impl Iterator<Item = MetricUpdate> {
+        [
+            self.cha.map(Box::new).map(MetricUpdate::Cha),
+            self.ha.map(Box::new).map(MetricUpdate::Ha),
+            self.iio.map(Box::new).map(MetricUpdate::Iio),
+            self.imc.map(Box::new).map(MetricUpdate::Imc),
+            self.interconnect
+                .map(Box::new)
+                .map(MetricUpdate::Interconnect),
+            self.irp.map(Box::new).map(MetricUpdate::Irp),
+            self.pcu.map(Box::new).map(MetricUpdate::Pcu),
+            self.rapl.map(Box::new).map(MetricUpdate::Rapl),
+            self.rdt.map(Box::new).map(MetricUpdate::Rdt),
+            self.tsc.map(Box::new).map(MetricUpdate::Tsc),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            self.uncore
+                .into_values()
+                .map(Box::new)
+                .map(MetricUpdate::Uncore),
+        )
     }
 }
 
@@ -225,6 +226,9 @@ pub enum MetricEvent {
     /// default groups.
     ConfigChanged(BoxType),
     Update(Box<MetricUpdate>, SampleWindow),
+    /// First completed window after a rejected request interrupted sampling.
+    /// The previous config and its sample stay current until this arrives.
+    RestartedUpdate(Box<MetricUpdate>, SampleWindow),
 }
 
 impl MetricEvent {
@@ -268,21 +272,12 @@ impl MetricUpdate {
     }
 }
 
-/// What the sampler broadcasts to exporters.
-#[derive(Clone, Debug)]
-pub enum SamplerUpdate {
-    Sample(SampledUpdate),
-    Stopped(&'static str),
-    ConfigChanged(BoxType),
-}
-
 /// One collector update with the window it covers and its sequence number,
 /// counted per collector from 1.
 #[derive(Clone, Debug)]
 pub struct SampledUpdate {
-    pub update: MetricUpdate,
-    pub sequence: u64,
-    pub window: SampleWindow,
+    pub update: Arc<MetricUpdate>,
+    pub metadata: SampleMetadata,
 }
 
 #[derive(Debug)]
@@ -332,9 +327,18 @@ impl MetricsRegistry {
     /// window. Callers hold the registry lock that scrapes take, so a scrape
     /// sees all of one sample or none of it.
     pub fn update(&self, sampled: SampledUpdate) {
-        self.samples
-            .update(sampled.update.collector(), sampled.sequence, sampled.window);
-        self.update_collector(sampled.update);
+        if self
+            .samples
+            .update(sampled.update.collector(), sampled.metadata)
+        {
+            self.update_collector(Arc::unwrap_or_clone(sampled.update));
+        }
+    }
+
+    /// A stop or config change can overtake samples before export. Keep the
+    /// count of completed samples even when there is no current window.
+    pub fn record_sequence(&self, collector: &str, sequence: u64) {
+        self.samples.advance(collector, sequence);
     }
 
     /// Removes a stopped collector's series so its last values do not look
@@ -353,6 +357,7 @@ impl MetricsRegistry {
     /// its default metrics until it samples its default groups again.
     pub fn config_changed(&self, box_type: BoxType) {
         self.uncore.remove(box_type);
+        self.samples.clear_window(box_type.label());
         self.configured.lock().unwrap().insert(box_type);
     }
 
@@ -422,7 +427,13 @@ impl MetricsRegistry {
             }
             MetricUpdate::Pcu(pcu) => expect_registered(&self.pcu, "PCU").update(*pcu),
             MetricUpdate::Rapl(rapl) => expect_registered(&self.rapl, "RAPL").update(*rapl),
-            MetricUpdate::Rdt(rdt) => expect_registered(&self.rdt, "RDT").update(*rdt),
+            MetricUpdate::Rdt(rdt) => {
+                // A skipped sample may have removed a scope which has since
+                // rejoined without a fresh bandwidth delta.
+                let metrics = expect_registered(&self.rdt, "RDT");
+                metrics.clear();
+                metrics.update(*rdt);
+            }
             MetricUpdate::Tsc(tsc) => self.tsc.update(*tsc),
             MetricUpdate::Uncore(counts) => {
                 self.configured
@@ -442,35 +453,8 @@ impl MetricsRegistry {
 
     #[cfg(test)]
     pub fn update_state(&self, state: MetricsState) {
-        if let Some(cha) = state.cha {
-            expect_registered(&self.cha, "CHA").update(cha);
-        }
-        if let Some(ha) = state.ha {
-            expect_registered(&self.ha, "HA").update(ha);
-        }
-        if let Some(iio) = state.iio {
-            expect_registered(&self.iio, "IIO").update(iio);
-        }
-        if let Some(imc) = state.imc {
-            expect_registered(&self.imc, "IMC").update(imc);
-        }
-        if let Some(interconnect) = state.interconnect {
-            expect_registered(&self.interconnect, "interconnect").update(interconnect);
-        }
-        if let Some(irp) = state.irp {
-            expect_registered(&self.irp, "IRP").update(irp);
-        }
-        if let Some(pcu) = state.pcu {
-            expect_registered(&self.pcu, "PCU").update(pcu);
-        }
-        if let Some(rapl) = state.rapl {
-            expect_registered(&self.rapl, "RAPL").update(rapl);
-        }
-        if let Some(rdt) = state.rdt {
-            expect_registered(&self.rdt, "RDT").update(rdt);
-        }
-        if let Some(tsc) = state.tsc {
-            self.tsc.update(tsc);
+        for update in state.into_updates() {
+            self.update_collector(update);
         }
     }
 }
@@ -484,6 +468,10 @@ fn expect_registered<'a, T>(prometheus: &'a Option<T>, name: &str) -> &'a T {
 /// A periodic collector of an uncore box type, whose PMU a config can
 /// program.
 pub(crate) trait ConfigurableCollector: Send {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
     fn sample_update(
         &mut self,
         interval: Duration,
@@ -509,10 +497,13 @@ pub(crate) trait ConfigurableCollector: Send {
     ) -> impl Future<Output = Result<UncoreCounts, String>> + Send;
 }
 
-/// Samples `collector` back to back, each sample ending on a whole multiple
-/// of `interval`: its config while one is set, its default groups otherwise.
-/// A config request cancels the sample in flight at its next await; samples
-/// touch registers only between awaits, never across one.
+/// Samples back to back, targeting whole multiples of `interval`. Startup
+/// and config switches start immediately, even between boundaries.
+///
+/// A request drops the in-flight sample before `set_config`, even when the
+/// request is rejected. A cancelled sample emits no update. Collectors must
+/// freeze active units on drop and commit counts only after the full sample
+/// succeeds. Programmed controls can persist until the next sample.
 pub(crate) async fn run_configurable_collector<C: ConfigurableCollector>(
     mut collector: C,
     interval: Duration,
@@ -520,9 +511,10 @@ pub(crate) async fn run_configurable_collector<C: ConfigurableCollector>(
     events: mpsc::Sender<MetricEvent>,
 ) {
     let box_type = requests.box_type();
+    let mut restarted = false;
 
     loop {
-        let started_at = SystemTime::now();
+        let started_at = collector.now();
         let duration = sample::until_next_boundary(started_at, interval);
         let cycle = sample::cycle_index(started_at + duration, interval);
         let sample = tokio::select! {
@@ -530,6 +522,8 @@ pub(crate) async fn run_configurable_collector<C: ConfigurableCollector>(
             request = requests.next() => {
                 let ConfigRequest { config, ack } = request;
                 let result = collector.set_config(config);
+                // A successful switch already marks the next window via ConfigChanged.
+                restarted = result.is_err();
                 if result.is_ok()
                     && events
                         .send(MetricEvent::ConfigChanged(box_type))
@@ -546,11 +540,17 @@ pub(crate) async fn run_configurable_collector<C: ConfigurableCollector>(
 
         match sample {
             Ok(update) => {
-                if events
-                    .send(MetricEvent::update(update, started_at))
-                    .await
-                    .is_err()
-                {
+                let window = SampleWindow {
+                    start: started_at,
+                    end: collector.now(),
+                };
+                let event = if restarted {
+                    MetricEvent::RestartedUpdate(Box::new(update), window)
+                } else {
+                    MetricEvent::Update(Box::new(update), window)
+                };
+                restarted = false;
+                if events.send(event).await.is_err() {
                     return;
                 }
             }
@@ -778,7 +778,7 @@ mod tests {
                     window.start + sample::until_next_boundary(window.start, interval),
                     interval,
                 );
-                let slices = uncore::hsx::config_schedule(&config.program, interval, cycle);
+                let slices = uncore::config::config_schedule(&config.program, interval, cycle);
                 assert_eq!(
                     counts.first_group,
                     Some(config.program.groups[slices[0].groups[0]].index),
@@ -788,31 +788,36 @@ mod tests {
         });
     }
 
-    #[test]
-    fn keeps_sampling_its_default_groups_when_a_config_fails() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+    #[tokio::test]
+    async fn keeps_sampling_its_default_groups_when_a_config_fails() {
+        let (collector, mut log) = testing::FakeCollector::new(tsc_update());
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let (clock, time) = tokio::sync::watch::channel(at(10_300));
+        let collector = collector.failing("no such box").with_clock(time);
+        let (control, mut events) = spawn_fake_collector(collector, Duration::from_secs(1));
+        assert_eq!(log.recv().await.unwrap(), "sample started");
 
-        runtime.block_on(async {
-            let (collector, mut log) = testing::FakeCollector::new(tsc_update());
-            let collector = collector.failing("no such box");
-            let (control, mut events) = spawn_fake_collector(collector, Duration::from_millis(1));
-
-            let error = control
-                .set(vec![testing::pmu_config(BoxType::Cha, 7, 0)])
-                .await
-                .unwrap_err();
-            assert_eq!(error, "cha: no such box (box types already switched: none)");
-            assert!(control.configs().await.is_empty());
-            for _ in 0..3 {
-                let Some(MetricEvent::Update(update, _)) = events.recv().await else {
-                    panic!("expected a default sample");
-                };
-                assert_eq!(update.collector(), "tsc");
-            }
-            while let Ok(line) = log.try_recv() {
-                assert!(!line.starts_with("config sample"), "{line}");
-            }
-        });
+        let error = control
+            .set(vec![testing::pmu_config(BoxType::Cha, 7, 0)])
+            .await
+            .unwrap_err();
+        assert_eq!(error, "cha: no such box (box types already switched: none)");
+        assert!(control.configs().await.is_empty());
+        assert_eq!(log.recv().await.unwrap(), "sample cancelled");
+        assert_eq!(log.recv().await.unwrap(), "set_config 7");
+        for (end, restarted) in [(11_003, true), (12_000, false), (13_000, false)] {
+            assert_eq!(log.recv().await.unwrap(), "sample started");
+            clock.send(at(end)).unwrap();
+            let update = match events.recv().await.unwrap() {
+                MetricEvent::RestartedUpdate(update, _) if restarted => update,
+                MetricEvent::Update(update, _) if !restarted => update,
+                event => panic!("unexpected event {event:?}"),
+            };
+            assert_eq!(update.collector(), "tsc");
+        }
+        while let Ok(line) = log.try_recv() {
+            assert!(!line.starts_with("config sample"), "{line}");
+        }
     }
 
     #[test]

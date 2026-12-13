@@ -8,18 +8,18 @@ use axum::{Json, Router};
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, oneshot};
 
-use crate::metrics::{MetricsRegistry, SamplerUpdate};
+use crate::metrics::MetricsRegistry;
 use crate::pmu_config::spec::{self, PmuConfigRequest};
 use crate::pmu_config::types::PmuConfig;
 use crate::runtime::pmu_control::PmuControl;
-use crate::runtime::sampler::SamplerReader;
+use crate::runtime::sampler::{SamplerReader, SamplerSnapshot};
 
 const OPENMETRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
@@ -48,34 +48,44 @@ impl PrometheusExporter {
         self.metrics.update_state(state);
     }
 
-    /// Applies each update while holding the registry lock that
-    /// `render_metrics` takes, so a scrape never mixes two samples of a
-    /// collector.
-    fn spawn_updater(&self, sampler: SamplerReader) {
+    /// Seed the registry before serving. Read only after taking the scrape
+    /// lock, so a slow scrape cannot leave an older update waiting to replay.
+    /// `borrow_and_update` marks exactly the snapshot we read as seen.
+    async fn spawn_updater(&self, sampler: SamplerReader) {
         let metrics = self.metrics.clone();
         let registry = self.registry.clone();
         let mut updates = sampler.subscribe_updates();
-
-        tokio::spawn(async move {
-            loop {
-                match updates.recv().await {
-                    Ok(SamplerUpdate::Sample(update)) => {
-                        let _registry = registry.lock().await;
-                        metrics.update(update);
-                    }
-                    Ok(SamplerUpdate::Stopped(collector)) => {
-                        let _registry = registry.lock().await;
-                        metrics.stop(collector);
-                    }
-                    Ok(SamplerUpdate::ConfigChanged(box_type)) => {
-                        let _registry = registry.lock().await;
-                        metrics.config_changed(box_type);
-                    }
-                    Err(RecvError::Lagged(skipped)) => {
-                        eprintln!("ocellus: Prometheus metrics updater skipped {skipped} updates");
-                    }
-                    Err(RecvError::Closed) => return,
+        let mut config_changes = BTreeMap::new();
+        let mut reconcile = move |snapshot: SamplerSnapshot| {
+            for collector in snapshot.stopped {
+                metrics.stop(collector);
+            }
+            for (&box_type, generation) in &snapshot.config_changes {
+                if config_changes.get(&box_type) != Some(generation) {
+                    metrics.config_changed(box_type);
                 }
+            }
+            config_changes = snapshot.config_changes;
+            for (collector, sequence) in snapshot.sequences {
+                if !snapshot.samples.contains_key(collector) {
+                    metrics.record_sequence(collector, sequence);
+                }
+            }
+            for sample in snapshot.samples.into_values() {
+                metrics.update(sample);
+            }
+        };
+
+        {
+            let _registry = registry.lock().await;
+            let snapshot = updates.borrow_and_update().clone();
+            reconcile(snapshot);
+        }
+        tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let _registry = registry.lock().await;
+                let snapshot = updates.borrow_and_update().clone();
+                reconcile(snapshot);
             }
         });
     }
@@ -95,9 +105,9 @@ struct AppState {
 }
 
 impl AppState {
-    fn new(sampler: SamplerReader) -> Self {
+    async fn new(sampler: SamplerReader) -> Self {
         let exporter = PrometheusExporter::new(sampler.clone());
-        exporter.spawn_updater(sampler.clone());
+        exporter.spawn_updater(sampler.clone()).await;
 
         Self {
             control: sampler.pmu_control(),
@@ -117,7 +127,7 @@ pub async fn run(
     let local_addr = listener
         .local_addr()
         .map_err(|error| format!("failed to read listener address: {error}"))?;
-    let app = router(Arc::new(AppState::new(sampler)));
+    let app = router(Arc::new(AppState::new(sampler).await));
 
     eprintln!(
         "ocellus {}: serving Prometheus metrics on http://{local_addr}/metrics",
@@ -255,32 +265,9 @@ fn pmu_config_error(status: StatusCode, error: String) -> Response {
 mod tests {
     use super::*;
 
-    fn info_metadata() -> crate::metrics::InfoMetadata {
-        crate::metrics::InfoMetadata {
-            collectors: crate::metrics::CollectorMetadata {
-                event_profile: crate::metrics::EventProfile::Default,
-                cha_group_count: None,
-                cha_multiplex_mode: crate::metrics::cha::ChaMultiplexMode::Temporal,
-                cha_request_locality: crate::metrics::cha::ChaRequestLocality::All,
-                cha_supported: true,
-                ha_supported: true,
-                iio_supported: true,
-                imc_supported: true,
-                interconnect_supported: false,
-                irp_supported: true,
-                pcu_supported: true,
-                rdt_supported: true,
-            },
-            processor: crate::metrics::ProcessorMetadata {
-                brand: "Intel(R) Xeon(R) Gold 6252 CPU @ 2.10GHz".to_string(),
-                family: 6,
-                invariant_tsc_supported: true,
-                model: 85,
-                package_rapl_supported: true,
-                vendor: "GenuineIntel".to_string(),
-            },
-        }
-    }
+    use crate::metrics::testing::{event, info_metadata, tsc_event};
+    use crate::metrics::{MetricEvent, MetricUpdate};
+    use crate::pmu_config::types::BoxType;
 
     fn haswell_info_metadata() -> crate::metrics::InfoMetadata {
         let mut metadata = info_metadata();
@@ -509,47 +496,26 @@ mod tests {
         assert!(metrics.contains("ocellus_rapl_power_watts"));
     }
 
-    #[test]
-    fn applies_updates_only_between_scrapes() {
-        let sampler = SamplerReader::new_for_test(
-            crate::runtime::sampler::SamplerMetadata {
-                measure_interval: std::time::Duration::from_millis(1),
-                info: info_metadata(),
-            },
-            crate::metrics::MetricsState::default(),
-        );
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-
-        let metrics = runtime.block_on(async {
-            let exporter = PrometheusExporter::new(sampler.clone());
-            exporter.spawn_updater(sampler.clone());
-            let now = std::time::SystemTime::now();
-            let scrape = exporter.registry.lock().await;
-
-            sampler.send_update_for_test(crate::metrics::SamplerUpdate::Sample(
-                crate::metrics::SampledUpdate {
-                    update: crate::metrics::MetricUpdate::Tsc(Box::new(
-                        crate::metrics::tsc::TscMetrics { frequency_hz: 1.0 },
-                    )),
-                    sequence: 1,
-                    window: crate::metrics::SampleWindow {
-                        start: now,
-                        end: now,
-                    },
-                },
-            ));
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert_eq!(exporter.metrics.sample_sequence("tsc"), 0);
-
-            drop(scrape);
-            for _ in 0..100 {
-                if exporter.metrics.sample_sequence("tsc") == 1 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    async fn render_after(exporter: &PrometheusExporter, collector: &str, sequence: u64) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while exporter.metrics.sample_sequence(collector) < sequence {
+                tokio::task::yield_now().await;
             }
             exporter.render_metrics().await.unwrap()
-        });
+        })
+        .await
+        .expect("updater did not catch up")
+    }
+
+    #[tokio::test]
+    async fn applies_updates_only_between_scrapes() {
+        let (sampler, events) = SamplerReader::with_events();
+        let exporter = AppState::new(sampler.clone()).await.exporter;
+        let scrape = exporter.registry.lock().await;
+        sampler.publish(&events, tsc_event(1)).await;
+        assert_eq!(exporter.metrics.sample_sequence("tsc"), 0);
+        drop(scrape);
+        let metrics = render_after(&exporter, "tsc", 1).await;
 
         assert!(metrics.contains("ocellus_samples_total{collector=\"tsc\"} 1"));
         assert!(
@@ -558,25 +524,29 @@ mod tests {
         assert!(metrics.contains("ocellus_sample_window_end_timestamp_seconds{collector=\"tsc\"}"));
     }
 
+    fn populated_rdt() -> crate::metrics::rdt::RdtMetrics {
+        crate::metrics::rdt::RdtMetrics {
+            scopes: vec![crate::metrics::rdt::RdtScopeMetrics {
+                l3_occupancy_bytes: Some(4096.0),
+                local_memory_bandwidth_bytes_per_second: Some(2048.0),
+                remote_memory_bandwidth_bytes_per_second: Some(1024.0),
+                scope: crate::metrics::rdt::RdtScope {
+                    core_id: 1,
+                    cpu: 2,
+                    die_group_id: None,
+                    die_id: None,
+                    package_id: 0,
+                },
+                total_memory_bandwidth_bytes_per_second: Some(3072.0),
+            }],
+            unavailable_scopes: Vec::new(),
+        }
+    }
+
     #[test]
     fn stops_exporting_a_stopped_collector() {
         let state = crate::metrics::MetricsState {
-            rdt: Some(crate::metrics::rdt::RdtMetrics {
-                scopes: vec![crate::metrics::rdt::RdtScopeMetrics {
-                    l3_occupancy_bytes: Some(4096.0),
-                    local_memory_bandwidth_bytes_per_second: Some(2048.0),
-                    remote_memory_bandwidth_bytes_per_second: Some(1024.0),
-                    scope: crate::metrics::rdt::RdtScope {
-                        core_id: 1,
-                        cpu: 2,
-                        die_group_id: None,
-                        die_id: None,
-                        package_id: 0,
-                    },
-                    total_memory_bandwidth_bytes_per_second: Some(3072.0),
-                }],
-                unavailable_scopes: Vec::new(),
-            }),
+            rdt: Some(populated_rdt()),
             ..crate::metrics::MetricsState::default()
         };
         let sampler = SamplerReader::new_for_test(
@@ -602,6 +572,430 @@ mod tests {
         assert!(!metrics.contains("ocellus_rdt_l3_occupancy_bytes{"));
         assert!(!metrics.contains("ocellus_rdt_memory_bandwidth_bytes_per_second{"));
         assert!(metrics.contains("ocellus_collector_stopped{collector=\"rdt\"} 1"));
+    }
+
+    fn assert_rdt_stopped(metrics: &str) {
+        assert!(!metrics.contains("ocellus_rdt_l3_occupancy_bytes{"));
+        assert!(!metrics.contains("ocellus_rdt_memory_bandwidth_bytes_per_second{"));
+        assert!(metrics.contains(r#"ocellus_collector_stopped{collector="rdt"} 1"#));
+        assert!(metrics.contains(r#"ocellus_samples_total{collector="rdt"} 1"#));
+        assert!(
+            !metrics
+                .lines()
+                .any(|line| line.starts_with("ocellus_sample_window_")
+                    && line.contains(r#"collector="rdt""#))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_survives_a_slow_scrape_and_late_subscription() {
+        for queued in [63, 64, 128] {
+            let (sampler, events) = SamplerReader::with_events();
+            let rdt = event(MetricUpdate::Rdt(Box::new(populated_rdt())), 1000, 2000);
+            sampler.publish(&events, rdt).await;
+            let exporter = AppState::new(sampler.clone()).await.exporter;
+            let before = exporter.render_metrics().await.unwrap();
+            assert!(before.contains("ocellus_rdt_l3_occupancy_bytes{"));
+            assert!(before.contains("ocellus_rdt_memory_bandwidth_bytes_per_second{"));
+
+            let scrape = exporter.registry.lock().await;
+            // Stall the updater on an earlier event so the stop itself
+            // must survive all `queued` subsequent updates.
+            sampler.publish(&events, tsc_event(1)).await;
+            tokio::task::yield_now().await;
+            sampler
+                .publish(
+                    &events,
+                    MetricEvent::Stopped {
+                        collector: "rdt",
+                        error: "monitor group disappeared".into(),
+                    },
+                )
+                .await;
+            let last = queued + 1;
+            for sequence in 2..=last {
+                sampler.publish(&events, tsc_event(sequence)).await;
+            }
+            assert_eq!(exporter.metrics.sample_sequence("tsc"), 0);
+            drop(scrape);
+            let caught_up = render_after(&exporter, "tsc", last).await;
+            assert_rdt_stopped(&caught_up);
+            let late = AppState::new(sampler.clone()).await.exporter;
+            let first = late.render_metrics().await.unwrap();
+            assert_rdt_stopped(&first);
+            for text in [first, caught_up] {
+                assert!(text.contains(&format!(
+                    r#"ocellus_samples_total{{collector="tsc"}} {last}"#
+                )));
+                assert!(text.contains(&format!(
+                    r#"ocellus_sample_window_start_timestamp_seconds{{collector="tsc"}} {last}.0"#
+                )));
+            }
+            sampler.publish(&events, tsc_event(last + 1)).await;
+            assert_rdt_stopped(&render_after(&exporter, "tsc", last + 1).await);
+            assert_rdt_stopped(&render_after(&late, "tsc", last + 1).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn config_switches_clear_old_series_even_without_another_box_sample() {
+        let (sampler, events) = SamplerReader::with_events();
+        let defaults = || MetricUpdate::Irp(Box::new(skx_irp_metrics()));
+        let change = MetricEvent::ConfigChanged(BoxType::Irp);
+        sampler
+            .publish(&events, event(defaults(), 1300, 2001))
+            .await;
+        let exporter = AppState::new(sampler.clone()).await.exporter;
+        let initial = exporter.render_metrics().await.unwrap();
+        assert!(has_irp_defaults(&initial));
+        assert!(initial.contains(r#"ocellus_sample_window_partial{collector="irp"} 1"#));
+        assert!(
+            initial
+                .contains(r#"ocellus_sample_window_start_timestamp_seconds{collector="irp"} 1.3"#)
+        );
+        assert!(
+            initial
+                .contains(r#"ocellus_sample_window_end_timestamp_seconds{collector="irp"} 2.001"#)
+        );
+
+        for pass in 0..2 {
+            let scrape = exporter.registry.lock().await;
+            let last = (pass + 1) * 65;
+            sampler.publish(&events, tsc_event(last - 64)).await;
+            tokio::task::yield_now().await;
+            sampler.publish(&events, change.clone()).await;
+            for sequence in last - 63..=last {
+                sampler.publish(&events, tsc_event(sequence)).await;
+            }
+            drop(scrape);
+            let late = AppState::new(sampler.clone()).await.exporter;
+            for metrics in [
+                render_after(&exporter, "tsc", last).await,
+                late.render_metrics().await.unwrap(),
+            ] {
+                assert!(uncore_lines(&metrics).is_empty());
+                assert!(!metrics.contains("ocellus_irp_"));
+                assert!(
+                    !metrics
+                        .lines()
+                        .any(|line| line.starts_with("ocellus_sample_window_")
+                            && line.contains(r#"collector="irp""#))
+                );
+            }
+            if pass == 0 {
+                let counts = uncore_update(BoxType::Irp, 7, 2500, 42);
+                sampler.publish(&events, event(counts, 2600, 4002)).await;
+                for subscriber in [&exporter, &late] {
+                    let configured = render_after(subscriber, "irp", 2).await;
+                    assert!(!has_irp_defaults(&configured));
+                    assert!(configured.contains(r#"ocellus_uncore_config_id{box_type="irp"} 7"#));
+                    assert!(
+                        configured.contains(r#"ocellus_sample_window_partial{collector="irp"} 1"#)
+                    );
+                }
+            }
+        }
+        sampler
+            .publish(&events, event(defaults(), 4250, 5000))
+            .await;
+        let restored = render_after(&exporter, "irp", 3).await;
+        assert!(has_irp_defaults(&restored));
+        assert!(uncore_lines(&restored).is_empty());
+        assert!(restored.contains(r#"ocellus_sample_window_partial{collector="irp"} 1"#));
+        sampler
+            .publish(&events, event(defaults(), 5002, 6001))
+            .await;
+        let steady = render_after(&exporter, "irp", 4).await;
+        assert!(steady.contains(r#"ocellus_sample_window_partial{collector="irp"} 0"#));
+    }
+
+    #[tokio::test]
+    async fn rejected_config_restarts_one_window_and_keeps_the_last_sample() {
+        use std::time::Duration;
+
+        use crate::metrics::testing::{FakeCollector, pmu_config};
+        use crate::pmu_config::types::{Grouping, ProgrammedGroup};
+        use crate::runtime::local::sample_json;
+        use crate::runtime::sampler::SamplerMetadata;
+
+        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        let (clock, time) = tokio::sync::watch::channel(at(9000));
+        let (collector, mut log) =
+            FakeCollector::new(MetricUpdate::Irp(Box::new(skx_irp_metrics())));
+        let sampler = SamplerReader::spawn_for_test(
+            SamplerMetadata {
+                measure_interval: Duration::from_secs(1),
+                info: skylake_info_metadata(),
+            },
+            BoxType::Irp,
+            collector.with_clock(time),
+        );
+        let AppState { control, exporter } = AppState::new(sampler.clone()).await;
+        let mut config = pmu_config(BoxType::Irp, 7, 9000);
+        config.program.grouping = Grouping::Temporal;
+        config.program.groups = (0..3)
+            .map(|index| ProgrammedGroup {
+                index,
+                ..config.program.groups[0].clone()
+            })
+            .collect();
+        control.set(vec![config.clone()]).await.unwrap();
+        while log.recv().await.unwrap() != "config sample started" {}
+
+        let slot = r#"ocellus_uncore_count_total{box_type="irp",package="0",unit="sum",group="0",slot="0"}"#;
+        for (sequence, start, end, partial, group) in [
+            (1, 9_000, 10_000, false, 1),
+            (2, 10_300, 11_000, true, 2),
+            (3, 11_000, 12_000, false, 0),
+            (4, 12_000, 13_003, false, 1),
+            (5, 13_003, 14_000, false, 2),
+        ] {
+            clock.send(at(end)).unwrap();
+            let text = render_after(&exporter, "irp", sequence).await;
+            assert_eq!(log.recv().await.unwrap(), "config sample started");
+            let snapshot = sampler.latest_snapshot();
+            assert_eq!(snapshot.config_changes[&BoxType::Irp], 1);
+            let record = sample_json(snapshot);
+            assert_eq!(
+                record["collector_samples"]["irp"],
+                json!({
+                    "sequence": sequence,
+                    "window_start_unix_seconds": start as f64 / 1000.0,
+                    "window_end_unix_seconds": end as f64 / 1000.0,
+                    "partial": partial,
+                })
+            );
+            assert_eq!(record["uncore"]["irp"]["config"]["config_id"], 7);
+            assert_eq!(record["uncore"]["irp"]["first_group"], group);
+            assert!(text.contains(r#"ocellus_uncore_config_id{box_type="irp"} 7"#));
+            assert!(text.contains(&format!("{slot} {}\n", sequence * 10)));
+            assert!(text.contains(&format!(
+                r#"ocellus_sample_window_partial{{collector="irp"}} {}"#,
+                u8::from(partial)
+            )));
+            if partial {
+                assert!(text.contains(
+                    r#"ocellus_sample_window_start_timestamp_seconds{collector="irp"} 10.3"#
+                ));
+                assert!(text.contains(
+                    r#"ocellus_sample_window_end_timestamp_seconds{collector="irp"} 11.0"#
+                ));
+            }
+            if sequence == 1 {
+                clock.send(at(10_300)).unwrap();
+                let mut invalid = pmu_config(BoxType::Irp, 8, 10_300);
+                invalid.program.groups[0].units.insert(0, [6].into());
+                let error = control.set(vec![invalid]).await.unwrap_err();
+                assert!(error.contains("unit 6 does not exist"), "{error}");
+                assert_eq!(log.recv().await.unwrap(), "config sample cancelled");
+                assert_eq!(log.recv().await.unwrap(), "set_config 8");
+                assert_eq!(log.recv().await.unwrap(), "config sample started");
+                assert_eq!(control.configs().await[&BoxType::Irp], config);
+                let retained = sample_json(sampler.latest_snapshot());
+                assert_eq!(retained["collector_samples"], record["collector_samples"]);
+                assert_eq!(retained["uncore"], record["uncore"]);
+                assert_eq!(exporter.render_metrics().await.unwrap(), text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_and_its_new_sample_can_arrive_during_the_same_scrape() {
+        let (sampler, events) = SamplerReader::with_events();
+        let change = MetricEvent::ConfigChanged(BoxType::Irp);
+        sampler.publish(&events, change.clone()).await;
+        let old = uncore_update(BoxType::Irp, 7, 1000, 42);
+        sampler.publish(&events, event(old, 1000, 2000)).await;
+        let exporter = AppState::new(sampler.clone()).await.exporter;
+        let slot = r#"ocellus_uncore_count_total{box_type="irp",package="0",unit="sum",group="0",slot="0"}"#;
+        assert!(
+            exporter
+                .render_metrics()
+                .await
+                .unwrap()
+                .contains(&format!("{slot} 42\n"))
+        );
+
+        let scrape = exporter.registry.lock().await;
+        sampler.publish(&events, change).await;
+        let new = uncore_update(BoxType::Irp, 7, 2250, 3);
+        sampler.publish(&events, event(new, 2251, 3000)).await;
+        drop(scrape);
+        let caught_up = render_after(&exporter, "irp", 2).await;
+        sampler.publish(&events, tsc_event(1)).await;
+        for text in [caught_up, render_after(&exporter, "tsc", 1).await] {
+            assert!(!has_irp_defaults(&text));
+            assert!(text.contains(&format!("{slot} 3\n")));
+            assert!(
+                text.contains(
+                    r#"ocellus_uncore_config_start_timestamp_seconds{box_type="irp"} 2.25"#
+                )
+            );
+            assert!(text.contains(r#"ocellus_sample_window_partial{collector="irp"} 1"#));
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_iio_changes_reset_box_times_and_wait_for_a_fresh_pcie_delta() {
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        use crate::metrics::iio::skx::tests::pcie_samples_across_config;
+        use crate::metrics::uncore::config::{UnitReading, fold_timed_readings};
+        use crate::pmu_config::types::{Aggregate, CountAccumulator, CounterSlot};
+
+        let (sampler, events) = SamplerReader::with_events();
+        let change = MetricEvent::ConfigChanged(BoxType::Iio);
+        let mut config = crate::metrics::testing::pmu_config(BoxType::Iio, 7, 1000);
+        config.program.aggregate = Aggregate::Box;
+        config.program.groups[0]
+            .units
+            .insert(0, BTreeSet::from([0, 1]));
+        let [initial, baseline, fresh] = pcie_samples_across_config(config.clone());
+        let default = |sample| MetricUpdate::Iio(Box::new(sample));
+        sampler
+            .publish(&events, event(default(initial), 0, 1000))
+            .await;
+        let exporter = AppState::new(sampler.clone()).await.exporter;
+        let text = exporter.render_metrics().await.unwrap();
+        assert!(text.contains("ocellus_iio_pcie_read_bytes_per_second{"));
+        assert!(text.contains("ocellus_iio_pcie_write_bytes_per_second{"));
+
+        let counts = |start, slices| {
+            let mut accumulator = CountAccumulator::new(PmuConfig {
+                started_at: UNIX_EPOCH + Duration::from_millis(start),
+                ..config.clone()
+            });
+            let readings = [0, 1].map(|unit| UnitReading {
+                package: 0,
+                group: 0,
+                unit,
+                counters: vec![(CounterSlot::General(0), 3), (CounterSlot::General(1), 5)],
+            });
+            for _ in 0..slices {
+                fold_timed_readings(
+                    &mut accumulator,
+                    &readings,
+                    &[125, 375].map(Duration::from_millis),
+                    std::convert::identity,
+                )
+                .unwrap();
+            }
+            MetricUpdate::Uncore(Box::new(accumulator.counts()))
+        };
+        // The same programming restarts during a scrape, with lower counts
+        // and times. Each stack contributes once despite its two slots.
+        for (sequence, start, slices) in [(2, 1250, 2), (3, 2250, 1)] {
+            let scrape = exporter.registry.lock().await;
+            sampler.publish(&events, change.clone()).await;
+            sampler
+                .publish(&events, event(counts(start, slices), start, start + 750))
+                .await;
+            drop(scrape);
+            let text = render_after(&exporter, "iio", sequence).await;
+            assert!(!text.contains("ocellus_iio_"));
+            assert!(text.contains(r#"ocellus_sample_window_partial{collector="iio"} 1"#));
+            assert_eq!(text.matches("ocellus_uncore_count_total{").count(), 4);
+            assert_eq!(
+                text.matches("ocellus_uncore_unit_running_seconds_total{")
+                    .count(),
+                2
+            );
+            for (unit, seconds) in [(0, 0.125), (1, 0.375)] {
+                assert!(text.contains(&format!(
+                    r#"ocellus_uncore_unit_running_seconds_total{{box_type="iio",package="0",group="0",unit="{unit}"}} {}"#, seconds * f64::from(slices)
+                )));
+                assert!(text.contains(&format!(
+                    r#"ocellus_uncore_count_total{{box_type="iio",package="0",unit="{unit}",group="0",slot="1"}} {}"#, 5 * slices
+                )));
+            }
+            assert!(text.contains(&format!(
+                r#"ocellus_uncore_running_seconds_total{{box_type="iio",package="0",group="0"}} {}"#, 0.25 * f64::from(slices)
+            )));
+        }
+
+        // A final sample is overtaken by the switch. The sequence survives
+        // even though the sampler has no current IIO measurement.
+        let scrape = exporter.registry.lock().await;
+        sampler
+            .publish(&events, event(counts(2250, 2), 3000, 4000))
+            .await;
+        sampler.publish(&events, change.clone()).await;
+        drop(scrape);
+        let late = AppState::new(sampler.clone()).await.exporter;
+        for subscriber in [&exporter, &late] {
+            let empty = render_after(subscriber, "iio", 4).await;
+            assert!(uncore_lines(&empty).is_empty());
+            assert!(!empty.contains("ocellus_iio_"));
+            assert!(
+                !empty
+                    .lines()
+                    .any(|line| line.starts_with("ocellus_sample_window_")
+                        && line.contains(r#"collector="iio""#))
+            );
+        }
+
+        // Another config comes and goes before its first sample.
+        let scrape = exporter.registry.lock().await;
+        sampler.publish(&events, change.clone()).await;
+        sampler.publish(&events, change).await;
+        sampler
+            .publish(&events, event(default(baseline), 4500, 5000))
+            .await;
+        drop(scrape);
+        let restored = render_after(&exporter, "iio", 5).await;
+        assert!(restored.contains("ocellus_iio_frequency_hz{"));
+        assert!(
+            !restored
+                .lines()
+                .any(|line| line.starts_with("ocellus_iio_pcie_"))
+        );
+        assert!(restored.contains(r#"ocellus_sample_window_partial{collector="iio"} 1"#));
+        assert!(
+            restored
+                .contains(r#"ocellus_sample_window_start_timestamp_seconds{collector="iio"} 4.5"#)
+        );
+        sampler
+            .publish(&events, event(default(fresh), 5000, 6000))
+            .await;
+        let steady = render_after(&exporter, "iio", 6).await;
+        assert!(steady.contains(r#"ocellus_sample_window_partial{collector="iio"} 0"#));
+        assert!(steady.lines().any(|line| {
+            line.starts_with("ocellus_iio_pcie_read_bytes_per_second{") && line.ends_with(" 3072.0")
+        }));
+        assert!(steady.lines().any(|line| {
+            line.starts_with("ocellus_iio_pcie_write_bytes_per_second{")
+                && line.ends_with(" 6144.0")
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_coalesced_rdt_rejoin_cannot_reuse_old_bandwidth() {
+        let (sampler, events) = SamplerReader::with_events();
+        let rdt = |metrics| MetricUpdate::Rdt(Box::new(metrics));
+        let mut metrics = populated_rdt();
+        sampler
+            .publish(&events, event(rdt(metrics.clone()), 1000, 2000))
+            .await;
+        let exporter = AppState::new(sampler.clone()).await.exporter;
+        let scrape = exporter.registry.lock().await;
+        let mut scope = metrics.scopes.pop().unwrap();
+        metrics.unavailable_scopes.push(scope.scope);
+        sampler
+            .publish(&events, event(rdt(metrics.clone()), 2000, 3000))
+            .await;
+        scope.local_memory_bandwidth_bytes_per_second = None;
+        scope.remote_memory_bandwidth_bytes_per_second = None;
+        scope.total_memory_bandwidth_bytes_per_second = None;
+        metrics.unavailable_scopes.clear();
+        metrics.scopes.push(scope);
+        sampler
+            .publish(&events, event(rdt(metrics), 3000, 4000))
+            .await;
+        drop(scrape);
+        let recovered = render_after(&exporter, "rdt", 3).await;
+        assert!(recovered.contains("ocellus_rdt_l3_occupancy_bytes{"));
+        assert!(!recovered.contains("ocellus_rdt_memory_bandwidth_bytes_per_second{"));
     }
 
     #[test]
@@ -2463,13 +2857,12 @@ mod tests {
         assert!(metrics.contains("package=\"0\""));
     }
 
-    /// The HSX IMC families as the IMC collector exported them when it also
-    /// sampled the home agents.
+    /// HSX IMC families in their original order with channel aggregation in HELP.
     const HSX_IMC_LINES: [&str; 30] = [
         r#"# HELP ocellus_haswell_imc_activate_commands_per_second Interval-derived Haswell IMC activate commands per second."#,
         r#"# TYPE ocellus_haswell_imc_activate_commands_per_second gauge"#,
         r#"ocellus_haswell_imc_activate_commands_per_second{package="0"} 5.0"#,
-        r#"# HELP ocellus_haswell_imc_frequency_hz Interval-derived Haswell IMC DCLK frequency in hertz."#,
+        r#"# HELP ocellus_haswell_imc_frequency_hz Mean Haswell IMC DCLK frequency across channels in the package, in hertz."#,
         r#"# TYPE ocellus_haswell_imc_frequency_hz gauge"#,
         r#"ocellus_haswell_imc_frequency_hz{package="0"} 1000000000.0"#,
         r#"# HELP ocellus_haswell_imc_page_miss_precharge_commands_per_second Interval-derived Haswell IMC page-miss precharge commands per second."#,
@@ -2481,7 +2874,7 @@ mod tests {
         r#"# HELP ocellus_haswell_imc_read_bytes_per_second Interval-derived Haswell IMC read bandwidth in bytes per second."#,
         r#"# TYPE ocellus_haswell_imc_read_bytes_per_second gauge"#,
         r#"ocellus_haswell_imc_read_bytes_per_second{package="0"} 8.0"#,
-        r#"# HELP ocellus_haswell_imc_rpq_non_empty_ratio Haswell IMC read pending queue non-empty cycle ratio."#,
+        r#"# HELP ocellus_haswell_imc_rpq_non_empty_ratio Haswell IMC read pending queue non-empty cycle ratio, mean non-empty cycle rate divided by mean DCLK across channels in the package."#,
         r#"# TYPE ocellus_haswell_imc_rpq_non_empty_ratio gauge"#,
         r#"ocellus_haswell_imc_rpq_non_empty_ratio{package="0"} 0.2"#,
         r#"# HELP ocellus_haswell_imc_write_cas_commands_per_second Interval-derived Haswell IMC write CAS commands per second."#,
@@ -2490,10 +2883,10 @@ mod tests {
         r#"# HELP ocellus_haswell_imc_write_bytes_per_second Interval-derived Haswell IMC write bandwidth in bytes per second."#,
         r#"# TYPE ocellus_haswell_imc_write_bytes_per_second gauge"#,
         r#"ocellus_haswell_imc_write_bytes_per_second{package="0"} 10.0"#,
-        r#"# HELP ocellus_haswell_imc_wpq_full_ratio Haswell IMC write pending queue full cycle ratio."#,
+        r#"# HELP ocellus_haswell_imc_wpq_full_ratio Haswell IMC write pending queue full cycle ratio, mean full cycle rate divided by mean DCLK across channels in the package."#,
         r#"# TYPE ocellus_haswell_imc_wpq_full_ratio gauge"#,
         r#"ocellus_haswell_imc_wpq_full_ratio{package="0"} 0.5"#,
-        r#"# HELP ocellus_haswell_imc_wpq_non_empty_ratio Haswell IMC write pending queue non-empty cycle ratio."#,
+        r#"# HELP ocellus_haswell_imc_wpq_non_empty_ratio Haswell IMC write pending queue non-empty cycle ratio, mean non-empty cycle rate divided by mean DCLK across channels in the package."#,
         r#"# TYPE ocellus_haswell_imc_wpq_non_empty_ratio gauge"#,
         r#"ocellus_haswell_imc_wpq_non_empty_ratio{package="0"} 0.6"#,
     ];
@@ -2745,11 +3138,14 @@ mod tests {
         sequence: u64,
     ) -> crate::metrics::SampledUpdate {
         crate::metrics::SampledUpdate {
-            update,
-            sequence,
-            window: crate::metrics::SampleWindow {
-                start: std::time::UNIX_EPOCH,
-                end: std::time::UNIX_EPOCH,
+            update: update.into(),
+            metadata: crate::metrics::SampleMetadata {
+                sequence,
+                window: crate::metrics::SampleWindow {
+                    start: std::time::UNIX_EPOCH,
+                    end: std::time::UNIX_EPOCH,
+                },
+                partial: false,
             },
         }
     }
@@ -2807,7 +3203,7 @@ mod tests {
             "# TYPE ocellus_uncore_count counter",
             r#"ocellus_uncore_count_total{box_type="cha",package="0",unit="sum",group="0",slot="0"} 42"#,
             r#"ocellus_uncore_count_total{box_type="cha",package="0",unit="sum",group="0",slot="1"} 84"#,
-            "# HELP ocellus_uncore_running_seconds Time a PMU config group has counted since the config started.",
+            "# HELP ocellus_uncore_running_seconds Sum of the mean enabled seconds of participating units in each slice of this package and group since config start. Rates from summed counts are approximate for unequal unit times.",
             "# TYPE ocellus_uncore_running_seconds counter",
             r#"ocellus_uncore_running_seconds_total{box_type="cha",package="0",group="0"} 0.5"#,
             "# HELP ocellus_uncore_config_id Hash of the box type's PMU config programming; deltas are valid only between samples with equal config_id and config start.",
@@ -2895,6 +3291,13 @@ mod tests {
         let temporal_update = |first_group| {
             let mut config = crate::metrics::testing::pmu_config(BoxType::Cha, 1, 1_000);
             config.program.grouping = Grouping::Temporal;
+            let group = &config.program.groups[0];
+            config.program.groups = (0..3)
+                .map(|index| crate::pmu_config::types::ProgrammedGroup {
+                    index,
+                    ..group.clone()
+                })
+                .collect();
             let mut counts = crate::metrics::testing::uncore_counts(config, 42);
             counts.first_group = Some(first_group);
             crate::metrics::MetricUpdate::Uncore(Box::new(counts))
@@ -2984,7 +3387,7 @@ mod tests {
 
     /// Serves the app on a free local port.
     async fn serve(sampler: SamplerReader) -> (Arc<AppState>, SocketAddr) {
-        let state = Arc::new(AppState::new(sampler));
+        let state = Arc::new(AppState::new(sampler).await);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router(state.clone())).into_future());
@@ -3091,7 +3494,15 @@ mod tests {
             assert!(metrics.contains(&format!(
                 r#"ocellus_uncore_event_info{{config_id="{first}",box_type="irp",package="1",group="0",slot="0",units="0-5",alias="clockticks",event="0x01",umask="0x00"}} 1"#
             )));
-            assert!(metrics.contains(r#"ocellus_uncore_running_seconds_total{box_type="irp",package="0",group="0"} 0.5"#));
+            // The alias programs one slot in each of the two packages.
+            let counts = metrics.lines().filter(|line| line.starts_with("ocellus_uncore_count_total{")).collect::<Vec<_>>();
+            assert_eq!(counts.len(), 2, "{counts:?}");
+            for package in [0, 1] {
+                assert!(counts.iter().any(|line| line.starts_with(&format!(
+                    r#"ocellus_uncore_count_total{{box_type="irp",package="{package}",unit="sum",group="0",slot="0"}} "#
+                ))), "{counts:?}");
+                assert!(metrics.contains(&format!(r#"ocellus_uncore_running_seconds_total{{box_type="irp",package="{package}",group="0"}} 0.5"#)));
+            }
             assert!(metrics.contains(r#"ocellus_uncore_config_start_timestamp_seconds{box_type="irp"}"#));
 
             // Another config replaces the series of the first.
@@ -3118,7 +3529,7 @@ mod tests {
             assert_eq!(http_json(addr, "GET", "").await, (200, json!({})));
             let metrics = scrape_until(addr, has_irp_defaults).await;
             assert!(!metrics.contains("ocellus_uncore_"));
-            let state = sampler.latest_state().await;
+            let state = sampler.latest_snapshot().state();
             assert!(state.uncore.is_empty());
             assert!(state.irp.is_some());
         });

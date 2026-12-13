@@ -61,9 +61,12 @@ non-removable disk in `lsblk`, NVMe first) size the checks.
    another than the bus-00 stack) is listed in `absent_stacks` and its clock
    need not tick; on SPR/EMR, where the kernel places no stacks, a clock
    that does not tick is an unexpected skip.
-   `bundle.precession`: in every CHA sample
-   `ocellus_uncore_schedule_first_group{box_type="cha"}` is the cycle (window
-   end / interval) mod the group count.
+   `bundle.precession` compares `ocellus_uncore_schedule_first_group{box_type="cha"}`
+   with `round(window end / interval)` mod the group count for observed CHA
+   windows. This estimates the target cycle from actual completion. Inspect
+   late finishes and `ocellus_sample_window_partial` before interpreting a
+   mismatch. For aligned comparisons use consecutive full cycles and check
+   `ocellus_samples_total` for repeated or missed observations.
 4. **`imc.default_write_bytes`**: `dd if=/dev/zero of=/dev/null bs=1G count=8
    iflag=fullblock`, pinned to the last CPU of package 0, under the default
    groups: package 0's `*imc_write_bytes_per_second` integrated over the
@@ -93,8 +96,11 @@ non-removable disk in `lsblk`, NVMe first) size the checks.
    path's `local_cpulist`). SNB to BDX: CBo PCIe-write TOR inserts x 64,
    with and without the IO thread id, and on HSX/BDX IRP `coherent_ops
    pcitom` per set and summed; any of them in the band on the disk's package
-   passes, and the others show which opcode, TID and IRP split the host
-   uses. Counts are net of their rate during the hold, per running second.
+   passes. This broad band cannot establish the opcode, TID or IRP split.
+   Counts are net of their rate during the hold, per group running second.
+   For a precise comparison, normalize each box delta by its matching positive
+   `ocellus_uncore_unit_running_seconds_total` delta before summing rates.
+   Stay within one config ID and start time.
 7. **Family notes**: the open hardware questions below, untested, in the
    report and summary.
 
@@ -121,7 +127,7 @@ ItoM or PCIItoM is BDX item 2.
 
 ## Expected skips
 
-| Family | Collectors it lacks (journal skips) |
+| Family | Collector skips expected by the smoke script |
 | --- | --- |
 | SNB | IIO, IRP, RDT |
 | IVB | IIO, RDT |
@@ -136,15 +142,94 @@ Any family may skip interconnect where no links are found and any
 
 ## Open questions per family
 
-- **HSX, BDX**: [`docs/bdx-step0-checks.md`](bdx-step0-checks.md), in
-  particular item 10 (IRP counter offsets and the IRP0/IRP1 split, card c23).
-- **SNB, IVB**: card c55 (PCIe TID 0x1e on IVB, tid with opc and opc with
-  nid, SNB iMC rst bits, IVB box ctl bits 17:16, SNB IMC package mapping by
-  bus order, IVB LLC_LOOKUP state bit 23, which only the perfmon JSON has).
-  Neither has a public XSNP event; IVB's HA `snoop_resp` counts the snoop
-  responses its HA receives, not the CBo's core snoops.
-- **SKX, CLX**: per-CPU MBM needs an IMC or CHA cross-check (README, RDT).
-- **ICX**: the default CHA groups count IA ITOM and IA/IO WbMtoI, which
-  Intel lists only as experimental on ICX.
-- **SPR, EMR**: card c54 (default events with experimental-only or no public
-  encodings).
+Offline tests with synthetic registers, clocks and PCI topologies check the
+chosen control words, arithmetic and error paths. They cannot settle the
+hardware questions below. These checks go beyond the smoke script. Record
+model, stepping, topology, firmware and kernel. Use one PMU owner, repeat a
+known load with an idle control, and compare matched windows. Keep existing
+encodings when results are inconclusive. Do not experiment with reserved bits
+on a production host.
+
+### CHA and legacy box controls
+
+- **SKX/CLX CHA** — Intel 336274 table 1-6 describes counter control bit 20 as
+  overflow enable, while the CHA-specific table 2-53 marks it reserved.
+  Ocellus sets it in both built-in and configured groups. `UNIT_CTL` bits
+  17:16 are a separate field, already set to `11` as in table 1-4. Leave them
+  unchanged. Compare matched clockticks and known-volume TOR inserts with a
+  validated reference that leaves bit 20 clear. Check control readback, count
+  rates and overflow status separately. Equal short counts cannot establish
+  interrupt behavior. Distinguishing overflow enable from an ignored bit
+  requires evidence at overflow, such as a controlled lab comparison of
+  overflow status and interrupt delivery.
+- **SNB/HSX CBo** — check the reserved counter bit 20 independently on each
+  generation. Built-in groups set it and PMU configs leave it clear. Compare
+  the same event, slot, opcode and TID filters under repeatable full-line DMA.
+  Verify readback and idle-subtracted inserts per line. A discrepancy with
+  otherwise identical controls warrants investigation on that stepping.
+- **IVB IMC** — Intel 329468 and Linux `IVBEP_PMON_BOX_CTL_INT` disagree on
+  box control bits 17:16. Ocellus follows Linux and leaves both clear.
+  Compare a vendor-validated reference using the guide's setting with the
+  current freeze/reset sequence. Check for stationary counters while frozen,
+  zero after reset and write CAS × 64 tracking a known streaming write after
+  resume. A plausible running count alone does not verify freeze or reset.
+
+Other SNB/IVB checks include PCIe TID 0x1e on IVB, TID with opcode, opcode
+with NID, SNB IMC reset bits and IVB LLC_LOOKUP state bit 23 (perfmon JSON
+only). Check UBOX package mapping with a package-local load on each socket.
+Neither family has a public XSNP event. IVB HA `snoop_resp` measures responses
+received by the home agent. On SKX/CLX [cross-check MBM against IMC or CHA](../README.md#rdt-memory-bandwidth-on-skylake-sp-and-cascade-lake).
+
+### I/O attribution and units
+
+- **SPR/EMR discovery** — compare the `local_cpulist` of each relevant Intel
+  `0x09a7` PMON discovery device with online CPU package/die topology. Check
+  that each applicable scope has its boxes exactly once, including stacks
+  spread over multiple tables. Match a single-port transfer to its expected
+  stack and package. Empty, unknown or cross-scope CPU lists and duplicate
+  assignments need investigation. A logged CHA count probe can cover missing
+  or unreadable CAPID data, but cannot resolve conflicting device affinities.
+- **ICX/SPR free-running IIO** — Ocellus uses 32 B/count (also on EMR), as in
+  Linux `uncore_snbep.c` and `snr_uncore_iio_freerunning_events` reused by ICX
+  and SPR. Compare the 4 B references in Intel 642245 p. 42 and 817509 p. 164.
+  On an otherwise idle port transfer a known payload in one direction at a
+  time. After the baseline, divide net payload bytes by the corresponding raw
+  free-running delta. For 1 GiB expect about 33,554,432 counts at 32 B or
+  268,435,456 at 4 B. Equivalently integrate the idle-subtracted
+  `ocellus_iio_pcie_read_bytes_per_second` (also `ocellus_iio_pcie_write_bytes_per_second`
+  where exposed) over actual read intervals. An eightfold excess suggests
+  4 B/count. Check direction and port isolation before attributing a mismatch.
+  The smoke script's programmable `data_req_of_cpu` measures a different
+  counter. Its 4 B conversion does not settle the free-running unit.
+- **HSX/BDX IRP** — follow [Broadwell checks, item 10](bdx-step0-checks.md).
+  Linux commit `41a134a5830a` and Ocellus use `a0/a8/b0/b8` versus
+  `a0/b0/b8/c0` in Intel 331051 table 2-144 and 334291. Verify all four
+  clock counters, then alternate clock and traffic events to check which
+  control drives each offset. Count the same full-line DMA event on IRP0
+  and IRP1 in box mode. Vary the source port. If each set accounts for the
+  full input, use one. If their sum alone follows the input, the sets split
+  traffic. Equal rates alone could also mean an even split.
+
+### QPI width and RAPL scope
+
+- **SNB/IVB QPI RX** — Intel 327043 and 329468 include DRS and NCB in
+  `G0.DATA` and their headers in `G0.NON_DATA`. Ocellus counts each G0
+  category once, removing the overlap with G1/G2. A synthetic 100 DRS plus
+  50 NCB data flits gives 150 RX data flits. The separate conversion to
+  payload assumes full width (8 B/data flit). Compare known remote cache-line
+  traffic and peer TX against RX on one link with independently verified
+  full-width and sustained L0p transfers. For 64 B, eight data flits support
+  8 B/flit and sixteen support 4 B/flit. Mixed-width results cannot resolve
+  this from L0p cycle fraction alone, since idle cycles carry no payload.
+- **Multi-die RAPL** — Ocellus reads `MSR_PKG_ENERGY_STATUS` (MSR 611h) on a
+  leader per package/die-group/die. Distinct labels may alias one register.
+  Compare near-simultaneous modular deltas at idle and under a load pinned
+  first to one die, then another. Check individual and summed joules against
+  an independently scoped package reference. Lockstep readings that each
+  match package energy suggest aliases, so count one. Distinct load-following
+  readings whose sum matches package energy support separate domains. Verify
+  the reference scope first, since powercap may read the same MSR.
+
+ICX built-in CHA groups include IA ITOM and IA/IO WbMtoI, listed only as
+experimental on ICX. Some SPR/EMR defaults also lack public non-experimental
+encodings. A smoke pass alone cannot establish their event semantics.

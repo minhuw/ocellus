@@ -9,14 +9,14 @@ use tokio::sync::mpsc;
 use crate::arch::Architecture;
 use crate::metal;
 use crate::metrics::sample::until_next_boundary;
-use crate::metrics::{MetricEvent, MetricUpdate};
+use crate::metrics::{MetricEvent, MetricUpdate, SampleWindow};
 
-const IA32_TSC: u64 = 0x10;
+pub(super) const IA32_TSC: u64 = 0x10;
 
 #[derive(Debug)]
 pub struct TscCollector {
     is_supported: bool,
-    previous: Option<TscReading>,
+    previous: Option<(TscReading, SampleWindow)>,
 }
 
 #[derive(Debug)]
@@ -61,18 +61,9 @@ impl TscTask {
     pub async fn run(mut self) {
         loop {
             tokio::time::sleep(until_next_boundary(SystemTime::now(), self.interval)).await;
-            let started_at = SystemTime::now();
             match self.collector.sample() {
                 Ok(Some(tsc)) => {
-                    if self
-                        .events
-                        .send(MetricEvent::update(
-                            MetricUpdate::Tsc(Box::new(tsc)),
-                            started_at,
-                        ))
-                        .await
-                        .is_err()
-                    {
+                    if self.events.send(self.collector.event(tsc)).await.is_err() {
                         return;
                     }
                 }
@@ -97,12 +88,20 @@ impl TscCollector {
         }
 
         let current = TscReading::now()?;
-        let previous = match self.previous.replace(current) {
-            Some(previous) => previous,
-            None => return Ok(None),
-        };
+        Ok(self.observe(current, SystemTime::now()))
+    }
 
-        Ok(TscMetrics::from_readings(previous, current))
+    fn observe(&mut self, current: TscReading, end: SystemTime) -> Option<TscMetrics> {
+        let start = self.previous.map_or(end, |(_, window)| window.end);
+        let (previous, _) = self
+            .previous
+            .replace((current, SampleWindow { start, end }))?;
+        TscMetrics::from_readings(previous, current)
+    }
+
+    fn event(&self, metrics: TscMetrics) -> MetricEvent {
+        let (_, window) = self.previous.expect("TSC sample has a baseline");
+        MetricEvent::Update(Box::new(MetricUpdate::Tsc(Box::new(metrics))), window)
     }
 
     pub(crate) fn with_capabilities(is_supported: bool) -> Self {
@@ -203,6 +202,30 @@ mod tests {
         let metrics = TscMetrics::from_readings(previous, current).unwrap();
 
         assert_eq!(metrics.frequency_hz, 2000.0);
+    }
+
+    #[test]
+    fn reports_the_actual_tsc_delta_window() {
+        let mut collector = TscCollector::with_capabilities(true);
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(123);
+        let baseline = TscReading {
+            cycles: 100,
+            at: Instant::now(),
+        };
+        assert!(collector.observe(baseline, start).is_none());
+
+        let elapsed = Duration::from_millis(1250);
+        let end = start + elapsed + Duration::from_millis(5);
+        let current = TscReading {
+            cycles: 2600,
+            at: baseline.at + elapsed,
+        };
+        let metrics = collector.observe(current, end).unwrap();
+        assert_eq!(metrics.frequency_hz, 2000.0);
+        let MetricEvent::Update(_, window) = collector.event(metrics) else {
+            panic!("expected a TSC update");
+        };
+        assert_eq!(window, SampleWindow { start, end });
     }
 
     #[test]

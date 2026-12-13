@@ -1,31 +1,30 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-use crate::arch::{Architecture, IntelServerCpuModel};
+use crate::arch::Architecture;
 use crate::metal;
-use crate::metal::pci::{PciBus, PciDevice};
+use crate::metal::pci::{PciDevice, PciLocation};
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
-use crate::metrics::common::DEFAULT_MAX_SLICE;
+use crate::metal::ubox::{UboxNodeMap, UboxSpec};
+use crate::metrics::irp::controls::{
+    IRP_COUNTER_COUNT, PciEventGroup, PciPackage, PciUnit, probe_writable_pci, program_packages,
+};
+use crate::metrics::irp::sampling::{EventSpec, Schedule};
+use crate::metrics::irp::{EventMeasurement, record_events, registration};
+use crate::metrics::uncore::snb::SnbArchitecture as SnbIrpArchitecture;
+use crate::metrics::uncore::timing::measure_units;
 
-const COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const COUNTER_OVERFLOW_ENABLE_BIT: u32 = 1 << 20;
-const COUNTER_RESET_BIT: u32 = 1 << 17;
-const IRP_COUNTER_COUNT: usize = 4;
-const IRP_COUNTER_WIDTH: u32 = 48;
-const IRP_CONTROL_OFFSETS: [u64; IRP_COUNTER_COUNT] = [0xd8, 0xdc, 0xe0, 0xe4];
 const IRP_COUNTER_OFFSETS: [u64; IRP_COUNTER_COUNT] = [0xa0, 0xb0, 0xb8, 0xc0];
-const IRP_UNIT_CONTROL_OFFSET: u64 = 0xf4;
-const UBOX_GID_OFFSET: u64 = 0x54;
-const UBOX_LOCAL_NODE_ID_OFFSET: u64 = 0x40;
-const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-const UNIT_FREEZE_BIT: u32 = 1 << 8;
-const UNIT_FREEZE_ENABLE_BIT: u32 = 1 << 16;
+
+type SnbIrpPackage = PciPackage<SnbIrpScope>;
+type SnbIrpEventGroup = PciEventGroup<SnbIrpEventKind>;
+type SnbIrpEventSpec = EventSpec<SnbIrpEventKind>;
+const DISABLED: SnbIrpEventSpec = SnbIrpEventSpec::sum(SnbIrpEventKind::Disabled, 0, 0);
 
 const SNB_IRP_EVENT_GROUPS: [SnbIrpEventGroup; 2] = [
     SnbIrpEventGroup {
@@ -39,25 +38,21 @@ const SNB_IRP_EVENT_GROUPS: [SnbIrpEventGroup; 2] = [
     SnbIrpEventGroup {
         events: [
             SnbIrpEventSpec::sum(SnbIrpEventKind::TotalIrpOccupancy, 0x12, 0x01),
-            SnbIrpEventSpec::disabled(),
-            SnbIrpEventSpec::disabled(),
-            SnbIrpEventSpec::disabled(),
+            DISABLED,
+            DISABLED,
+            DISABLED,
         ],
     },
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnbIrpArchitecture {
-    Ivb,
-    Snb,
-}
-
 impl SnbIrpArchitecture {
-    fn from_model(model: IntelServerCpuModel) -> Option<Self> {
-        match model {
-            IntelServerCpuModel::IvyTown => Some(Self::Ivb),
-            IntelServerCpuModel::SandyBridgeEp => Some(Self::Snb),
-            _ => None,
+    fn irp_unit(self, device: PciDevice) -> PciUnit {
+        PciUnit {
+            device,
+            counters: &IRP_COUNTER_OFFSETS,
+            freeze: self.unit_freeze(),
+            freeze_and_reset: self.unit_freeze_and_reset(),
+            unfreeze: self.unit_unfreeze(),
         }
     }
 
@@ -66,42 +61,6 @@ impl SnbIrpArchitecture {
             Self::Ivb => 0x0e39,
             Self::Snb => 0x3c40,
         }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Ivb => "Ivy Bridge-EP",
-            Self::Snb => "Sandy Bridge-EP",
-        }
-    }
-
-    const fn ubox_device_id(self) -> u16 {
-        match self {
-            Self::Ivb => 0x0e1e,
-            Self::Snb => 0x3ce0,
-        }
-    }
-
-    const fn unit_freeze(self) -> u32 {
-        UNIT_FREEZE_BIT | self.unit_freeze_enable()
-    }
-
-    const fn unit_freeze_and_reset(self) -> u32 {
-        self.unit_freeze_enable()
-            | UNIT_CONTROL_RESET_BIT
-            | UNIT_COUNTER_RESET_BIT
-            | UNIT_FREEZE_BIT
-    }
-
-    const fn unit_freeze_enable(self) -> u32 {
-        match self {
-            Self::Ivb => 0,
-            Self::Snb => UNIT_FREEZE_ENABLE_BIT,
-        }
-    }
-
-    const fn unit_unfreeze(self) -> u32 {
-        self.unit_freeze_enable()
     }
 }
 
@@ -134,7 +93,7 @@ pub struct SnbIrpScopeMetrics {
 impl SnbIrpScopeMetrics {
     fn from_measurements(
         scope: SnbIrpScope,
-        measurements: &BTreeMap<SnbIrpEventKind, SnbIrpEventMeasurement>,
+        measurements: &BTreeMap<SnbIrpEventKind, EventMeasurement>,
     ) -> Result<Self, String> {
         let clockticks = required_measurement(measurements, SnbIrpEventKind::Clockticks)?;
         let lost_ownership = required_measurement(measurements, SnbIrpEventKind::LostOwnership)?;
@@ -144,24 +103,14 @@ impl SnbIrpScopeMetrics {
             required_measurement(measurements, SnbIrpEventKind::PcieInboundWrites)?;
         let total_irp_occupancy =
             required_measurement(measurements, SnbIrpEventKind::TotalIrpOccupancy)?;
-        let lost_ownership_count = scale_to_enabled(
-            lost_ownership.value,
-            lost_ownership.enabled,
-            lost_ownership.running,
-        );
-        let write_insert_count = scale_to_enabled(
-            pcie_inbound_writes.value,
-            pcie_inbound_writes.enabled,
-            pcie_inbound_writes.running,
-        );
 
         Ok(Self {
-            frequency_hz: frequency_hz(clockticks),
-            io_write_conflict_ratio: ratio(lost_ownership_count, write_insert_count),
-            pcie_inbound_reads_per_second: event_rate(pcie_inbound_reads),
-            pcie_inbound_writes_per_second: event_rate(pcie_inbound_writes),
+            frequency_hz: clockticks.rate(),
+            io_write_conflict_ratio: lost_ownership.ratio_to(pcie_inbound_writes),
+            pcie_inbound_reads_per_second: pcie_inbound_reads.rate(),
+            pcie_inbound_writes_per_second: pcie_inbound_writes.rate(),
             scope,
-            total_irp_occupancy_entries: occupancy_entries(total_irp_occupancy, clockticks),
+            total_irp_occupancy_entries: total_irp_occupancy.ratio_to(clockticks),
         })
     }
 }
@@ -173,7 +122,7 @@ pub struct SnbIrpMetrics {
 
 impl SnbIrpMetrics {
     fn from_measurements(
-        measurements: BTreeMap<SnbIrpScope, BTreeMap<SnbIrpEventKind, SnbIrpEventMeasurement>>,
+        measurements: BTreeMap<SnbIrpScope, BTreeMap<SnbIrpEventKind, EventMeasurement>>,
     ) -> Result<Self, String> {
         let mut scopes = Vec::with_capacity(measurements.len());
 
@@ -191,7 +140,7 @@ impl SnbIrpMetrics {
 #[derive(Debug)]
 pub struct SnbIrpCollector {
     architecture: SnbIrpArchitecture,
-    next_group: usize,
+    schedule: Schedule<SnbIrpEventGroup>,
     packages: Vec<SnbIrpPackage>,
 }
 
@@ -206,7 +155,7 @@ impl SnbIrpCollector {
 
         Ok(Self {
             architecture,
-            next_group: 0,
+            schedule: Schedule::new(&SNB_IRP_EVENT_GROUPS),
             packages,
         })
     }
@@ -219,55 +168,35 @@ impl SnbIrpCollector {
             ));
         }
 
-        let mut measurements = SnbIrpMeasurementAccumulator::new();
+        let mut measurements = BTreeMap::new();
         let packages = &self.packages;
 
-        for slice in self.schedule(interval) {
-            program_packages(packages, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(packages)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_packages(packages)?;
-
-            read_packages(
+        for (group, duration) in self.schedule.slices(interval) {
+            program_packages(packages, group, SnbIrpEventKind::Disabled)?;
+            let running = measure_units(
                 packages,
-                SnbIrpMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
-        }
-
-        self.rotate_group();
-
-        SnbIrpMetrics::from_measurements(measurements.into_measurements())
-    }
-
-    fn rotate_group(&mut self) {
-        self.next_group = (self.next_group + 1) % SNB_IRP_EVENT_GROUPS.len();
-    }
-
-    fn schedule(&self, interval: Duration) -> Vec<SnbIrpMeasurementSlice> {
-        let group_count = SNB_IRP_EVENT_GROUPS.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(SnbIrpMeasurementSlice {
-                    duration: slice_duration,
-                    group: SNB_IRP_EVENT_GROUPS[rotated_index],
-                });
+                duration,
+                |package| package.unit.unfreeze(),
+                |package| package.unit.freeze(),
+            )
+            .await?;
+            for (package, time) in packages.iter().zip(running) {
+                let counters = package.unit.read()?;
+                let events = group.events.into_iter().map(|event| event.kind);
+                record_events(
+                    measurements.entry(package.scope).or_default(),
+                    events
+                        .zip(counters)
+                        .filter(|(kind, _)| *kind != SnbIrpEventKind::Disabled),
+                    interval,
+                    time,
+                );
             }
         }
 
-        slices
+        self.schedule.rotate();
+
+        SnbIrpMetrics::from_measurements(measurements)
     }
 }
 
@@ -282,44 +211,13 @@ pub struct SnbIrpPrometheusMetrics {
 
 impl SnbIrpPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            frequency_hz: Family::<SnbIrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            io_write_conflict_ratio: Family::<SnbIrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_inbound_reads_per_second:
-                Family::<SnbIrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_inbound_writes_per_second:
-                Family::<SnbIrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            total_irp_occupancy_entries:
-                Family::<SnbIrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_irp_frequency_hz",
-            "Interval-derived IRP clock frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_irp_io_write_conflict_ratio",
-            "Interval-derived IRP I/O write conflict ratio from lost ownership over PCIe inbound writes",
-            metrics.io_write_conflict_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_inbound_reads_per_second",
-            "Interval-derived IRP PCIe inbound reads per second",
-            metrics.pcie_inbound_reads_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_inbound_writes_per_second",
-            "Interval-derived IRP PCIe inbound writes per second",
-            metrics.pcie_inbound_writes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_total_occupancy_entries",
-            "Average total IRP read and write occupancy in entries",
-            metrics.total_irp_occupancy_entries.clone(),
-        );
-
-        metrics
+        Self {
+            frequency_hz: registration::FREQUENCY.register(registry),
+            io_write_conflict_ratio: registration::LOST_OWNERSHIP.register(registry),
+            pcie_inbound_reads_per_second: registration::INBOUND_READS.register(registry),
+            pcie_inbound_writes_per_second: registration::INBOUND_WRITES.register(registry),
+            total_irp_occupancy_entries: registration::TOTAL_OCCUPANCY.register(registry),
+        }
     }
 
     pub fn update(&self, metrics: SnbIrpMetrics) {
@@ -358,103 +256,6 @@ impl SnbIrpScopeLabels {
     }
 }
 
-#[derive(Debug)]
-struct SnbIrpPackage {
-    scope: SnbIrpScope,
-    unit: SnbIrpUnit,
-}
-
-#[derive(Debug)]
-struct SnbIrpUnit {
-    architecture: SnbIrpArchitecture,
-    device: PciDevice,
-}
-
-impl SnbIrpUnit {
-    fn new(
-        architecture: SnbIrpArchitecture,
-        location: metal::pci::PciLocation,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            architecture,
-            device: PciDevice::open(location)?,
-        })
-    }
-
-    fn freeze(&self) -> Result<(), String> {
-        self.device
-            .write_u32(IRP_UNIT_CONTROL_OFFSET, self.architecture.unit_freeze())
-    }
-
-    fn freeze_and_reset(&self) -> Result<(), String> {
-        self.device.write_u32(
-            IRP_UNIT_CONTROL_OFFSET,
-            self.architecture.unit_freeze_and_reset(),
-        )
-    }
-
-    fn program(&self, group: SnbIrpEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            let value = match event.kind {
-                SnbIrpEventKind::Disabled => 0,
-                _ => counter_control(event.event, event.umask),
-            };
-
-            self.device
-                .write_u32(IRP_CONTROL_OFFSETS[counter_index], value)?;
-        }
-
-        Ok(())
-    }
-
-    fn read(&self) -> Result<SnbIrpUnitReading, String> {
-        let mut counters = [0; IRP_COUNTER_COUNT];
-
-        for counter_index in 0..IRP_COUNTER_COUNT {
-            counters[counter_index] =
-                mask_irp_counter(self.device.read_u64(IRP_COUNTER_OFFSETS[counter_index])?);
-        }
-
-        Ok(SnbIrpUnitReading { counters })
-    }
-
-    fn unfreeze(&self) -> Result<(), String> {
-        self.device
-            .write_u32(IRP_UNIT_CONTROL_OFFSET, self.architecture.unit_unfreeze())
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnbIrpUnitReading {
-    counters: [u64; IRP_COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbIrpEventGroup {
-    events: [SnbIrpEventSpec; IRP_COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbIrpEventSpec {
-    event: u8,
-    kind: SnbIrpEventKind,
-    umask: u8,
-}
-
-impl SnbIrpEventSpec {
-    const fn disabled() -> Self {
-        Self {
-            event: 0,
-            kind: SnbIrpEventKind::Disabled,
-            umask: 0,
-        }
-    }
-
-    const fn sum(kind: SnbIrpEventKind, event: u8, umask: u8) -> Self {
-        Self { event, kind, umask }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SnbIrpEventKind {
     Clockticks,
@@ -465,213 +266,40 @@ enum SnbIrpEventKind {
     TotalIrpOccupancy,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SnbIrpEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    value: u64,
-}
-
-impl SnbIrpEventMeasurement {
-    fn add(&mut self, value: u64, running: Duration) {
-        self.running += running;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnbIrpMeasurement {
-    enabled: Duration,
-    group: SnbIrpEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbIrpMeasurementSlice {
-    duration: Duration,
-    group: SnbIrpEventGroup,
-}
-
-#[derive(Debug, Default)]
-struct SnbIrpMeasurementAccumulator {
-    measurements: BTreeMap<SnbIrpScope, BTreeMap<SnbIrpEventKind, SnbIrpEventMeasurement>>,
-}
-
-impl SnbIrpMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: SnbIrpScope,
-        kind: SnbIrpEventKind,
-        value: u64,
-        measurement: SnbIrpMeasurement,
-    ) {
-        if kind == SnbIrpEventKind::Disabled {
-            return;
-        }
-
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| event_measurement.add(value, measurement.running))
-            .or_insert(SnbIrpEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<SnbIrpScope, BTreeMap<SnbIrpEventKind, SnbIrpEventMeasurement>> {
-        self.measurements
-    }
-}
-
-fn counter_control(event: u8, umask: u8) -> u32 {
-    u32::from(event)
-        | (u32::from(umask) << 8)
-        | COUNTER_RESET_BIT
-        | COUNTER_OVERFLOW_ENABLE_BIT
-        | COUNTER_ENABLE_BIT
-}
-
 fn discover_packages(architecture: SnbIrpArchitecture) -> Result<Vec<SnbIrpPackage>, String> {
     let scopes = irp_scopes()?;
-    let bus_scopes = irp_bus_scopes(architecture, &scopes).unwrap_or_default();
     let locations =
         metal::pci::find_intel_devices_matching_device_id(architecture.irp_device_id())?;
-    let mut packages = Vec::with_capacity(locations.len());
-
-    for (location_index, location) in locations.iter().copied().enumerate() {
-        let scope = bus_scopes
-            .iter()
-            .find(|bus_scope| bus_scope.matches(location))
-            .or_else(|| {
-                bus_scopes
-                    .iter()
-                    .filter(|bus_scope| bus_scope.bus.group == location.group)
-                    .filter(|bus_scope| bus_scope.bus.bus >= location.bus)
-                    .min_by_key(|bus_scope| bus_scope.bus.bus)
+    irp_locations(architecture, &scopes, &locations, UboxNodeMap::discover)?
+        .into_iter()
+        .map(|(package_id, location)| {
+            Ok(SnbIrpPackage {
+                scope: SnbIrpScope { package_id },
+                unit: architecture.irp_unit(PciDevice::open(location)?),
             })
-            .map(|bus_scope| bus_scope.scope)
-            .or_else(|| scopes.get(location_index).copied())
-            .ok_or_else(|| format!("failed to map {location} to a CPU package"))?;
-
-        packages.push(SnbIrpPackage {
-            scope,
-            unit: SnbIrpUnit::new(architecture, location)?,
-        });
-    }
-
-    if packages.is_empty() {
-        return Err(format!(
-            "failed to discover any {} IRP devices with device id 0x{:x}",
-            architecture.name(),
-            architecture.irp_device_id()
-        ));
-    }
-
-    Ok(packages)
+        })
+        .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbIrpBusScope {
-    bus: PciBus,
-    scope: SnbIrpScope,
-}
-
-impl SnbIrpBusScope {
-    fn matches(self, location: metal::pci::PciLocation) -> bool {
-        self.bus.group == location.group && self.bus.bus == location.bus
-    }
-}
-
-fn irp_bus_scopes(
+fn irp_locations(
     architecture: SnbIrpArchitecture,
     scopes: &[SnbIrpScope],
-) -> Result<Vec<SnbIrpBusScope>, String> {
-    let mut bus_scopes = Vec::new();
-
-    for (package_index, bus) in package_buses_from_uboxes(architecture)? {
-        let scope = scopes.get(package_index).copied().ok_or_else(|| {
+    locations: &[PciLocation],
+    discover: impl FnOnce(UboxSpec, &[u32]) -> Result<UboxNodeMap, String>,
+) -> Result<BTreeMap<u32, PciLocation>, String> {
+    let packages = scopes
+        .iter()
+        .map(|scope| scope.package_id)
+        .collect::<Vec<_>>();
+    discover(architecture.ubox(), &packages)
+        .and_then(|map| map.socket_devices(locations, "IRP"))
+        .map_err(|error| {
             format!(
-                "failed to map {} UBox package index {package_index} to a CPUID package",
-                architecture.name()
+                "{} IRP device ID 0x{:04x}: {error}",
+                architecture.name(),
+                architecture.irp_device_id()
             )
-        })?;
-
-        bus_scopes.push(SnbIrpBusScope { bus, scope });
-    }
-
-    Ok(bus_scopes)
-}
-
-fn package_buses_from_uboxes(
-    architecture: SnbIrpArchitecture,
-) -> Result<Vec<(usize, PciBus)>, String> {
-    let mut buses = Vec::new();
-
-    for location in
-        metal::pci::find_intel_devices_matching_device_id(architecture.ubox_device_id())?
-    {
-        let device = PciDevice::open_readonly(location)?;
-        let local_node_id = device.read_u32(UBOX_LOCAL_NODE_ID_OFFSET)? & 0x7;
-        let node_mapping = device.read_u32(UBOX_GID_OFFSET)?;
-        let Some(package_index) = package_index_from_node_mapping(local_node_id, node_mapping)
-        else {
-            continue;
-        };
-
-        buses.push((
-            usize::try_from(package_index).unwrap_or(usize::MAX),
-            PciBus {
-                bus: location.bus,
-                group: location.group,
-            },
-        ));
-    }
-
-    buses.sort_by_key(|(package_index, bus)| (*package_index, bus.group, bus.bus));
-    buses.dedup_by_key(|(package_index, _)| *package_index);
-    Ok(buses)
-}
-
-fn package_index_from_node_mapping(local_node_id: u32, node_mapping: u32) -> Option<u32> {
-    (0..8).find(|package_index| ((node_mapping >> (package_index * 3)) & 0x7) == local_node_id)
-}
-
-fn event_rate(measurement: &SnbIrpEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    )
-}
-
-fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-fn frequency_hz(measurement: &SnbIrpEventMeasurement) -> f64 {
-    events_per_second(measurement.value, measurement.running)
-}
-
-fn freeze_packages(packages: &[SnbIrpPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.freeze()?;
-    }
-
-    Ok(())
+        })
 }
 
 fn irp_scopes() -> Result<Vec<SnbIrpScope>, String> {
@@ -690,108 +318,22 @@ fn irp_scopes() -> Result<Vec<SnbIrpScope>, String> {
     Ok(scopes.into_keys().collect())
 }
 
-fn mask_irp_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << IRP_COUNTER_WIDTH) - 1)
-}
-
-fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let minimum_round_count = 1;
-    let round_count = interval.as_nanos().div_ceil(DEFAULT_MAX_SLICE.as_nanos());
-
-    usize::try_from(round_count)
-        .unwrap_or(usize::MAX)
-        .max(minimum_round_count)
-        .div_ceil(group_count)
-}
-
-fn occupancy_entries(
-    occupancy: &SnbIrpEventMeasurement,
-    clockticks: &SnbIrpEventMeasurement,
-) -> f64 {
-    let occupancy = scale_to_enabled(occupancy.value, occupancy.enabled, occupancy.running);
-    let clockticks = scale_to_enabled(clockticks.value, clockticks.enabled, clockticks.running);
-
-    ratio(occupancy, clockticks)
-}
-
-fn probe_writable_pci(packages: &[SnbIrpPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn program_packages(packages: &[SnbIrpPackage], group: SnbIrpEventGroup) -> Result<(), String> {
-    for package in packages {
-        package.unit.freeze_and_reset()?;
-    }
-
-    for package in packages {
-        package.unit.program(group)?;
-    }
-
-    Ok(())
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-fn read_packages(
-    packages: &[SnbIrpPackage],
-    measurement: SnbIrpMeasurement,
-    measurements: &mut SnbIrpMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        let reading = package.unit.read()?;
-
-        for counter_index in 0..IRP_COUNTER_COUNT {
-            let event = measurement.group.events[counter_index];
-            measurements.add(
-                package.scope,
-                event.kind,
-                reading.counters[counter_index],
-                measurement,
-            );
-        }
-    }
-
-    Ok(())
-}
-
 fn required_measurement(
-    measurements: &BTreeMap<SnbIrpEventKind, SnbIrpEventMeasurement>,
+    measurements: &BTreeMap<SnbIrpEventKind, EventMeasurement>,
     kind: SnbIrpEventKind,
-) -> Result<&SnbIrpEventMeasurement, String> {
+) -> Result<&EventMeasurement, String> {
     measurements
         .get(&kind)
         .ok_or_else(|| format!("Sandy/Ivy Bridge-EP IRP measurement {kind:?} is missing"))
 }
 
-fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
-}
-
-fn unfreeze_packages(packages: &[SnbIrpPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.unfreeze()?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metal::ubox;
+    use crate::metrics::irp::controls::{
+        IRP_CONTROL_OFFSETS, IRP_UNIT_CONTROL_OFFSET, mask_irp_counter, test_device,
+    };
 
     #[test]
     fn computes_snb_irp_metrics() {
@@ -821,7 +363,7 @@ mod tests {
         let mut collector = test_collector(SnbIrpArchitecture::Snb);
 
         assert_eq!(
-            slice_groups(collector.schedule(Duration::from_secs(1))),
+            collector.schedule.scheduled_groups(Duration::from_secs(1)),
             SNB_IRP_EVENT_GROUPS
                 .into_iter()
                 .chain(SNB_IRP_EVENT_GROUPS)
@@ -831,11 +373,13 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        collector.rotate_group();
+        collector.schedule.rotate();
         let mut expected = SNB_IRP_EVENT_GROUPS.to_vec();
         expected.rotate_left(1);
         assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
+            collector
+                .schedule
+                .scheduled_groups(Duration::from_millis(100)),
             expected
         );
     }
@@ -853,8 +397,8 @@ mod tests {
     fn uses_snb_ivb_irp_device_ids() {
         assert_eq!(SnbIrpArchitecture::Snb.irp_device_id(), 0x3c40);
         assert_eq!(SnbIrpArchitecture::Ivb.irp_device_id(), 0x0e39);
-        assert_eq!(SnbIrpArchitecture::Snb.ubox_device_id(), 0x3ce0);
-        assert_eq!(SnbIrpArchitecture::Ivb.ubox_device_id(), 0x0e1e);
+        assert_eq!(SnbIrpArchitecture::Snb.ubox().device_id, 0x3ce0);
+        assert_eq!(SnbIrpArchitecture::Ivb.ubox().device_id, 0x0e1e);
     }
 
     #[test]
@@ -875,11 +419,125 @@ mod tests {
     }
 
     #[test]
-    fn maps_node_id_to_package_index() {
-        assert_eq!(package_index_from_node_mapping(0, 0b010_001_000), Some(0));
-        assert_eq!(package_index_from_node_mapping(1, 0b010_001_000), Some(1));
-        assert_eq!(package_index_from_node_mapping(2, 0b010_001_000), Some(2));
-        assert_eq!(package_index_from_node_mapping(3, 0b010_001_000), None);
+    fn default_occupancy_clears_disabled_slots_in_control_order() {
+        assert_eq!(
+            SNB_IRP_EVENT_GROUPS[1]
+                .writes(SnbIrpEventKind::Disabled)
+                .collect::<Vec<_>>(),
+            [(0xd8, 0x52_0112), (0xdc, 0), (0xe0, 0), (0xe4, 0)]
+        );
+    }
+
+    #[test]
+    fn programs_snb_ivb_groups_and_reads_the_sparse_counter_map() {
+        let mut space = [0xff; 0x100];
+        for (offset, value) in [(0xa0, 1_u64), (0xb0, 2), (0xb8, 3), (0xc0, 1 << 47)] {
+            space[offset..offset + 8].copy_from_slice(&(value | (1 << 48)).to_le_bytes());
+        }
+        for (arch, freeze, reset, unfreeze) in [
+            (SnbIrpArchitecture::Snb, 0x1_0100, 0x1_0103, 0x1_0000),
+            (SnbIrpArchitecture::Ivb, 0x100, 0x103, 0),
+        ] {
+            let packages = [SnbIrpPackage {
+                scope: SnbIrpScope { package_id: 0 },
+                unit: arch.irp_unit(test_device(&space, true)),
+            }];
+            let unit = &packages[0].unit;
+            let controls = || [0xd8, 0xdc, 0xe0, 0xe4].map(|o| unit.device.read_u32(o).unwrap());
+            probe_writable_pci(&packages).unwrap();
+            assert_eq!(unit.device.read_u32(0xf4), Ok(freeze));
+            let [traffic, occupancy] = SNB_IRP_EVENT_GROUPS;
+            program_packages(&packages, traffic, SnbIrpEventKind::Disabled).unwrap();
+            assert_eq!(unit.device.read_u32(0xf4), Ok(reset));
+            assert_eq!(controls(), [0x52_0115, 0x52_0215, 0x52_0116, 0x52_0000]);
+            unit.unfreeze().unwrap();
+            assert_eq!(unit.device.read_u32(0xf4), Ok(unfreeze));
+            unit.freeze().unwrap();
+            assert_eq!(unit.read(), Ok([1, 2, 3, 1 << 47]));
+            program_packages(&packages, occupancy, SnbIrpEventKind::Disabled).unwrap();
+            assert_eq!(controls(), [0x52_0112, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn maps_irps_to_sparse_packages_independently_of_pci_order() {
+        let irp = |bus| PciLocation {
+            bus,
+            group: 0,
+            device: 5,
+            function: 6,
+        };
+        let scopes = [0, 2].map(|package_id| SnbIrpScope { package_id });
+        for architecture in [SnbIrpArchitecture::Snb, SnbIrpArchitecture::Ivb] {
+            let map = |locations: &[PciLocation]| {
+                irp_locations(architecture, &scopes, locations, |spec, packages| {
+                    ubox::tests::fake_node_map(
+                        spec,
+                        &[0x7f, 0xff],
+                        &[2, 0],
+                        0b010_001_000,
+                        packages,
+                    )
+                })
+            };
+            for locations in [[irp(0x70), irp(0xff)], [irp(0xff), irp(0x70)]] {
+                assert_eq!(
+                    map(&locations),
+                    Ok(BTreeMap::from([(0, irp(0xff)), (2, irp(0x70))]))
+                );
+            }
+            assert!(
+                map(&[irp(0x70)])
+                    .unwrap_err()
+                    .contains("packages [2] for packages {0, 2}")
+            );
+            assert!(
+                map(&[irp(0x70), irp(0x7f)])
+                    .unwrap_err()
+                    .contains("both map to package 2")
+            );
+            let other = PciLocation {
+                group: 1,
+                ..irp(0xff)
+            };
+            assert!(map(&[irp(0x70), other]).unwrap_err().contains("0001:ff"));
+        }
+    }
+
+    #[test]
+    fn never_falls_back_to_irp_order_on_ubox_failure() {
+        let scopes = [0, 1].map(|package_id| SnbIrpScope { package_id });
+        let locations = [0x7f, 0xff].map(|bus| PciLocation {
+            bus,
+            group: 0,
+            device: 5,
+            function: 6,
+        });
+        let map = |buses: &[u8], nodes: &[u32]| {
+            irp_locations(
+                SnbIrpArchitecture::Ivb,
+                &scopes,
+                &locations,
+                |spec, packages| {
+                    ubox::tests::fake_node_map(spec, buses, nodes, 0b010_001_000, packages)
+                },
+            )
+        };
+        let buses = [0x7f, 0xff];
+        assert_eq!(
+            map(&buses, &[0, 1]),
+            Ok(BTreeMap::from([(0, locations[0]), (1, locations[1])]))
+        );
+        for (uboxes, nodes, reason) in [
+            (&buses[..1], &[0][..], "CPUs are on packages {0, 1}"),
+            (&buses, &[0], "0000:ff:08.2 offset 0x40"),
+            (&buses, &[0, 0], "both map to package 0"),
+            (&buses, &[0, 2], "CPUs are on packages {0, 1}"),
+            (&buses, &[0, 3], "node id 3 is not in its node id map"),
+        ] {
+            let error = map(uboxes, nodes).unwrap_err();
+            assert!(error.contains("IRP") && error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -902,10 +560,10 @@ mod tests {
         kind: SnbIrpEventKind,
         value: u64,
         milliseconds: u64,
-    ) -> (SnbIrpEventKind, SnbIrpEventMeasurement) {
+    ) -> (SnbIrpEventKind, EventMeasurement) {
         (
             kind,
-            SnbIrpEventMeasurement {
+            EventMeasurement {
                 enabled: Duration::from_millis(milliseconds),
                 running: Duration::from_millis(milliseconds),
                 value,
@@ -913,14 +571,10 @@ mod tests {
         )
     }
 
-    fn slice_groups(slices: Vec<SnbIrpMeasurementSlice>) -> Vec<SnbIrpEventGroup> {
-        slices.into_iter().map(|slice| slice.group).collect()
-    }
-
     fn test_collector(architecture: SnbIrpArchitecture) -> SnbIrpCollector {
         SnbIrpCollector {
             architecture,
-            next_group: 0,
+            schedule: Schedule::new(&SNB_IRP_EVENT_GROUPS),
             packages: Vec::new(),
         }
     }

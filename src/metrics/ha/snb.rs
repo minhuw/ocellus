@@ -5,43 +5,30 @@
 //! (327043-001), [IVB] the Xeon E5-2600 v2 and E7 v2 one (329468-001).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::arch::{Architecture, IntelServerCpuModel};
+use crate::arch::Architecture;
 use crate::metal;
 use crate::metal::pci::{PciBus, PciDevice, PciDeviceSpec, PciLocation, PciVendorDevice};
 use crate::metal::topology::TopologyLevelKind;
-use crate::metal::ubox::{self, UboxNodeMap, UboxSpec};
-use crate::metrics::common::BYTES_PER_CACHE_LINE;
-use crate::metrics::ha::hsx::{HsxHaMetrics, HsxHaMetricsByScope};
-use crate::metrics::uncore::hsx::{self, ConfigReading, HsxUncoreScope};
+use crate::metal::ubox::UboxNodeMap;
+use crate::metrics::common::measurement_schedule;
+use crate::metrics::ha::hsx::{HA_CONFIG_BOX, HsxHaMetrics, request_writes};
+use crate::metrics::ha::{REQUEST_UMASKS, RequestMeasurements};
+use crate::metrics::uncore;
+use crate::metrics::uncore::config::{self, ConfigBox};
+use crate::metrics::uncore::hsx::{self, HsxUncoreScope};
+use crate::metrics::uncore::snb::SnbArchitecture as SnbHaArchitecture;
+use crate::metrics::uncore::timing::measure_units;
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedBoxType, ProgrammedGroup,
-    UncoreCounts,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedBoxType, ProgrammedGroup, UncoreCounts,
 };
 
 /// HA_PCI_PMON_BOX_CTL, HA_PCI_PMON_CTL{0-3} and HA_PCI_PMON_CTR{0-3}, each
 /// counter 48 bits in two dwords ([SNB] Tables 2-33, 2-36; [IVB] Tables
 /// 2-37, 2-41), where Linux's `snbep_uncore_ha` and `ivbep_uncore_ha`
 /// program them.
-const HA_UNIT_CTL_OFFSET: u64 = 0xf4;
-const HA_CTL_OFFSETS: [u64; 4] = [0xd8, 0xdc, 0xe0, 0xe4];
-const HA_CTR_OFFSETS: [u64; 4] = [0xa0, 0xa8, 0xb0, 0xb8];
-
-// The unit and counter control bits of the Sandy/Ivy Bridge-EP IMC
-// collector. [IVB] Tables 2-38 and 2-40 document each bit Ivy Bridge-EP
-// writes; Table 2-38 asks for 1 in box bits 17:16, which stay 0 as in
-// Linux's IVBEP_PMON_BOX_CTL_INT (board card c55). [SNB] Tables 2-34 and
-// 2-35 reserve the resets (box bits 1:0, counter bit 17) and the overflow
-// enable (bit 20), as its iMC tables do (c55); Linux writes the box resets
-// on both models.
-const COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const COUNTER_OVERFLOW_ENABLE_BIT: u32 = 1 << 20;
-const COUNTER_RESET_BIT: u32 = 1 << 17;
-const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-const UNIT_FREEZE_BIT: u32 = 1 << 8;
-const UNIT_FREEZE_ENABLE_BIT: u32 = 1 << 16;
+use hsx::{CTR_OFFSETS as HA_CTR_OFFSETS, UNIT_CTL_OFFSET as HA_UNIT_CTL_OFFSET};
 
 /// The HA PMON function, D14:F1 ([SNB] Table 2-33), device id 0x3c46
 /// (Linux `PCI_DEVICE_ID_INTEL_UNC_HA`).
@@ -67,34 +54,7 @@ const IVB_HA_UNITS: [PciDeviceSpec; 2] = [
     },
 ];
 
-/// UNC_H_REQUESTS and the umasks of the Haswell-EP HA collector's group, in
-/// counter order: local reads, remote reads, local writes and remote writes
-/// ([IVB] Table 2-57).
-const REQUESTS_EVENT: u8 = 0x01;
-const IVB_REQUEST_UMASKS: [u8; 4] = [0x01, 0x02, 0x04, 0x08];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnbHaArchitecture {
-    Ivb,
-    Snb,
-}
-
 impl SnbHaArchitecture {
-    fn from_model(model: IntelServerCpuModel) -> Option<Self> {
-        match model {
-            IntelServerCpuModel::IvyTown => Some(Self::Ivb),
-            IntelServerCpuModel::SandyBridgeEp => Some(Self::Snb),
-            _ => None,
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Ivb => "Ivy Bridge-EP",
-            Self::Snb => "Sandy Bridge-EP",
-        }
-    }
-
     /// The model's home agents; a unit's id is its index.
     const fn units(self) -> &'static [PciDeviceSpec] {
         match self {
@@ -103,43 +63,14 @@ impl SnbHaArchitecture {
         }
     }
 
-    const fn ubox(self) -> UboxSpec {
-        match self {
-            Self::Ivb => ubox::IVY_BRIDGE_UBOX,
-            Self::Snb => ubox::SANDY_BRIDGE_UBOX,
-        }
-    }
-
     /// The REQUESTS umasks of the default group. Sandy Bridge-EP has none:
     /// its REQUESTS counts all reads or all writes ([SNB] Table 2-48), not
     /// the local and remote ones the Haswell-EP metrics need.
     const fn request_umasks(self) -> Option<[u8; 4]> {
         match self {
-            Self::Ivb => Some(IVB_REQUEST_UMASKS),
+            Self::Ivb => Some(REQUEST_UMASKS),
             Self::Snb => None,
         }
-    }
-
-    const fn unit_freeze(self) -> u32 {
-        UNIT_FREEZE_BIT | self.unit_freeze_enable()
-    }
-
-    const fn unit_freeze_and_reset(self) -> u32 {
-        self.unit_freeze_enable()
-            | UNIT_CONTROL_RESET_BIT
-            | UNIT_COUNTER_RESET_BIT
-            | UNIT_FREEZE_BIT
-    }
-
-    const fn unit_freeze_enable(self) -> u32 {
-        match self {
-            Self::Ivb => 0,
-            Self::Snb => UNIT_FREEZE_ENABLE_BIT,
-        }
-    }
-
-    const fn unit_unfreeze(self) -> u32 {
-        self.unit_freeze_enable()
     }
 }
 
@@ -179,14 +110,8 @@ impl SnbHaCollector {
             return Ok(HsxHaMetrics { scopes: Vec::new() });
         };
 
-        let scopes = self
-            .count_requests(umasks, interval)
-            .await?
-            .into_iter()
-            .map(|(scope, counts)| counts.metrics(scope, interval))
-            .collect();
-
-        Ok(HsxHaMetrics { scopes })
+        let counts = self.count_requests(umasks, interval).await?;
+        Ok(HsxHaMetrics::from_measurements(counts))
     }
 
     /// The REQUESTS counts of each package's home agents over `interval`, in
@@ -196,38 +121,33 @@ impl SnbHaCollector {
         &self,
         umasks: [u8; 4],
         interval: Duration,
-    ) -> Result<BTreeMap<HsxUncoreScope, RequestCounts>, String> {
-        let slice_count = hsx::measurement_round_count(interval, 1);
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut counts = BTreeMap::<HsxUncoreScope, RequestCounts>::new();
+    ) -> Result<RequestMeasurements, String> {
+        let mut counts = RequestMeasurements::new();
 
-        for _ in 0..slice_count {
-            for unit in &self.units {
-                unit.freeze_and_reset()?;
-            }
-            for unit in &self.units {
-                unit.program_requests(umasks)?;
-            }
+        for (umasks, slice_duration) in measurement_schedule(&[umasks], 0, interval) {
+            uncore::program_pci_units(
+                self.units
+                    .iter()
+                    .map(|unit| (&unit.device, unit.architecture.unit_freeze_and_reset())),
+                request_writes(umasks),
+            )?;
 
-            let started_at = Instant::now();
-            for unit in &self.units {
-                unit.unfreeze()?;
-            }
-            tokio::time::sleep(slice_duration).await;
-            for unit in &self.units {
-                unit.freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut slice_values = BTreeMap::<HsxUncoreScope, [u64; 4]>::new();
-            for unit in &self.units {
-                let values = slice_values.entry(unit.scope).or_default();
+            let running = measure_units(
+                &self.units,
+                slice_duration,
+                SnbHaUnit::unfreeze,
+                SnbHaUnit::freeze,
+            )
+            .await?;
+            for (unit, time) in self.units.iter().zip(running) {
+                let mut values = [0; 4];
                 for (index, value) in values.iter_mut().enumerate() {
-                    *value += unit.read_counter(index)?;
+                    *value = unit.read_counter(index)?;
                 }
-            }
-            for (scope, values) in slice_values {
-                counts.entry(scope).or_default().add(values, running);
+                counts
+                    .entry((unit.scope, unit.id))
+                    .or_default()
+                    .add(values, time);
             }
         }
 
@@ -278,85 +198,13 @@ impl SnbHaCollector {
         if interval.is_zero() {
             return Err(format!("{name} HA measure interval must be non-zero"));
         }
-        let ids = self
-            .units
-            .iter()
-            .map(SnbHaUnit::config_unit)
-            .collect::<Vec<_>>();
-        let program = accumulator.config().program.clone();
-
-        for slice in hsx::config_schedule(&program, interval, cycle) {
-            let targets = hsx::slice_units(&ids, &program, &slice)?;
-            for &(unit, group) in &targets {
-                for (offset, value) in
-                    config_unit_writes(self.architecture, &program.groups[group])?
-                {
-                    self.units[unit].device.write_u32(offset, value)?;
-                }
-            }
-
-            let started_at = Instant::now();
-            for &(unit, _) in &targets {
-                self.units[unit].unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for &(unit, _) in &targets {
-                self.units[unit].freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut readings = Vec::with_capacity(targets.len());
-            for &(unit, group) in &targets {
-                let group = &program.groups[group];
-                let (package, id) = ids[unit];
-                readings.push(ConfigReading {
-                    package,
-                    unit: id,
-                    group: group.index,
-                    counters: self.units[unit].read_config_counters(group)?,
-                });
-            }
-            hsx::fold_readings(accumulator, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
-    }
-}
-
-/// One package's REQUESTS counts, in `IVB_REQUEST_UMASKS` order, and how
-/// long they counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RequestCounts {
-    values: [u64; 4],
-    running: Duration,
-}
-
-impl RequestCounts {
-    fn add(&mut self, values: [u64; 4], running: Duration) {
-        for (total, value) in self.values.iter_mut().zip(values) {
-            *total += value;
-        }
-        self.running += running;
-    }
-
-    /// The Haswell-EP HA metrics of the counts, scaled from their running
-    /// time to `enabled`.
-    fn metrics(self, scope: HsxUncoreScope, enabled: Duration) -> HsxHaMetricsByScope {
-        let [local_read, remote_read, local_write, remote_write] = self
-            .values
-            .map(|value| hsx::scale_to_enabled(value, enabled, self.running));
-        let bytes_per_second =
-            |count| hsx::events_per_second(count, enabled) * BYTES_PER_CACHE_LINE;
-
-        HsxHaMetricsByScope {
-            local_read_bytes_per_second: bytes_per_second(local_read),
-            local_read_ratio: hsx::ratio(local_read, local_read + remote_read),
-            local_write_bytes_per_second: bytes_per_second(local_write),
-            local_write_ratio: hsx::ratio(local_write, local_write + remote_write),
-            remote_read_bytes_per_second: bytes_per_second(remote_read),
-            remote_write_bytes_per_second: bytes_per_second(remote_write),
-            scope,
-        }
+        config::sample_config(accumulator, interval, cycle, |package, unit| {
+            self.units
+                .iter()
+                .find(|candidate| candidate.config_unit() == (package, unit))
+                .ok_or_else(|| format!("no {name} HA unit {unit} in package {package}"))
+        })
+        .await
     }
 }
 
@@ -386,16 +234,13 @@ impl SnbHaUnit {
         (self.scope.package_id as u16, self.id)
     }
 
+    // As for IMC, keep IVB box bits 17:16 clear following Linux's
+    // IVBEP_PMON_BOX_CTL_INT despite [IVB] Table 2-38 (c55). [SNB] Tables
+    // 2-34 and 2-35 reserve the resets and overflow enable (bit 20).
+    // Linux writes box resets on both models.
     fn freeze(&self) -> Result<(), String> {
         self.device
             .write_u32(HA_UNIT_CTL_OFFSET, self.architecture.unit_freeze())
-    }
-
-    fn freeze_and_reset(&self) -> Result<(), String> {
-        self.device.write_u32(
-            HA_UNIT_CTL_OFFSET,
-            self.architecture.unit_freeze_and_reset(),
-        )
     }
 
     fn unfreeze(&self) -> Result<(), String> {
@@ -403,36 +248,31 @@ impl SnbHaUnit {
             .write_u32(HA_UNIT_CTL_OFFSET, self.architecture.unit_unfreeze())
     }
 
-    fn program_requests(&self, umasks: [u8; 4]) -> Result<(), String> {
-        for (offset, umask) in HA_CTL_OFFSETS.into_iter().zip(umasks) {
-            self.device
-                .write_u32(offset, counter_control(REQUESTS_EVENT, umask))?;
-        }
-
-        Ok(())
-    }
-
     fn read_counter(&self, index: usize) -> Result<u64, String> {
         self.device
             .read_u64(HA_CTR_OFFSETS[index])
             .map(hsx::mask_counter)
     }
+}
 
-    /// The raw values of `group`'s counters.
-    fn read_config_counters(
-        &self,
-        group: &ProgrammedGroup,
-    ) -> Result<Vec<(CounterSlot, u64)>, String> {
-        group
-            .counters
-            .iter()
-            .map(|counter| {
-                let (_, offset) = config_slot_offsets(counter.slot)?;
-                let value =
-                    hsx::read_counter_dwords(offset, |offset| self.device.read_u32(offset))?;
-                Ok((counter.slot, value))
-            })
-            .collect()
+impl ConfigBox for SnbHaUnit {
+    const WIDTH: u32 = hsx::COUNTER_WIDTH;
+
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        uncore::write_pci(&self.device, config_unit_writes(self.architecture, group)?)
+    }
+
+    fn freeze_box(&self) -> Result<(), String> {
+        self.freeze()
+    }
+
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.unfreeze()
+    }
+
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        let offset = HA_CONFIG_BOX.counter_offset(SnbHaArchitecture::FAMILY, slot)?;
+        hsx::read_counter_dwords(offset, |offset| self.device.read_u32(offset))
     }
 }
 
@@ -579,39 +419,12 @@ fn check_config(
     program: &ProgrammedBoxType,
     units: &BTreeMap<u16, BTreeSet<u16>>,
 ) -> Result<(), String> {
-    if program.box_type != BoxType::Ha {
-        return Err(format!(
-            "{} HA cannot count a {} config",
-            architecture.name(),
-            program.box_type.label()
-        ));
-    }
-
-    for group in &program.groups {
-        if group.filters.is_some() {
-            return Err(format!(
-                "HA config group {} has filters, which HA units do not have",
-                group.index
-            ));
-        }
-        for (package, group_units) in &group.units {
-            let host_units = units.get(package).ok_or_else(|| {
-                format!(
-                    "HA config group {} runs on package {package}, which has no HA units on this host",
-                    group.index
-                )
-            })?;
-            if let Some(unit) = group_units.difference(host_units).next() {
-                return Err(format!(
-                    "HA config group {} runs on unit {unit} of package {package}, which this host does not have",
-                    group.index
-                ));
-            }
-        }
-        config_unit_writes(architecture, group)?;
-    }
-
-    Ok(())
+    HA_CONFIG_BOX.check_pci_config(
+        architecture.name(),
+        SnbHaArchitecture::FAMILY,
+        program,
+        units,
+    )
 }
 
 /// The (offset, value) writes that program one home agent for `group`:
@@ -621,56 +434,10 @@ fn config_unit_writes(
     architecture: SnbHaArchitecture,
     group: &ProgrammedGroup,
 ) -> Result<Vec<(u64, u32)>, String> {
-    let mut controls = HA_CTL_OFFSETS
-        .into_iter()
-        .map(|offset| (offset, 0))
-        .collect::<BTreeMap<u64, u32>>();
-
-    for counter in &group.counters {
-        let (offset, _) = config_slot_offsets(counter.slot)
-            .map_err(|error| format!("HA config group {}: {error}", group.index))?;
-        let control = u32::try_from(counter.control).map_err(|_| {
-            format!(
-                "HA config group {} slot {} control 0x{:x} does not fit in 32 bits",
-                group.index,
-                counter.slot.label(),
-                counter.control
-            )
-        })?;
-        controls.insert(offset, control | COUNTER_RESET_BIT);
-    }
-
-    Ok([(HA_UNIT_CTL_OFFSET, architecture.unit_freeze_and_reset())]
-        .into_iter()
-        .chain(controls)
-        .collect())
-}
-
-/// The control and counter offsets of a counter slot.
-fn config_slot_offsets(slot: CounterSlot) -> Result<(u64, u64), String> {
-    let offsets = match slot {
-        CounterSlot::General(index) => HA_CTL_OFFSETS
-            .get(usize::from(index))
-            .zip(HA_CTR_OFFSETS.get(usize::from(index)))
-            .map(|(&control, &counter)| (control, counter)),
-        CounterSlot::Fixed => None,
-    };
-
-    offsets.ok_or_else(|| {
-        format!(
-            "Sandy/Ivy Bridge-EP HA units have no counter slot {}",
-            slot.label()
-        )
-    })
-}
-
-/// The default group's controls, as the Haswell-EP HA collector writes them.
-fn counter_control(event: u8, umask: u8) -> u32 {
-    u32::from(event)
-        | (u32::from(umask) << 8)
-        | COUNTER_RESET_BIT
-        | COUNTER_OVERFLOW_ENABLE_BIT
-        | COUNTER_ENABLE_BIT
+    config::check_pci_slots(HA_CONFIG_BOX.name, group, |slot| {
+        HA_CONFIG_BOX.counter_offset(SnbHaArchitecture::FAMILY, slot)
+    })?;
+    HA_CONFIG_BOX.pci_writes(group, architecture.unit_freeze_and_reset())
 }
 
 #[cfg(test)]
@@ -678,10 +445,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::metal::ubox::tests::fake_node_map;
+    use crate::arch::IntelServerCpuModel;
+    use crate::metal::arch::skx::pmon;
+    use crate::metal::ubox::{self, tests::fake_node_map};
     use crate::metrics::ConfigurableCollector;
+    use crate::metrics::ha::{REQUESTS_EVENT, RequestCounts};
+    use crate::metrics::uncore::hsx::CTL_OFFSETS as HA_CTL_OFFSETS;
     use crate::metrics::uncore::hsx::config_fixtures::*;
-    use crate::pmu_config::types::{ChaFilters, CountUnit, Grouping, PmuTopology};
+    use crate::pmu_config::types::{BoxType, ChaFilters, CountUnit, Grouping, PmuTopology};
 
     const IVB: SnbHaArchitecture = SnbHaArchitecture::Ivb;
     const SNB: SnbHaArchitecture = SnbHaArchitecture::Snb;
@@ -725,7 +496,7 @@ mod tests {
         assert_eq!(IVB.unit_freeze_and_reset(), 0x103);
         assert_eq!(IVB.unit_unfreeze(), 0);
         assert_eq!(
-            counter_control(0x01, 0x02),
+            pmon::counter_control(0x01, 0x02, true),
             0x01 | (0x02 << 8) | (1 << 17) | (1 << 20) | (1 << 22)
         );
         // UNC_H_REQUESTS.{READS,WRITES}_{LOCAL,REMOTE} ([IVB] Table 2-57).
@@ -945,16 +716,28 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         let counts = runtime
-            .block_on(collector.count_requests(IVB_REQUEST_UMASKS, Duration::from_millis(1)))
+            .block_on(collector.count_requests(REQUEST_UMASKS, Duration::from_millis(1)))
             .unwrap();
 
         assert_eq!(
             counts.keys().copied().collect::<Vec<_>>(),
-            [scope(0), scope(1)]
+            [(scope(0), 0), (scope(0), 1), (scope(1), 1)]
         );
-        assert_eq!(counts[&scope(0)].values, [20, 60, 40, 40]);
-        assert_eq!(counts[&scope(1)].values, [10, 30, 20, 20]);
-        assert!(counts[&scope(0)].running >= Duration::from_millis(1));
+        for agent in counts.values() {
+            assert_eq!(agent.values, [10, 30, 20, 20]);
+            assert!(agent.running >= Duration::from_millis(1));
+        }
+        let package_rate = |package| {
+            counts
+                .iter()
+                .filter(|((s, _), _)| *s == scope(package))
+                .map(|(_, agent)| 10.0 / agent.running.as_secs_f64())
+                .sum::<f64>()
+                * 64.0
+        };
+        let rates = HsxHaMetrics::from_measurements(counts.clone());
+        assert_eq!(rates.scopes[0].local_read_bytes_per_second, package_rate(0));
+        assert_eq!(rates.scopes[1].local_read_bytes_per_second, package_rate(1));
         // Each home agent ends frozen with the REQUESTS controls.
         for unit in &collector.units {
             assert_eq!(
@@ -984,7 +767,10 @@ mod tests {
         };
 
         // The numbers of the Haswell-EP collector's `computes_hsx_ha_metrics`.
-        let metrics = counts.metrics(scope(1), Duration::from_millis(100));
+        let metrics_for = |counts| {
+            HsxHaMetrics::from_measurements(BTreeMap::from([((scope(1), 0), counts)])).scopes[0]
+        };
+        let metrics = metrics_for(counts);
         assert_eq!(metrics.local_read_bytes_per_second, 64_000.0);
         assert_eq!(metrics.remote_read_bytes_per_second, 192_000.0);
         assert_eq!(metrics.local_write_bytes_per_second, 128_000.0);
@@ -998,7 +784,7 @@ mod tests {
             running: Duration::from_millis(50),
             ..counts
         };
-        let metrics = half.metrics(scope(1), Duration::from_millis(100));
+        let metrics = metrics_for(half);
         assert_eq!(metrics.local_read_bytes_per_second, 128_000.0);
         assert_eq!(metrics.local_read_ratio, 0.25);
 
@@ -1056,16 +842,26 @@ mod tests {
                 .unwrap();
         let programmed = configs.remove(0).program.groups.remove(0);
 
-        let mut expected = vec![(HA_UNIT_CTL_OFFSET, IVB.unit_freeze_and_reset())];
-        expected.extend(HA_CTL_OFFSETS.into_iter().zip(IVB_REQUEST_UMASKS).map(
-            |(offset, umask)| {
-                (
-                    offset,
-                    counter_control(REQUESTS_EVENT, umask) & !COUNTER_OVERFLOW_ENABLE_BIT,
-                )
-            },
-        ));
-        assert_eq!(config_unit_writes(IVB, &programmed).unwrap(), expected);
+        let defaults = request_writes(IVB.request_umasks().unwrap()).collect::<Vec<_>>();
+        assert_eq!(
+            defaults,
+            [
+                (0xd8, 0x52_0101),
+                (0xdc, 0x52_0201),
+                (0xe0, 0x52_0401),
+                (0xe4, 0x52_0801),
+            ]
+        );
+        assert_eq!(
+            config_unit_writes(IVB, &programmed).unwrap(),
+            [
+                (0xf4, 0x103),
+                (0xd8, 0x42_0101),
+                (0xdc, 0x42_0201),
+                (0xe0, 0x42_0401),
+                (0xe4, 0x42_0801),
+            ]
+        );
     }
 
     #[test]
@@ -1094,6 +890,24 @@ mod tests {
                 "{architecture:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_invalid_controls_before_writing_any_ha_register() {
+        let unit = test_unit(SNB, 0, 0, &[0xff; 0x100]);
+        let group = config_group(
+            7,
+            vec![
+                config_counter(CounterSlot::General(0), 0x40_0301),
+                config_counter(CounterSlot::General(3), 1 << 32),
+            ],
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            unit.program_group(&group).unwrap_err(),
+            "HA config group 7 slot 3 control 0x100000000 does not fit in 32 bits"
+        );
+        assert_eq!(registers(&unit), [u32::MAX; 5]);
     }
 
     #[test]
@@ -1231,6 +1045,10 @@ mod tests {
                 let counts = sample(&mut collector);
                 assert_eq!(count_values(&counts), expected(factor), "{architecture:?}");
                 assert!(counts.running[0].seconds >= 0.001);
+                assert_eq!(counts.unit_running.len(), 1);
+                let running = counts.unit_running[0];
+                assert_eq!((running.package, running.unit), target);
+                assert!((running.seconds - counts.running[0].seconds).abs() < 1e-12);
             }
             // The target ends frozen with the group's controls; the other
             // home agent is in no group and keeps what it had.
@@ -1255,6 +1073,7 @@ mod tests {
             collector.set_config(Some(config(program()))).unwrap();
             let restarted = collector.config.as_ref().unwrap().counts();
             assert!(count_values(&restarted).iter().all(|count| count.3 == 0));
+            assert_eq!(restarted.unit_running[0].seconds, 0.0);
             assert_eq!(count_values(&sample(&mut collector)), expected(1));
 
             collector.set_config(None).unwrap();

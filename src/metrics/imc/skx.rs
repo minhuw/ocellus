@@ -1,48 +1,47 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+use super::ScopeGauges;
+use super::control::{IMC_CONFIG_BOX, PciEventGroup, PciEventSpec};
+use super::measurement::{ChannelReading, EventMeasurement, record_channel, required_measurement};
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal;
+use crate::metal::arch::skx::pci::IMC_CHANNELS;
 use crate::metal::arch::skx::pmon;
 use crate::metal::pci::PciDevice;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
 use crate::metal::ubox::UboxNodeMap;
 use crate::metrics::EventProfile;
-use crate::metrics::common::{BYTES_PER_CACHE_LINE, DEFAULT_MAX_SLICE, topology_label};
+use crate::metrics::common::{measurement_schedule, topology_label};
+use crate::metrics::uncore::config::{self, ConfigBox};
+use crate::metrics::uncore::hsx::{
+    self, UNIT_CTL_OFFSET as IMC_UNIT_CTL_OFFSET, mask_counter, read_counter_dwords,
+};
+use crate::metrics::uncore::timing::measure_units;
+use crate::metrics::uncore::{self, read_pci_counters};
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, Grouping, PmuConfig, ProgrammedBoxType,
-    ProgrammedGroup, UncoreCounts, temporal_first_group,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedBoxType, ProgrammedGroup, UncoreCounts,
 };
 
-const IMC_COUNTER_WIDTH: u32 = 48;
-const IMC_CTL_OFFSETS: [u64; 4] = [0xd8, 0xdc, 0xe0, 0xe4];
-const IMC_CTR_OFFSETS: [u64; 4] = [0xa0, 0xa8, 0xb0, 0xb8];
-const IMC_DCLK_CTL_OFFSET: u64 = 0xf0;
-const IMC_DCLK_CTR_OFFSET: u64 = 0xd0;
-const IMC_UNIT_CTL_OFFSET: u64 = 0xf4;
+const SKX_FAMILY: &str = "Skylake-SP";
 
 const SKX_IMC_QUEUE_GROUP: ImcEventGroup = ImcEventGroup {
     events: [
-        ImcEventSpec::sum(ImcEventKind::ReadInsert, 0x10),
-        ImcEventSpec::sum(ImcEventKind::WriteInsert, 0x20),
-        ImcEventSpec::sum(ImcEventKind::ReadOccupancy, 0x80),
-        ImcEventSpec::sum(ImcEventKind::WriteOccupancy, 0x81),
+        PciEventSpec::sum(ImcEventKind::ReadInsert, 0x10, 0),
+        PciEventSpec::sum(ImcEventKind::WriteInsert, 0x20, 0),
+        PciEventSpec::sum(ImcEventKind::ReadOccupancy, 0x80, 0),
+        PciEventSpec::sum(ImcEventKind::WriteOccupancy, 0x81, 0),
     ],
 };
 
-const SKX_IMC_COMMAND_GROUP: ImcEventGroup = ImcEventGroup {
-    events: [
-        ImcEventSpec::sum_with_umask(ImcEventKind::ReadCas, 0x04, 0x03),
-        ImcEventSpec::sum_with_umask(ImcEventKind::WriteCas, 0x04, 0x0c),
-        ImcEventSpec::sum_with_umask(ImcEventKind::Activate, 0x01, 0x0b),
-        ImcEventSpec::sum_with_umask(ImcEventKind::PageMissPrecharge, 0x02, 0x01),
-    ],
-};
+const SKX_IMC_COMMAND_GROUP: ImcEventGroup = ImcEventGroup::commands(
+    ImcEventKind::ReadCas,
+    ImcEventKind::WriteCas,
+    ImcEventKind::Activate,
+    ImcEventKind::PageMissPrecharge,
+);
 
 const SKX_IMC_EVENT_GROUPS: [ImcEventGroup; 2] = [SKX_IMC_QUEUE_GROUP, SKX_IMC_COMMAND_GROUP];
 
@@ -105,7 +104,7 @@ impl ImcScopeMetrics {
     /// Queue metrics come only from profiles that measure the queue group.
     fn from_measurements(
         scope: ImcScope,
-        measurements: &BTreeMap<ImcEventKind, ImcEventMeasurement>,
+        measurements: &BTreeMap<ImcEventKind, EventMeasurement>,
         measures_queues: bool,
     ) -> Result<Self, String> {
         let queues = if measures_queues {
@@ -126,44 +125,39 @@ impl ImcScopeMetrics {
 
         Ok(Self {
             scope,
-            activate_commands_per_second: command_rate(activate),
-            frequency_hz: frequency_hz(
-                queues
-                    .as_ref()
-                    .map_or(read_cas, |queues| queues.read_insert),
-            ),
-            page_miss_precharge_commands_per_second: command_rate(page_miss_precharge),
-            read_cas_commands_per_second: command_rate(read_cas),
-            read_bytes_per_second: bytes_per_second(
-                scale_to_enabled(read_cas.value, read_cas.enabled, read_cas.running),
-                read_cas.enabled,
-            ),
+            activate_commands_per_second: activate.rate(),
+            frequency_hz: queues
+                .as_ref()
+                .map_or(read_cas, |queues| queues.read_insert)
+                .frequency_hz(),
+            page_miss_precharge_commands_per_second: page_miss_precharge.rate(),
+            read_cas_commands_per_second: read_cas.rate(),
+            read_bytes_per_second: read_cas.bytes_per_second(),
             rpq_residency_seconds: queues
                 .as_ref()
-                .map(|queues| queue_residency_seconds(queues.read_occupancy, queues.read_insert)),
+                .map(|queues| queues.read_occupancy.residency_seconds(queues.read_insert)),
             rpq_occupancy_entries: queues
                 .as_ref()
-                .map(|queues| ratio(queues.read_occupancy.value, queues.read_occupancy.ticks)),
-            write_cas_commands_per_second: command_rate(write_cas),
-            write_bytes_per_second: bytes_per_second(
-                scale_to_enabled(write_cas.value, write_cas.enabled, write_cas.running),
-                write_cas.enabled,
-            ),
-            wpq_residency_seconds: queues
-                .as_ref()
-                .map(|queues| queue_residency_seconds(queues.write_occupancy, queues.write_insert)),
+                .map(|queues| queues.read_occupancy.per_cycle()),
+            write_cas_commands_per_second: write_cas.rate(),
+            write_bytes_per_second: write_cas.bytes_per_second(),
+            wpq_residency_seconds: queues.as_ref().map(|queues| {
+                queues
+                    .write_occupancy
+                    .residency_seconds(queues.write_insert)
+            }),
             wpq_occupancy_entries: queues
                 .as_ref()
-                .map(|queues| ratio(queues.write_occupancy.value, queues.write_occupancy.ticks)),
+                .map(|queues| queues.write_occupancy.per_cycle()),
         })
     }
 }
 
 struct ImcQueueMeasurements<'a> {
-    read_insert: &'a ImcEventMeasurement,
-    read_occupancy: &'a ImcEventMeasurement,
-    write_insert: &'a ImcEventMeasurement,
-    write_occupancy: &'a ImcEventMeasurement,
+    read_insert: &'a EventMeasurement,
+    read_occupancy: &'a EventMeasurement,
+    write_insert: &'a EventMeasurement,
+    write_occupancy: &'a EventMeasurement,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -174,7 +168,7 @@ pub struct ImcMetrics {
 impl ImcMetrics {
     fn from_measurements(
         groups: &[ImcEventGroup],
-        measurements: BTreeMap<ImcScope, BTreeMap<ImcEventKind, ImcEventMeasurement>>,
+        measurements: BTreeMap<ImcScope, BTreeMap<ImcEventKind, EventMeasurement>>,
     ) -> Result<Self, String> {
         let measures_queues = groups.contains(&SKX_IMC_QUEUE_GROUP);
         let mut scopes = Vec::with_capacity(measurements.len());
@@ -245,39 +239,14 @@ impl SkxImcCollector {
         }
 
         let units = channel_units(self.channels.iter().map(|channel| channel.scope));
-        let program = accumulator.config().program.clone();
-
-        for slice in config_schedule(&program, interval, cycle) {
-            let targets = slice_channels(&units, &program, &slice)?;
-            for &(channel, group) in &targets {
-                self.channels[channel].program_config(&program.groups[group])?;
-            }
-
-            let started_at = Instant::now();
-            for &(channel, _) in &targets {
-                self.channels[channel].unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for &(channel, _) in &targets {
-                self.channels[channel].freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut readings = Vec::with_capacity(targets.len());
-            for &(channel, group) in &targets {
-                let group = &program.groups[group];
-                let (package, unit) = units[channel];
-                readings.push(ConfigReading {
-                    package,
-                    unit,
-                    group: group.index,
-                    counters: self.channels[channel].read_config(group)?,
-                });
-            }
-            fold_readings(accumulator, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        config::sample_config(accumulator, interval, cycle, |package, unit| {
+            units
+                .iter()
+                .position(|&id| id == (package, unit))
+                .map(|index| &self.channels[index])
+                .ok_or_else(|| format!("this host has no IMC channel {unit} in package {package}"))
+        })
+        .await
     }
 }
 
@@ -301,194 +270,108 @@ impl SkxImcCollector {
             return Err("IMC measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = ImcMeasurementAccumulator::new();
+        let mut measurements = BTreeMap::new();
         let channels = &self.channels;
 
-        for slice in self.schedule(interval) {
-            program_channels(channels, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_channels(channels)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_channels(channels)?;
-
-            read_channels(
-                channels,
-                ImcMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
+        for (group, duration) in self.schedule(interval) {
+            program_channels(channels, group)?;
+            let running =
+                measure_units(channels, duration, ImcChannel::unfreeze, ImcChannel::freeze).await?;
+            for (index, (channel, time)) in channels.iter().zip(running).enumerate() {
+                record_channel(
+                    measurements.entry(channel.scope).or_default(),
+                    index,
+                    group.events.map(|event| (event.kind, event.aggregate)),
+                    channel.read()?,
+                    time,
+                );
+            }
         }
 
         self.rotate_group();
 
-        ImcMetrics::from_measurements(self.groups, measurements.into_measurements())
+        ImcMetrics::from_measurements(self.groups, measurements)
     }
 
     fn rotate_group(&mut self) {
         self.next_group = (self.next_group + 1) % self.groups.len();
     }
 
-    fn schedule(&self, interval: Duration) -> Vec<ImcMeasurementSlice> {
-        let group_count = self.groups.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(ImcMeasurementSlice {
-                    duration: slice_duration,
-                    group: self.groups[rotated_index],
-                });
-            }
-        }
-
-        slices
+    fn schedule(
+        &self,
+        interval: Duration,
+    ) -> impl ExactSizeIterator<Item = (ImcEventGroup, Duration)> {
+        measurement_schedule(self.groups, self.next_group, interval)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ImcMeasurementSlice {
-    duration: Duration,
-    group: ImcEventGroup,
-}
-
 #[derive(Debug)]
-pub struct ImcPrometheusMetrics {
-    activate_commands_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    frequency_hz: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    page_miss_precharge_commands_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_cas_commands_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_bytes_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    rpq_residency_seconds: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    rpq_occupancy_entries: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_cas_commands_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_bytes_per_second: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_residency_seconds: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_occupancy_entries: Family<ImcScopeLabels, Gauge<f64, AtomicU64>>,
-}
+pub struct ImcPrometheusMetrics(ScopeGauges<ImcScopeLabels>);
 
 impl ImcPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            activate_commands_per_second: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            frequency_hz: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            page_miss_precharge_commands_per_second:
-                Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            read_cas_commands_per_second: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            read_bytes_per_second: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            rpq_residency_seconds: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            rpq_occupancy_entries: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            write_cas_commands_per_second: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            write_bytes_per_second: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_residency_seconds: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_occupancy_entries: Family::<ImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_imc_activate_commands_per_second",
-            "Interval-derived IMC activate commands per second",
-            metrics.activate_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_frequency_hz",
-            "Interval-derived IMC DCLK frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_imc_page_miss_precharge_commands_per_second",
-            "Interval-derived IMC page-miss precharge commands per second",
-            metrics.page_miss_precharge_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_cas_commands_per_second",
-            "Interval-derived IMC read CAS commands per second",
-            metrics.read_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_bytes_per_second",
-            "Interval-derived IMC read bandwidth in bytes per second",
-            metrics.read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_rpq_residency_seconds",
-            "Interval-derived IMC read pending queue residency in seconds",
-            metrics.rpq_residency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_imc_rpq_occupancy_entries",
-            "Average IMC read pending queue occupancy in entries",
-            metrics.rpq_occupancy_entries.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_cas_commands_per_second",
-            "Interval-derived IMC write CAS commands per second",
-            metrics.write_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_bytes_per_second",
-            "Interval-derived IMC write bandwidth in bytes per second",
-            metrics.write_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_residency_seconds",
-            "Interval-derived IMC write pending queue residency in seconds",
-            metrics.wpq_residency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_occupancy_entries",
-            "Average IMC write pending queue occupancy in entries",
-            metrics.wpq_occupancy_entries.clone(),
-        );
-
-        metrics
+        Self(ScopeGauges::register(
+            registry,
+            "across all channels in this scope (default profile only)",
+        ))
     }
 
     pub fn update(&self, metrics: ImcMetrics) {
         for scope in metrics.scopes {
             let labels = ImcScopeLabels::from_scope(scope.scope);
 
-            self.activate_commands_per_second
+            let gauges = &self.0;
+            gauges
+                .activate_commands_per_second
                 .get_or_create(&labels)
                 .set(scope.activate_commands_per_second);
-            self.frequency_hz
+            gauges
+                .frequency_hz
                 .get_or_create(&labels)
                 .set(scope.frequency_hz);
-            self.page_miss_precharge_commands_per_second
+            gauges
+                .page_miss_precharge_commands_per_second
                 .get_or_create(&labels)
                 .set(scope.page_miss_precharge_commands_per_second);
-            self.read_cas_commands_per_second
+            gauges
+                .read_cas_commands_per_second
                 .get_or_create(&labels)
                 .set(scope.read_cas_commands_per_second);
-            self.read_bytes_per_second
+            gauges
+                .read_bytes_per_second
                 .get_or_create(&labels)
                 .set(scope.read_bytes_per_second);
             if let Some(value) = scope.rpq_residency_seconds {
-                self.rpq_residency_seconds.get_or_create(&labels).set(value);
+                gauges
+                    .rpq_residency_seconds
+                    .get_or_create(&labels)
+                    .set(value);
             }
             if let Some(value) = scope.rpq_occupancy_entries {
-                self.rpq_occupancy_entries.get_or_create(&labels).set(value);
+                gauges
+                    .rpq_occupancy_entries
+                    .get_or_create(&labels)
+                    .set(value);
             }
-            self.write_cas_commands_per_second
+            gauges
+                .write_cas_commands_per_second
                 .get_or_create(&labels)
                 .set(scope.write_cas_commands_per_second);
-            self.write_bytes_per_second
+            gauges
+                .write_bytes_per_second
                 .get_or_create(&labels)
                 .set(scope.write_bytes_per_second);
             if let Some(value) = scope.wpq_residency_seconds {
-                self.wpq_residency_seconds.get_or_create(&labels).set(value);
+                gauges
+                    .wpq_residency_seconds
+                    .get_or_create(&labels)
+                    .set(value);
             }
             if let Some(value) = scope.wpq_occupancy_entries {
-                self.wpq_occupancy_entries.get_or_create(&labels).set(value);
+                gauges
+                    .wpq_occupancy_entries
+                    .get_or_create(&labels)
+                    .set(value);
             }
         }
     }
@@ -525,80 +408,46 @@ impl ImcChannel {
         })
     }
 
-    fn freeze_and_reset(&self) -> Result<(), String> {
-        self.device
-            .write_u32(IMC_UNIT_CTL_OFFSET, pmon::UNIT_FREEZE_AND_RESET)
-    }
-
     fn freeze(&self) -> Result<(), String> {
         self.device
             .write_u32(IMC_UNIT_CTL_OFFSET, pmon::UNIT_FREEZE)
     }
 
-    fn program(&self, group: ImcEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            self.device.write_u32(
-                IMC_CTL_OFFSETS[counter_index],
-                pmon::counter_control(event.event, event.umask, true),
-            )?;
-        }
-
-        self.device
-            .write_u32(IMC_DCLK_CTL_OFFSET, pmon::FIXED_COUNTER_RESET_AND_ENABLE)
-    }
-
-    fn read(&self) -> Result<ImcChannelReading, String> {
-        Ok(ImcChannelReading {
-            counters: [
-                self.read_counter(0)?,
-                self.read_counter(1)?,
-                self.read_counter(2)?,
-                self.read_counter(3)?,
-            ],
+    fn read(&self) -> Result<ChannelReading, String> {
+        Ok(ChannelReading {
+            counters: read_pci_counters(&self.device, hsx::CTR_OFFSETS, Self::WIDTH)?,
             ticks: self
                 .device
-                .read_u64(IMC_DCLK_CTR_OFFSET)
+                .read_u64(hsx::DCLK_CTR_OFFSET)
                 .map(mask_counter)?,
         })
-    }
-
-    fn read_counter(&self, counter_index: usize) -> Result<u64, String> {
-        self.device
-            .read_u64(IMC_CTR_OFFSETS[counter_index])
-            .map(mask_counter)
     }
 
     fn unfreeze(&self) -> Result<(), String> {
         self.device
             .write_u32(IMC_UNIT_CTL_OFFSET, pmon::UNIT_UNFREEZE)
     }
-
-    fn program_config(&self, group: &ProgrammedGroup) -> Result<(), String> {
-        for (offset, value) in channel_writes(group)? {
-            self.device.write_u32(offset, value)?;
-        }
-
-        Ok(())
-    }
-
-    /// The raw values of `group`'s counters.
-    fn read_config(&self, group: &ProgrammedGroup) -> Result<Vec<(CounterSlot, u64)>, String> {
-        group
-            .counters
-            .iter()
-            .map(|counter| {
-                let (_, offset) = slot_offsets(counter.slot)?;
-                let value = read_counter_dwords(offset, |offset| self.device.read_u32(offset))?;
-                Ok((counter.slot, value))
-            })
-            .collect()
-    }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ImcChannelReading {
-    counters: [u64; 4],
-    ticks: u64,
+impl ConfigBox for ImcChannel {
+    const WIDTH: u32 = hsx::COUNTER_WIDTH;
+
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        uncore::write_pci(&self.device, channel_writes(group)?)
+    }
+
+    fn freeze_box(&self) -> Result<(), String> {
+        self.freeze()
+    }
+
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.unfreeze()
+    }
+
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        let offset = IMC_CONFIG_BOX.counter_offset(SKX_FAMILY, slot)?;
+        read_counter_dwords(offset, |offset| self.device.read_u32(offset))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -607,51 +456,7 @@ struct ImcChannelSpec {
     scope: ImcScope,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ImcEventGroup {
-    events: [ImcEventSpec; 4],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ImcEventSpec {
-    aggregate: ImcAggregate,
-    event: u8,
-    kind: ImcEventKind,
-    umask: u8,
-}
-
-impl ImcEventSpec {
-    const fn sum(kind: ImcEventKind, event: u8) -> Self {
-        Self {
-            aggregate: ImcAggregate::Sum,
-            event,
-            kind,
-            umask: 0,
-        }
-    }
-
-    const fn sum_with_umask(kind: ImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            aggregate: ImcAggregate::Sum,
-            event,
-            kind,
-            umask,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ImcAggregate {
-    Sum,
-}
-
-impl ImcAggregate {
-    fn aggregate(self, values: impl Iterator<Item = u64>) -> u64 {
-        match self {
-            Self::Sum => values.sum(),
-        }
-    }
-}
+type ImcEventGroup = PciEventGroup<ImcEventKind>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ImcEventKind {
@@ -663,67 +468,6 @@ enum ImcEventKind {
     WriteCas,
     WriteInsert,
     WriteOccupancy,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ImcEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    ticks: u64,
-    value: u64,
-}
-
-impl ImcEventMeasurement {
-    fn add(&mut self, value: u64, ticks: u64, running: Duration) {
-        self.running += running;
-        self.ticks += ticks;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ImcMeasurement {
-    enabled: Duration,
-    group: ImcEventGroup,
-    running: Duration,
-}
-
-#[derive(Debug, Default)]
-struct ImcMeasurementAccumulator {
-    measurements: BTreeMap<ImcScope, BTreeMap<ImcEventKind, ImcEventMeasurement>>,
-}
-
-impl ImcMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: ImcScope,
-        kind: ImcEventKind,
-        value: u64,
-        ticks: u64,
-        measurement: ImcMeasurement,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| {
-                event_measurement.add(value, ticks, measurement.running)
-            })
-            .or_insert(ImcEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                ticks,
-                value,
-            });
-    }
-
-    fn into_measurements(self) -> BTreeMap<ImcScope, BTreeMap<ImcEventKind, ImcEventMeasurement>> {
-        self.measurements
-    }
 }
 
 fn discover_channels(model: IntelServerCpuModel) -> Result<Vec<ImcChannel>, String> {
@@ -743,11 +487,10 @@ fn discover_channel_specs(model: IntelServerCpuModel) -> Result<Vec<ImcChannelSp
     }
 
     let bus_scopes = imc_bus_scopes()?;
-    let mut channels =
-        Vec::with_capacity(bus_scopes.len() * metal::arch::skx::pci::IMC_CHANNELS.len());
+    let mut channels = Vec::with_capacity(bus_scopes.len() * IMC_CHANNELS.len());
 
     for (bus, scope) in bus_scopes {
-        for spec in metal::arch::skx::pci::IMC_CHANNELS {
+        for spec in IMC_CHANNELS {
             channels.push(ImcChannelSpec {
                 location: metal::pci::find_intel_device_matching_spec_on_bus(spec, bus)?,
                 scope,
@@ -766,7 +509,7 @@ fn imc_bus_scopes() -> Result<Vec<(metal::pci::PciBus, ImcScope)>, String> {
         .collect::<Vec<_>>();
     let node_map = UboxNodeMap::discover(metal::ubox::SKYLAKE_UBOX, &package_ids)?;
 
-    metal::arch::skx::pci::imc_socket_buses(&node_map)?
+    metal::pci::imc_socket_buses(&IMC_CHANNELS, &node_map)?
         .into_iter()
         .map(|socket_bus| {
             let scope =
@@ -796,80 +539,12 @@ fn imc_scopes() -> Result<Vec<ImcScope>, String> {
 }
 
 fn program_channels(channels: &[ImcChannel], group: ImcEventGroup) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze_and_reset()?;
-    }
-
-    for channel in channels {
-        channel.program(group)?;
-    }
-
-    Ok(())
-}
-
-fn read_channels(
-    channels: &[ImcChannel],
-    measurement: ImcMeasurement,
-    measurements: &mut ImcMeasurementAccumulator,
-) -> Result<(), String> {
-    let mut readings = BTreeMap::<ImcScope, Vec<ImcChannelReading>>::new();
-
-    for channel in channels {
-        readings
-            .entry(channel.scope)
-            .or_default()
-            .push(channel.read()?);
-    }
-
-    for (scope, channel_readings) in readings {
-        let ticks = average_u64(channel_readings.iter().map(|reading| reading.ticks));
-
-        for counter_index in 0..measurement.group.events.len() {
-            let event = measurement.group.events[counter_index];
-            let value = event.aggregate.aggregate(
-                channel_readings
-                    .iter()
-                    .map(|reading| reading.counters[counter_index]),
-            );
-
-            measurements.add(scope, event.kind, value, ticks, measurement);
-        }
-    }
-
-    Ok(())
-}
-
-fn freeze_channels(channels: &[ImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn unfreeze_channels(channels: &[ImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.unfreeze()?;
-    }
-
-    Ok(())
-}
-
-/// One slice of a config sample: its groups count together.
-#[derive(Debug, PartialEq, Eq)]
-struct ConfigSlice {
-    duration: Duration,
-    /// Positions in the config's groups.
-    groups: Vec<usize>,
-}
-
-/// The raw counter values of one channel and group in a slice.
-#[derive(Debug)]
-struct ConfigReading {
-    package: u16,
-    unit: u16,
-    group: u8,
-    counters: Vec<(CounterSlot, u64)>,
+    uncore::program_pci_units(
+        channels
+            .iter()
+            .map(|channel| (&channel.device, pmon::UNIT_FREEZE_AND_RESET)),
+        group.writes(),
+    )
 }
 
 /// The package and unit id of each channel, in channel order.
@@ -893,278 +568,14 @@ fn check_config(
     program: &ProgrammedBoxType,
     units: &BTreeMap<u16, BTreeSet<u16>>,
 ) -> Result<(), String> {
-    if program.box_type != BoxType::Imc {
-        return Err(format!(
-            "Skylake-SP IMC cannot count a {} config",
-            program.box_type.label()
-        ));
-    }
-
-    for group in &program.groups {
-        if group.filters.is_some() {
-            return Err(format!(
-                "IMC config group {} has filters, which IMC channels do not have",
-                group.index
-            ));
-        }
-        for (package, group_units) in &group.units {
-            let host_units = units.get(package).ok_or_else(|| {
-                format!(
-                    "IMC config group {} runs on package {package}, which has no IMC channels on this host",
-                    group.index
-                )
-            })?;
-            if let Some(unit) = group_units.difference(host_units).next() {
-                return Err(format!(
-                    "IMC config group {} runs on channel {unit} of package {package}, which this host does not have",
-                    group.index
-                ));
-            }
-        }
-        channel_writes(group)?;
-    }
-
-    Ok(())
-}
-
-/// The control and counter offsets of a counter slot.
-fn slot_offsets(slot: CounterSlot) -> Result<(u64, u64), String> {
-    match slot {
-        CounterSlot::General(index) => IMC_CTL_OFFSETS
-            .get(usize::from(index))
-            .zip(IMC_CTR_OFFSETS.get(usize::from(index)))
-            .map(|(&control, &counter)| (control, counter))
-            .ok_or_else(|| format!("Skylake-SP IMC channels have no counter slot {index}")),
-        CounterSlot::Fixed => Ok((IMC_DCLK_CTL_OFFSET, IMC_DCLK_CTR_OFFSET)),
-    }
+    IMC_CONFIG_BOX.check_pci_config(SKX_FAMILY, SKX_FAMILY, program, units)
 }
 
 /// The (offset, value) writes that program one channel for `group`: freeze
 /// and reset the channel, then reset and enable each counter of the group,
 /// and write 0 to the controls of the others, DCLK included.
 fn channel_writes(group: &ProgrammedGroup) -> Result<Vec<(u64, u32)>, String> {
-    let mut controls = IMC_CTL_OFFSETS
-        .into_iter()
-        .chain([IMC_DCLK_CTL_OFFSET])
-        .map(|offset| (offset, 0))
-        .collect::<BTreeMap<u64, u32>>();
-
-    for counter in &group.counters {
-        let (offset, _) = slot_offsets(counter.slot)
-            .map_err(|error| format!("IMC config group {}: {error}", group.index))?;
-        let control = u32::try_from(counter.control).map_err(|_| {
-            format!(
-                "IMC config group {} slot {} control 0x{:x} does not fit in 32 bits",
-                group.index,
-                counter.slot.label(),
-                counter.control
-            )
-        })?;
-        let reset = match counter.slot {
-            CounterSlot::General(_) => pmon::COUNTER_RESET,
-            CounterSlot::Fixed => pmon::FIXED_COUNTER_RESET,
-        };
-        controls.insert(offset, control | reset);
-    }
-
-    Ok([(IMC_UNIT_CTL_OFFSET, pmon::UNIT_FREEZE_AND_RESET)]
-        .into_iter()
-        .chain(controls)
-        .collect())
-}
-
-/// Fixed and spatial groups count for the whole interval in one slice;
-/// temporal groups take turns in equal slices, every round in group order
-/// from the group `temporal_first_group` gives for `cycle`, wrapping around.
-fn config_schedule(
-    program: &ProgrammedBoxType,
-    interval: Duration,
-    cycle: u64,
-) -> Vec<ConfigSlice> {
-    let group_count = program.groups.len();
-
-    match program.grouping {
-        Grouping::Fixed | Grouping::Spatial => vec![ConfigSlice {
-            duration: interval,
-            groups: (0..group_count).collect(),
-        }],
-        Grouping::Temporal => {
-            let round_count = measurement_round_count(interval, group_count);
-            let duration = interval.div_f64((group_count * round_count) as f64);
-            let start = temporal_first_group(program.temporal_start, cycle, group_count);
-
-            (0..round_count)
-                .flat_map(|_| 0..group_count)
-                .map(|position| ConfigSlice {
-                    duration,
-                    groups: vec![(start + position) % group_count],
-                })
-                .collect()
-        }
-    }
-}
-
-/// The channels `slice` programs, as (position in `units`, position in the
-/// config's groups). `units` holds each channel's package and unit id.
-fn slice_channels(
-    units: &[(u16, u16)],
-    program: &ProgrammedBoxType,
-    slice: &ConfigSlice,
-) -> Result<Vec<(usize, usize)>, String> {
-    let mut channels = Vec::new();
-
-    for &group in &slice.groups {
-        for (&package, group_units) in &program.groups[group].units {
-            for &unit in group_units {
-                let channel = units
-                    .iter()
-                    .position(|&channel_unit| channel_unit == (package, unit))
-                    .ok_or_else(|| {
-                        format!("this host has no IMC channel {unit} in package {package}")
-                    })?;
-                channels.push((channel, group));
-            }
-        }
-    }
-
-    Ok(channels)
-}
-
-/// Reads the counter at `offset` from its two dwords: high, low, high, and
-/// again until the high dword holds.
-fn read_counter_dwords(
-    offset: u64,
-    mut read_dword: impl FnMut(u64) -> Result<u32, String>,
-) -> Result<u64, String> {
-    let mut high = read_dword(offset + 4)?;
-
-    loop {
-        let low = read_dword(offset)?;
-        let next_high = read_dword(offset + 4)?;
-        if next_high == high {
-            return Ok((u64::from(high) << 32) | u64::from(low));
-        }
-        high = next_high;
-    }
-}
-
-/// Adds one slice's readings, masked to the counter width, and its running
-/// time to each package and group it read.
-fn fold_readings(
-    accumulator: &mut CountAccumulator,
-    readings: &[ConfigReading],
-    running: Duration,
-) -> Result<(), String> {
-    let mut groups = BTreeSet::new();
-
-    for reading in readings {
-        for &(slot, value) in &reading.counters {
-            accumulator.add_count(
-                reading.package,
-                reading.unit,
-                reading.group,
-                slot,
-                mask_counter(value),
-            )?;
-        }
-        groups.insert((reading.package, reading.group));
-    }
-
-    for (package, group) in groups {
-        accumulator.add_running(package, group, running)?;
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<ImcEventKind, ImcEventMeasurement>,
-    kind: ImcEventKind,
-) -> Result<&ImcEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("IMC measurement {kind:?} is missing"))
-}
-
-fn average_u64(values: impl Iterator<Item = u64>) -> u64 {
-    let mut count = 0;
-    let mut sum = 0_u64;
-
-    for value in values {
-        count += 1;
-        sum += value;
-    }
-
-    sum.checked_div(count).unwrap_or(0)
-}
-
-fn bytes_per_second(cache_lines: u64, duration: Duration) -> f64 {
-    events_per_second(cache_lines, duration) * BYTES_PER_CACHE_LINE
-}
-
-fn command_rate(measurement: &ImcEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    )
-}
-
-fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-fn frequency_hz(measurement: &ImcEventMeasurement) -> f64 {
-    let elapsed = measurement.running.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        measurement.ticks as f64 / elapsed
-    }
-}
-
-fn queue_residency_seconds(occupancy: &ImcEventMeasurement, insert: &ImcEventMeasurement) -> f64 {
-    if occupancy.ticks == 0 || insert.value == 0 || insert.running.is_zero() {
-        return 0.0;
-    }
-
-    let average_occupancy = ratio(occupancy.value, occupancy.ticks);
-    let insert_rate = insert.value as f64 / insert.running.as_secs_f64();
-    average_occupancy / insert_rate
-}
-
-fn mask_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << IMC_COUNTER_WIDTH) - 1)
-}
-
-fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos = DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
+    IMC_CONFIG_BOX.pci_writes(group, pmon::UNIT_FREEZE_AND_RESET)
 }
 
 #[cfg(test)]
@@ -1172,8 +583,13 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::metrics::uncore::config::{
+        ConfigSlice, UnitReading as ConfigReading, config_schedule, config_targets,
+        fold_timed_readings,
+    };
     use crate::pmu_config::types::{
-        Aggregate, ChaFilters, CountUnit, EventLabels, ProgrammedCounter, TemporalStart,
+        Aggregate, BoxType, ChaFilters, CountUnit, EventLabels, Grouping, ProgrammedCounter,
+        TemporalStart,
     };
 
     #[test]
@@ -1217,20 +633,10 @@ mod tests {
 
     #[test]
     fn computes_residency_from_occupancy_dclk_and_insert_rate() {
-        let occupancy = ImcEventMeasurement {
-            enabled: Duration::from_secs(1),
-            running: Duration::from_millis(400),
-            ticks: 400,
-            value: 800,
-        };
-        let insert = ImcEventMeasurement {
-            enabled: Duration::from_secs(1),
-            running: Duration::from_millis(200),
-            ticks: 200,
-            value: 2_000_000,
-        };
+        let occupancy = EventMeasurement::single(800, 400, Duration::from_millis(400));
+        let insert = EventMeasurement::single(2_000_000, 200, Duration::from_millis(200));
 
-        assert_close(queue_residency_seconds(&occupancy, &insert), 0.0000002);
+        assert_close(occupancy.residency_seconds(&insert), 0.0000002);
     }
 
     #[test]
@@ -1244,13 +650,7 @@ mod tests {
             collector.set_event_profile(profile);
             let slices = collector.schedule(Duration::from_secs(1));
 
-            assert_eq!(slices.len(), 10);
-            assert!(
-                slices
-                    .iter()
-                    .all(|slice| slice.group == SKX_IMC_COMMAND_GROUP
-                        && slice.duration == Duration::from_millis(100))
-            );
+            assert!(slices.eq([(SKX_IMC_COMMAND_GROUP, Duration::from_millis(100)); 10]));
         }
     }
 
@@ -1311,10 +711,10 @@ mod tests {
         let collector = test_collector();
         let slices = collector.schedule(Duration::from_millis(100));
 
-        assert_eq!(slices.len(), 2);
-        assert_eq!(slices[0].group, SKX_IMC_EVENT_GROUPS[0]);
-        assert_eq!(slices[1].group, SKX_IMC_EVENT_GROUPS[1]);
-        assert_eq!(slices[0].duration, Duration::from_millis(50));
+        assert_eq!(
+            slices.collect::<Vec<_>>(),
+            SKX_IMC_EVENT_GROUPS.map(|group| (group, Duration::from_millis(50)))
+        );
     }
 
     #[test]
@@ -1322,28 +722,20 @@ mod tests {
         let collector = test_collector();
         let slices = collector.schedule(Duration::from_secs(1));
 
-        assert_eq!(slices.len(), 10);
-        assert_eq!(slices[0].group, SKX_IMC_EVENT_GROUPS[0]);
-        assert_eq!(slices[1].group, SKX_IMC_EVENT_GROUPS[1]);
-        assert_eq!(slices[8].group, SKX_IMC_EVENT_GROUPS[0]);
-        assert_eq!(slices[9].group, SKX_IMC_EVENT_GROUPS[1]);
-        assert_eq!(slices[0].duration, Duration::from_millis(100));
+        let round = SKX_IMC_EVENT_GROUPS.map(|group| (group, Duration::from_millis(100)));
+        assert_eq!(slices.collect::<Vec<_>>(), round.repeat(5));
     }
 
     #[test]
     fn rotates_starting_event_group() {
         let mut collector = test_collector();
 
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            vec![SKX_IMC_EVENT_GROUPS[0], SKX_IMC_EVENT_GROUPS[1]]
-        );
-
-        collector.rotate_group();
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            vec![SKX_IMC_EVENT_GROUPS[1], SKX_IMC_EVENT_GROUPS[0]]
-        );
+        let [a, b] = SKX_IMC_EVENT_GROUPS;
+        for expected in [[a, b], [b, a], [a, b]] {
+            let slices = collector.schedule(Duration::from_millis(100));
+            assert_eq!(slices.map(|(group, _)| group).collect::<Vec<_>>(), expected);
+            collector.rotate_group();
+        }
     }
 
     #[test]
@@ -1352,48 +744,32 @@ mod tests {
     }
 
     #[test]
-    fn scales_counts_to_enabled_time() {
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::from_millis(100)),
-            1_000
-        );
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::ZERO),
-            0
-        );
+    fn computes_rates_from_actual_running_time() {
+        let rate = |running| EventMeasurement::single(100, 0, running).rate();
+        assert_eq!(rate(Duration::from_millis(100)), 1_000.0);
+        assert_eq!(rate(Duration::ZERO), 0.0);
     }
 
     #[test]
     fn accumulates_repeated_multiplex_slices() {
-        let mut accumulator = ImcMeasurementAccumulator::new();
-        let scope = test_scope();
-
-        accumulator.add(
-            scope,
-            ImcEventKind::ReadInsert,
-            100,
-            1_000,
-            test_measurement(Duration::from_secs(1), Duration::from_millis(100)),
-        );
-        accumulator.add(
-            scope,
-            ImcEventKind::ReadInsert,
-            200,
-            2_000,
-            test_measurement(Duration::from_secs(1), Duration::from_millis(200)),
-        );
-
-        let measurements = accumulator.into_measurements();
-        let measurement = measurements
-            .get(&scope)
-            .unwrap()
-            .get(&ImcEventKind::ReadInsert)
-            .unwrap();
-
-        assert_eq!(measurement.value, 300);
-        assert_eq!(measurement.ticks, 3_000);
-        assert_eq!(measurement.enabled, Duration::from_secs(1));
-        assert_eq!(measurement.running, Duration::from_millis(300));
+        let mut measurements = BTreeMap::new();
+        for (inserts, ticks, ms) in [(100, 1_000, 100), (200, 2_000, 200)] {
+            record_channel(
+                &mut measurements,
+                0,
+                SKX_IMC_QUEUE_GROUP
+                    .events
+                    .map(|event| (event.kind, event.aggregate)),
+                ChannelReading {
+                    counters: [inserts, 0, 0, 0],
+                    ticks,
+                },
+                Duration::from_millis(ms),
+            );
+        }
+        let measurement = &measurements[&ImcEventKind::ReadInsert];
+        assert_eq!(measurement.rate(), 1_000.0);
+        assert_eq!(measurement.frequency_hz(), 10_000.0);
     }
 
     #[test]
@@ -1407,6 +783,32 @@ mod tests {
         assert_eq!(
             channel_units([0, 0, 0, 1, 1].map(scope)),
             vec![(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn default_commands_write_all_general_slots_then_dclk() {
+        let channels = [ImcChannel {
+            device: hsx::HsxUncoreUnit::from_config_space(&[0xff; 0x100]).device,
+            scope: test_scope(),
+        }];
+        program_channels(&channels, SKX_IMC_COMMAND_GROUP).unwrap();
+        assert_eq!(
+            [0xf4, 0xd8, 0xdc, 0xe0, 0xe4, 0xf0]
+                .map(|offset| channels[0].device.read_u32(offset).unwrap()),
+            [
+                0x3_0103, 0x52_0304, 0x52_0c04, 0x52_0b01, 0x52_0102, 0x48_0000
+            ]
+        );
+        assert_eq!(
+            SKX_IMC_COMMAND_GROUP.writes().collect::<Vec<_>>(),
+            [
+                (0xd8, 0x52_0304),
+                (0xdc, 0x52_0c04),
+                (0xe0, 0x52_0b01),
+                (0xe4, 0x52_0102),
+                (0xf0, 0x48_0000),
+            ]
         );
     }
 
@@ -1426,10 +828,7 @@ mod tests {
         );
         let slices = config_schedule(&program, Duration::from_secs(1), 0);
 
-        assert_eq!(
-            slice_channels(&two_package_units(), &program, &slices[0]).unwrap(),
-            vec![(9, 0)]
-        );
+        assert_eq!(slice_channels(&program, &slices[0]), vec![(9, 0)]);
         assert_eq!(
             channel_writes(&program.groups[0]).unwrap(),
             vec![
@@ -1481,10 +880,7 @@ mod tests {
                 groups: vec![0],
             }]
         );
-        assert_eq!(
-            slice_channels(&two_package_units(), &fixed, &slices[0]).unwrap(),
-            vec![(0, 0), (4, 0)]
-        );
+        assert_eq!(slice_channels(&fixed, &slices[0]), vec![(0, 0), (4, 0)]);
 
         let spatial = config_program(
             Grouping::Spatial,
@@ -1502,7 +898,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            slice_channels(&two_package_units(), &spatial, &slices[0]).unwrap(),
+            slice_channels(&spatial, &slices[0]),
             vec![(0, 0), (1, 0), (2, 1)]
         );
 
@@ -1524,10 +920,7 @@ mod tests {
                 }
             );
         }
-        assert_eq!(
-            slice_channels(&two_package_units(), &temporal, &slices[1]).unwrap(),
-            vec![(5, 1)]
-        );
+        assert_eq!(slice_channels(&temporal, &slices[1]), vec![(5, 1)]);
         assert_eq!(
             config_schedule(&temporal, Duration::from_millis(100), 0),
             vec![
@@ -1593,6 +986,119 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cancelled_default_sample_freezes_channels_without_rotating_or_reusing_counts() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut collector = test_collector();
+        let mut registers = [0_u8; 0x100];
+        registers[0xb0..0xb8].copy_from_slice(&1_u64.to_le_bytes());
+        registers[0xd0..0xd8].copy_from_slice(&2_u64.to_le_bytes());
+        for package_id in [0, 1] {
+            collector.channels.push(ImcChannel {
+                scope: ImcScope {
+                    package_id,
+                    ..test_scope()
+                },
+                device: super::super::tests::pci_device(&registers, true),
+            });
+        }
+        let mut sample = Box::pin(collector.sample(Duration::from_secs(1)));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(sample.as_mut().poll(&mut context), Poll::Pending));
+        drop(sample);
+        assert_eq!(collector.next_group, 0);
+        for channel in &collector.channels {
+            assert_eq!(
+                channel.device.read_u32(IMC_UNIT_CTL_OFFSET).unwrap(),
+                pmon::UNIT_FREEZE
+            );
+        }
+        let metrics = collector.sample(Duration::from_millis(1)).await.unwrap();
+        assert_eq!(collector.next_group, 1);
+        assert_eq!(metrics.scopes.len(), 2);
+        for scope in metrics.scopes {
+            assert_eq!(scope.rpq_occupancy_entries, Some(0.5));
+            assert_eq!(scope.rpq_residency_seconds, Some(0.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn samples_only_targeted_channels_and_discards_earlier_groups_on_read_failure() {
+        use super::super::tests::pci_device;
+
+        let mut collector = test_collector();
+        let channel = |package_id, value: u64, readable| {
+            let mut registers = [0_u8; 0x100];
+            registers[0xb8..0xc0].copy_from_slice(&((0xffff << 48) | value).to_le_bytes());
+            registers[0xd0..0xd8].copy_from_slice(&((0xabcd << 48) | (value << 32)).to_le_bytes());
+            ImcChannel {
+                scope: ImcScope {
+                    package_id,
+                    ..test_scope()
+                },
+                device: pci_device(&registers, readable),
+            }
+        };
+        collector.channels = vec![
+            channel(1, 7, true),
+            channel(0, 9, true),
+            channel(1, 5, true),
+        ];
+        let group = |index, unit| {
+            config_group(
+                index,
+                vec![
+                    config_counter(CounterSlot::General(3), 0x50_0304),
+                    config_counter(CounterSlot::Fixed, 0x40_0000),
+                ],
+                BTreeMap::from([(1, BTreeSet::from([unit]))]),
+            )
+        };
+        collector
+            .set_config(Some(config(config_program(
+                Grouping::Temporal,
+                vec![group(0, 1), group(1, 0)],
+            ))))
+            .unwrap();
+        let interval = Duration::from_millis(2);
+        let first = collector.sample_config(interval, 0).await.unwrap();
+        assert_eq!(
+            count_values(&first),
+            [
+                (1, CountUnit::Box(0), CounterSlot::General(3), 7),
+                (1, CountUnit::Box(0), CounterSlot::Fixed, 7 << 32),
+                (1, CountUnit::Box(1), CounterSlot::General(3), 5),
+                (1, CountUnit::Box(1), CounterSlot::Fixed, 5 << 32),
+            ]
+        );
+        assert_eq!(first.unit_running.len(), 2);
+        for (time, group) in first.unit_running.iter().zip(&first.running) {
+            assert_eq!((time.package, time.group), (group.package, group.group));
+            assert_eq!(time.unit, 1 - u16::from(time.group));
+            assert!(time.seconds > 0.0);
+            assert_eq!(time.seconds, group.seconds);
+        }
+        let control = |channel: &ImcChannel| channel.device.read_u32(IMC_UNIT_CTL_OFFSET).unwrap();
+        assert_eq!(control(&collector.channels[0]), pmon::UNIT_FREEZE);
+        assert_eq!(control(&collector.channels[1]), 0);
+        assert_eq!(control(&collector.channels[2]), pmon::UNIT_FREEZE);
+
+        // Cycle zero samples group 0 successfully before the failed group 1 read.
+        collector.channels[0] = channel(1, 7, false);
+        let error = collector.sample_config(interval, 0).await.unwrap_err();
+        assert!(
+            error.contains("package 1 unit 0 group 1") && error.contains("read PCI"),
+            "{error}"
+        );
+        assert_eq!(collector.config.as_ref().unwrap().counts(), first);
+        collector.channels[0] = channel(1, 7, true);
+        let second = collector.sample_config(interval, 0).await.unwrap();
+        for (old, new) in first.counts.iter().zip(&second.counts) {
+            assert_eq!(new.value, 2 * old.value);
+        }
+    }
+
     #[test]
     fn folds_config_readings_per_box_or_sum() {
         for aggregate in [Aggregate::Box, Aggregate::Sum] {
@@ -1610,15 +1116,27 @@ mod tests {
             program.aggregate = aggregate;
             let mut accumulator = CountAccumulator::new(config(program));
             let readings = [
-                config_reading(0, 1, 0, [10, 1_000]),
+                config_reading(0, 1, 0, [10, (0xffff << 48) | 1_000]),
                 config_reading(0, 2, 0, [(0xffff << 48) | 20, 1_000]),
                 config_reading(1, 1, 0, [30, 2_000]),
             ];
 
+            let times = [250, 750, 500].map(Duration::from_millis);
             for _ in 0..2 {
-                fold_readings(&mut accumulator, &readings, Duration::from_millis(500)).unwrap();
+                fold_timed_readings(&mut accumulator, &readings, &times, mask_counter).unwrap();
             }
             let counts = accumulator.counts();
+            let times = counts
+                .unit_running
+                .iter()
+                .map(|t| (t.package, t.unit, t.group, t.seconds))
+                .collect::<Vec<_>>();
+            match aggregate {
+                Aggregate::Box => {
+                    assert_eq!(times, [(0, 1, 0, 0.5), (0, 2, 0, 1.5), (1, 1, 0, 1.0)])
+                }
+                Aggregate::Sum => assert!(times.is_empty()),
+            }
 
             match aggregate {
                 Aggregate::Box => assert_eq!(
@@ -1666,7 +1184,7 @@ mod tests {
         )));
 
         for _ in 0..2 {
-            fold_readings(
+            fold_timed_readings(
                 &mut accumulator,
                 &[ConfigReading {
                     package: 0,
@@ -1674,10 +1192,11 @@ mod tests {
                     group: 0,
                     counters: vec![(CounterSlot::General(0), 1)],
                 }],
-                Duration::from_millis(250),
+                &[Duration::from_millis(250)],
+                mask_counter,
             )
             .unwrap();
-            fold_readings(
+            fold_timed_readings(
                 &mut accumulator,
                 &[ConfigReading {
                     package: 0,
@@ -1685,7 +1204,8 @@ mod tests {
                     group: 1,
                     counters: vec![(CounterSlot::General(0), 2)],
                 }],
-                Duration::from_millis(125),
+                &[Duration::from_millis(125)],
+                mask_counter,
             )
             .unwrap();
         }
@@ -1862,14 +1382,25 @@ mod tests {
     }
 
     /// Two packages of six channels each.
-    fn two_package_units() -> Vec<(u16, u16)> {
-        channel_units(
-            [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1].map(|package_id| ImcScope {
-                die_group_id: None,
-                die_id: None,
-                package_id,
-            }),
-        )
+    fn slice_channels(program: &ProgrammedBoxType, slice: &ConfigSlice) -> Vec<(usize, u8)> {
+        let units =
+            channel_units(
+                [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1].map(|package_id| ImcScope {
+                    die_group_id: None,
+                    die_id: None,
+                    package_id,
+                }),
+            );
+        config_targets(program, slice)
+            .into_iter()
+            .map(|target| {
+                let index = units
+                    .iter()
+                    .position(|&id| id == (target.package, target.unit))
+                    .unwrap();
+                (index, target.group.index)
+            })
+            .collect()
     }
 
     fn measurement(
@@ -1877,15 +1408,10 @@ mod tests {
         value: u64,
         ticks: u64,
         milliseconds: u64,
-    ) -> (ImcEventKind, ImcEventMeasurement) {
+    ) -> (ImcEventKind, EventMeasurement) {
         (
             kind,
-            ImcEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
-                running: Duration::from_millis(milliseconds),
-                ticks,
-                value,
-            },
+            EventMeasurement::single(value, ticks, Duration::from_millis(milliseconds)),
         )
     }
 
@@ -1894,18 +1420,6 @@ mod tests {
             (actual - expected).abs() < 1e-12,
             "expected {expected}, got {actual}"
         );
-    }
-
-    fn test_measurement(enabled: Duration, running: Duration) -> ImcMeasurement {
-        ImcMeasurement {
-            enabled,
-            group: SKX_IMC_EVENT_GROUPS[0],
-            running,
-        }
-    }
-
-    fn slice_groups(slices: Vec<ImcMeasurementSlice>) -> Vec<ImcEventGroup> {
-        slices.into_iter().map(|slice| slice.group).collect()
     }
 
     fn test_collector() -> SkxImcCollector {

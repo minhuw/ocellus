@@ -1,29 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+use super::controls::StackUnit;
 use crate::arch::{Architecture, IntelServerCpuModel};
-use crate::metal::arch::skx::pmon;
 use crate::metal::msr::Msr;
-use crate::metrics::common::{BYTES_PER_CACHE_LINE, topology_label};
-use crate::metrics::iio::skx::{
-    ConfigTarget, check_config, config_counter_control, config_schedule, config_targets,
-    fold_config_slice, general_counter_index,
+use crate::metrics::irp::registration::StackLabels;
+use crate::metrics::irp::sampling::{
+    COUNTER_COUNT as IRP_COUNTER_COUNT, EventGroup, EventSpec, Package, Schedule, StackScope,
 };
-use crate::metrics::uncore::skx::{
-    SKX_UNCORE_COUNTER_WIDTH, SkxIioStack, UncoreScope, events_per_second, frequency_hz,
-    mask_counter, measurement_round_count, queue_residency_seconds, ratio, scale_to_enabled,
-    uncore_leaders,
+use crate::metrics::irp::{
+    EventMeasurement, pcie_inbound_write_latency_seconds, registration, required_measurement,
 };
-use crate::pmu_config::types::{
-    BoxType, CountAccumulator, PmuConfig, ProgrammedGroup, UncoreCounts,
-};
-
-const IRP_COUNTER_COUNT: usize = 2;
+use crate::metrics::uncore::config;
+use crate::metrics::uncore::skx::{SkxIioStack, UncoreScope, uncore_leaders};
+use crate::pmu_config::types::{BoxType, CountAccumulator, PmuConfig, UncoreCounts};
 
 const IRP_COUNTER_BASE: u64 = 0x0a59;
 const IRP_CONTROL_BASE: u64 = 0x0a5b;
@@ -48,29 +43,12 @@ enum IrpEventKind {
     WriteInserts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IrpEventSpec {
-    event: u8,
-    kind: IrpEventKind,
-    umask: u8,
-}
-
-impl IrpEventSpec {
-    const fn sum(kind: IrpEventKind, event: u8, umask: u8) -> Self {
-        Self { event, kind, umask }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IrpEventGroup {
-    events: [IrpEventSpec; IRP_COUNTER_COUNT],
-}
-
-impl IrpEventGroup {
-    fn events(self) -> [IrpEventSpec; IRP_COUNTER_COUNT] {
-        self.events
-    }
-}
+type IrpEventSpec = EventSpec<IrpEventKind>;
+type IrpEventGroup = EventGroup<IrpEventKind>;
+type IrpStackScope = StackScope<SkxIioStack>;
+type IrpUnit = StackUnit<SkxIioStack>;
+type IrpPackage = Package<IrpUnit>;
+type IrpScopeLabels = StackLabels;
 
 const SKX_IRP_EVENT_GROUPS: [IrpEventGroup; 7] = [
     IrpEventGroup {
@@ -142,7 +120,7 @@ pub struct IrpScopeMetrics {
 impl IrpScopeMetrics {
     fn from_measurements(
         stack_scope: IrpStackScope,
-        measurements: &BTreeMap<IrpEventKind, IrpEventMeasurement>,
+        measurements: &BTreeMap<IrpEventKind, EventMeasurement>,
     ) -> Result<Self, String> {
         let clflush = required_measurement(measurements, IrpEventKind::ClFlush)?;
         let clockticks = required_measurement(measurements, IrpEventKind::Clockticks)?;
@@ -160,37 +138,24 @@ impl IrpScopeMetrics {
             required_measurement(measurements, IrpEventKind::TotalIrpOccupancy)?;
         let wbmtoi = required_measurement(measurements, IrpEventKind::WbMtoI)?;
         let write_inserts = required_measurement(measurements, IrpEventKind::WriteInserts)?;
-        let lost_fwd_count = scale_to_enabled(lost_fwd.value, lost_fwd.enabled, lost_fwd.running);
-        let write_insert_count = scale_to_enabled(
-            write_inserts.value,
-            write_inserts.enabled,
-            write_inserts.running,
-        );
 
         Ok(Self {
             scope: stack_scope.scope,
-            clflush_bytes_per_second: bytes_per_second(clflush),
-            core_read_bytes_per_second: bytes_per_second(core_read),
-            demand_read_bytes_per_second: bytes_per_second(demand_read),
-            faf_occupancy_entries: occupancy_entries(faf_occupancy, clockticks),
-            pcie_inbound_reads_per_second: event_rate(faf_inserts),
-            frequency_hz: frequency_hz(clockticks.value, clockticks.running),
-            io_write_conflict_ratio: ratio(lost_fwd_count, write_insert_count),
-            pci_dca_hint_bytes_per_second: bytes_per_second(pci_dca_hint),
-            pci_itom_bytes_per_second: bytes_per_second(pci_itom),
-            pcie_read_current_bytes_per_second: bytes_per_second(pcie_read_current),
-            read_for_ownership_bytes_per_second: bytes_per_second(read_for_ownership),
+            clflush_bytes_per_second: clflush.bytes_per_second(),
+            core_read_bytes_per_second: core_read.bytes_per_second(),
+            demand_read_bytes_per_second: demand_read.bytes_per_second(),
+            faf_occupancy_entries: faf_occupancy.ratio_to(clockticks),
+            pcie_inbound_reads_per_second: faf_inserts.rate(),
+            frequency_hz: clockticks.rate(),
+            io_write_conflict_ratio: lost_fwd.ratio_to(write_inserts),
+            pci_dca_hint_bytes_per_second: pci_dca_hint.bytes_per_second(),
+            pci_itom_bytes_per_second: pci_itom.bytes_per_second(),
+            pcie_read_current_bytes_per_second: pcie_read_current.bytes_per_second(),
+            read_for_ownership_bytes_per_second: read_for_ownership.bytes_per_second(),
             stack: stack_scope.stack,
-            total_irp_occupancy_entries: occupancy_entries(total_irp_occupancy, clockticks),
-            wbmtoi_bytes_per_second: bytes_per_second(wbmtoi),
-            pcie_inbound_writes_per_second: events_per_second(
-                scale_to_enabled(
-                    write_inserts.value,
-                    write_inserts.enabled,
-                    write_inserts.running,
-                ),
-                write_inserts.enabled,
-            ),
+            total_irp_occupancy_entries: total_irp_occupancy.ratio_to(clockticks),
+            wbmtoi_bytes_per_second: wbmtoi.bytes_per_second(),
+            pcie_inbound_writes_per_second: write_inserts.rate(),
             pcie_inbound_write_latency_seconds: pcie_inbound_write_latency_seconds(
                 total_irp_occupancy,
                 faf_occupancy,
@@ -206,46 +171,18 @@ pub struct SkxIrpMetrics {
     pub scopes: Vec<IrpScopeMetrics>,
 }
 
-impl SkxIrpMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<IrpStackScope, BTreeMap<IrpEventKind, IrpEventMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut scopes = Vec::with_capacity(measurements.len());
-
-        for (stack_scope, scope_measurements) in measurements {
-            scopes.push(IrpScopeMetrics::from_measurements(
-                stack_scope,
-                &scope_measurements,
-            )?);
-        }
-
-        Ok(Self { scopes })
-    }
-}
-
 #[derive(Debug)]
 pub struct SkxIrpCollector {
     config: Option<CountAccumulator>,
-    next_group: usize,
+    schedule: Schedule<IrpEventGroup>,
     packages: Vec<IrpPackage>,
+    topology: config::ConfigTopology<IrpUnit>,
 }
 
 impl SkxIrpCollector {
     /// The IRP stacks of each package that PMU configs can program.
     pub fn config_units(&self) -> BTreeMap<u16, BTreeSet<u16>> {
-        self.packages
-            .iter()
-            .map(|package| {
-                (
-                    package.scope.package_id as u16,
-                    package
-                        .units
-                        .iter()
-                        .map(|unit| unit.stack.id() as u16)
-                        .collect(),
-                )
-            })
-            .collect()
+        self.topology.units()
     }
 
     pub fn has_config(&self) -> bool {
@@ -255,16 +192,9 @@ impl SkxIrpCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        if let Some(config) = &config {
-            check_config(
-                config,
-                BoxType::Irp,
-                &self.config_units(),
-                IRP_COUNTER_COUNT,
-            )?;
-        }
-
-        self.config = config.map(CountAccumulator::new);
+        self.config =
+            self.topology
+                .prepare_config(config, BoxType::Irp, IRP_COUNTER_COUNT, "stack")?;
         Ok(())
     }
 
@@ -282,50 +212,28 @@ impl SkxIrpCollector {
             .config
             .as_mut()
             .ok_or_else(|| "IRP has no PMU config to sample".to_string())?;
-        let program = accumulator.config().program.clone();
-
-        for slice in config_schedule(&program, interval, cycle) {
-            let units = config_targets(&program, &slice)
-                .into_iter()
-                .map(|target| Ok((config_unit(&self.packages, target)?, target)))
-                .collect::<Result<Vec<_>, String>>()?;
-            for (unit, target) in &units {
-                unit.write_registers(&irp_config_writes(unit.stack, target.group))?;
-            }
-
-            let started_at = Instant::now();
-            for (unit, _) in &units {
-                unit.unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for (unit, _) in &units {
-                unit.freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut readings = Vec::new();
-            for (unit, target) in &units {
-                for counter in &target.group.counters {
-                    let counter_index = general_counter_index(counter.slot, IRP_COUNTER_COUNT)?;
-                    readings.push(target.reading(counter.slot, unit.read_counter(counter_index)?));
-                }
-            }
-            fold_config_slice(accumulator, &slice, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        self.topology.sample(accumulator, interval, cycle).await
     }
 }
 
 impl SkxIrpCollector {
     pub fn new(architecture: &Architecture) -> Result<Self, String> {
-        let packages = discover_packages(architecture.intel_server_model())?;
-        probe_writable_msrs(&packages)?;
+        let collector = Self::from_packages(discover_packages(architecture.intel_server_model())?)?;
+        probe_writable_msrs(&collector.packages)?;
+        Ok(collector)
+    }
 
+    fn from_packages(packages: Vec<IrpPackage>) -> Result<Self, String> {
+        let topology = config::ConfigTopology::from_units(
+            "SKX IRP stack",
+            packages.iter().map(|p| (p.scope, p.units.as_slice())),
+            |unit| unit.stack.id(),
+        )?;
         Ok(Self {
             config: None,
-            next_group: 0,
+            schedule: Schedule::new(&SKX_IRP_EVENT_GROUPS),
             packages,
+            topology,
         })
     }
 
@@ -334,80 +242,18 @@ impl SkxIrpCollector {
             return Err("IRP measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = IrpMeasurementAccumulator::new();
-        let packages = &self.packages;
-
-        for slice in self.schedule(interval) {
-            program_packages(packages, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(packages)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_packages(packages)?;
-
-            read_packages(
-                packages,
-                IrpMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
-        }
-
-        self.rotate_group();
-
-        SkxIrpMetrics::from_measurements(measurements.into_measurements())
-    }
-
-    fn rotate_group(&mut self) {
-        self.next_group = (self.next_group + 1) % SKX_IRP_EVENT_GROUPS.len();
-    }
-
-    fn schedule(&self, interval: Duration) -> Vec<IrpMeasurementSlice> {
-        let group_count = SKX_IRP_EVENT_GROUPS.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(IrpMeasurementSlice {
-                    duration: slice_duration,
-                    group: SKX_IRP_EVENT_GROUPS[rotated_index],
-                });
-            }
-        }
-
-        slices
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IrpMeasurementSlice {
-    duration: Duration,
-    group: IrpEventGroup,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct IrpScopeLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    stack: String,
-}
-
-impl IrpScopeLabels {
-    fn from_scope(scope: UncoreScope, stack: SkxIioStack) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            package: scope.package_id.to_string(),
-            stack: stack.label().to_string(),
-        }
+        let scopes = self
+            .schedule
+            .sample_stacks(
+                interval,
+                &self.packages,
+                |unit| unit.stack,
+                IrpUnit::freeze_and_reset,
+                IrpUnit::program,
+                IrpScopeMetrics::from_measurements,
+            )
+            .await?;
+        Ok(SkxIrpMetrics { scopes })
     }
 }
 
@@ -432,113 +278,29 @@ pub struct SkxIrpPrometheusMetrics {
 
 impl SkxIrpPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            clflush_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            core_read_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            demand_read_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            faf_occupancy_entries: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_inbound_reads_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            frequency_hz: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            io_write_conflict_ratio: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pci_dca_hint_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            pci_itom_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_read_current_bytes_per_second:
-                Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            read_for_ownership_bytes_per_second:
-                Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            total_irp_occupancy_entries: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wbmtoi_bytes_per_second: Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_inbound_writes_per_second:
-                Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_inbound_write_latency_seconds:
-                Family::<IrpScopeLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_irp_clflush_bytes_per_second",
-            "Interval-derived IRP CLFlush bandwidth in bytes per second",
-            metrics.clflush_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_core_read_bytes_per_second",
-            "Interval-derived IRP core read bandwidth in bytes per second",
-            metrics.core_read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_demand_read_bytes_per_second",
-            "Interval-derived IRP demand read bandwidth in bytes per second",
-            metrics.demand_read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_faf_occupancy_entries",
-            "Average IRP fire-and-forget queue occupancy in entries",
-            metrics.faf_occupancy_entries.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_inbound_reads_per_second",
-            "Interval-derived IRP PCIe inbound reads per second",
-            metrics.pcie_inbound_reads_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_frequency_hz",
-            "Interval-derived IRP clock frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_irp_io_write_conflict_ratio",
-            "Interval-derived IRP I/O write conflict ratio from lost forwards over PCIe inbound writes",
-            metrics.io_write_conflict_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pci_dca_hint_bytes_per_second",
-            "Interval-derived IRP PCI DCA hint bandwidth in bytes per second",
-            metrics.pci_dca_hint_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pci_itom_bytes_per_second",
-            "Interval-derived IRP PCI ItoM bandwidth in bytes per second",
-            metrics.pci_itom_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_read_current_bytes_per_second",
-            "Interval-derived IRP PCIe read current bandwidth in bytes per second",
-            metrics.pcie_read_current_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_read_for_ownership_bytes_per_second",
-            "Interval-derived IRP RFO bandwidth in bytes per second",
-            metrics.read_for_ownership_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_total_occupancy_entries",
-            "Average total IRP read and write occupancy in entries",
-            metrics.total_irp_occupancy_entries.clone(),
-        );
-        registry.register(
-            "ocellus_irp_wbmtoi_bytes_per_second",
-            "Interval-derived IRP WbMtoI bandwidth in bytes per second",
-            metrics.wbmtoi_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_inbound_writes_per_second",
-            "Interval-derived IRP PCIe inbound writes per second",
-            metrics.pcie_inbound_writes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_irp_pcie_inbound_write_latency_seconds",
-            "Interval-derived IRP inbound write residency latency in seconds",
-            metrics.pcie_inbound_write_latency_seconds.clone(),
-        );
-
-        metrics
+        Self {
+            clflush_bytes_per_second: registration::CLFLUSH.register(registry),
+            core_read_bytes_per_second: registration::CORE_READ.register(registry),
+            demand_read_bytes_per_second: registration::DEMAND_READ.register(registry),
+            faf_occupancy_entries: registration::FAF_OCCUPANCY.register(registry),
+            pcie_inbound_reads_per_second: registration::INBOUND_READS.register(registry),
+            frequency_hz: registration::FREQUENCY.register(registry),
+            io_write_conflict_ratio: registration::LOST_FORWARDS.register(registry),
+            pci_dca_hint_bytes_per_second: registration::PCI_DCA_HINT.register(registry),
+            pci_itom_bytes_per_second: registration::PCI_ITOM.register(registry),
+            pcie_read_current_bytes_per_second: registration::PCIE_READ_CURRENT.register(registry),
+            read_for_ownership_bytes_per_second: registration::READ_FOR_OWNERSHIP
+                .register(registry),
+            total_irp_occupancy_entries: registration::TOTAL_OCCUPANCY.register(registry),
+            wbmtoi_bytes_per_second: registration::WBMTOI.register(registry),
+            pcie_inbound_writes_per_second: registration::INBOUND_WRITES.register(registry),
+            pcie_inbound_write_latency_seconds: registration::WRITE_LATENCY.register(registry),
+        }
     }
 
     pub fn update(&self, metrics: SkxIrpMetrics) {
         for scope in metrics.scopes {
-            let labels = IrpScopeLabels::from_scope(scope.scope, scope.stack);
+            let labels = IrpScopeLabels::from_scope(scope.scope, scope.stack.label());
 
             self.clflush_bytes_per_second
                 .get_or_create(&labels)
@@ -589,17 +351,17 @@ impl SkxIrpPrometheusMetrics {
     }
 }
 
-#[derive(Debug)]
-struct IrpPackage {
-    scope: UncoreScope,
-    units: Vec<IrpUnit>,
-}
-
 impl IrpPackage {
     fn new(cpu: u32, scope: UncoreScope) -> Self {
         let units = SkxIioStack::ALL
             .into_iter()
-            .map(|stack| IrpUnit { cpu, stack })
+            .map(|stack| IrpUnit {
+                cpu,
+                stack,
+                unit_control: irp_unit_control_offset(stack),
+                controls: std::array::from_fn(|i| irp_control_offset(stack, i)),
+                counters: std::array::from_fn(|i| irp_counter_offset(stack, i)),
+            })
             .collect();
 
         Self { scope, units }
@@ -608,174 +370,6 @@ impl IrpPackage {
     fn cpu(&self) -> u32 {
         self.units.first().map(|unit| unit.cpu).unwrap_or(0)
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IrpUnit {
-    cpu: u32,
-    stack: SkxIioStack,
-}
-
-impl IrpUnit {
-    fn freeze_and_reset(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(pmon::UNIT_FREEZE_AND_RESET))
-    }
-
-    fn freeze(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(pmon::UNIT_FREEZE))
-    }
-
-    fn program(self, group: IrpEventGroup) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for (counter_index, event) in group.events().into_iter().enumerate() {
-            msr.write(
-                irp_control_offset(self.stack, counter_index),
-                u64::from(pmon::counter_control(event.event, event.umask, true)),
-            )?;
-        }
-
-        Ok(())
-    }
-
-    fn read(self) -> Result<IrpUnitReading, String> {
-        Ok(IrpUnitReading {
-            counters: [
-                self.read_counter(0).map(mask_irp_counter)?,
-                self.read_counter(1).map(mask_irp_counter)?,
-            ],
-        })
-    }
-
-    fn unfreeze(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(pmon::UNIT_UNFREEZE))
-    }
-
-    fn read_counter(self, counter_index: usize) -> Result<u64, String> {
-        Msr::open_readonly(self.cpu)?.read(irp_counter_offset(self.stack, counter_index))
-    }
-
-    fn write_unit_control(self, value: u64) -> Result<(), String> {
-        Msr::open(self.cpu)?.write(irp_unit_control_offset(self.stack), value)
-    }
-
-    fn write_registers(self, writes: &[(u64, u64)]) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for &(address, value) in writes {
-            msr.write(address, value)?;
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IrpUnitReading {
-    counters: [u64; IRP_COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IrpEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    value: u64,
-}
-
-impl IrpEventMeasurement {
-    fn add(&mut self, value: u64, running: Duration) {
-        self.running += running;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IrpMeasurement {
-    enabled: Duration,
-    group: IrpEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct IrpStackScope {
-    scope: UncoreScope,
-    stack: SkxIioStack,
-}
-
-#[derive(Debug, Default)]
-struct IrpMeasurementAccumulator {
-    measurements: BTreeMap<IrpStackScope, BTreeMap<IrpEventKind, IrpEventMeasurement>>,
-}
-
-impl IrpMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: UncoreScope,
-        stack: SkxIioStack,
-        kind: IrpEventKind,
-        value: u64,
-        measurement: IrpMeasurement,
-    ) {
-        self.measurements
-            .entry(IrpStackScope { scope, stack })
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| event_measurement.add(value, measurement.running))
-            .or_insert(IrpEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<IrpStackScope, BTreeMap<IrpEventKind, IrpEventMeasurement>> {
-        self.measurements
-    }
-}
-
-fn bytes_per_second(measurement: &IrpEventMeasurement) -> f64 {
-    event_rate(measurement) * BYTES_PER_CACHE_LINE
-}
-
-fn event_rate(measurement: &IrpEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    )
-}
-
-fn occupancy_entries(occupancy: &IrpEventMeasurement, clockticks: &IrpEventMeasurement) -> f64 {
-    let occupancy = scale_to_enabled(occupancy.value, occupancy.enabled, occupancy.running);
-    let clockticks = scale_to_enabled(clockticks.value, clockticks.enabled, clockticks.running);
-
-    ratio(occupancy, clockticks)
-}
-
-fn pcie_inbound_write_latency_seconds(
-    total_occupancy: &IrpEventMeasurement,
-    faf_occupancy: &IrpEventMeasurement,
-    inserts: &IrpEventMeasurement,
-    clockticks: &IrpEventMeasurement,
-) -> f64 {
-    let total_occupancy = scale_to_enabled(
-        total_occupancy.value,
-        total_occupancy.enabled,
-        total_occupancy.running,
-    );
-    let faf_occupancy = scale_to_enabled(
-        faf_occupancy.value,
-        faf_occupancy.enabled,
-        faf_occupancy.running,
-    );
-    let write_occupancy = total_occupancy.saturating_sub(faf_occupancy);
-    let insert_count = scale_to_enabled(inserts.value, inserts.enabled, inserts.running);
-    let clockticks = scale_to_enabled(clockticks.value, clockticks.enabled, clockticks.running);
-
-    queue_residency_seconds(write_occupancy, insert_count, clockticks, inserts.enabled)
 }
 
 fn discover_packages(model: IntelServerCpuModel) -> Result<Vec<IrpPackage>, String> {
@@ -796,16 +390,6 @@ fn discover_packages(model: IntelServerCpuModel) -> Result<Vec<IrpPackage>, Stri
     Ok(packages)
 }
 
-fn freeze_packages(packages: &[IrpPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze()?;
-        }
-    }
-
-    Ok(())
-}
-
 fn irp_control_offset(stack: SkxIioStack, counter_index: usize) -> u64 {
     irp_unit_offset(IRP_CONTROL_BASE, stack) + counter_index as u64
 }
@@ -822,10 +406,6 @@ fn irp_unit_offset(base: u64, stack: SkxIioStack) -> u64 {
     base + IRP_UNIT_STRIDE * stack.id() as u64
 }
 
-fn mask_irp_counter(counter: u64) -> u64 {
-    mask_counter(counter, SKX_UNCORE_COUNTER_WIDTH)
-}
-
 fn probe_writable_msrs(packages: &[IrpPackage]) -> Result<(), String> {
     for package in packages {
         Msr::open(package.cpu())?;
@@ -834,106 +414,18 @@ fn probe_writable_msrs(packages: &[IrpPackage]) -> Result<(), String> {
     Ok(())
 }
 
-fn program_packages(packages: &[IrpPackage], group: IrpEventGroup) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze_and_reset()?;
-        }
-    }
-
-    for package in packages {
-        for unit in &package.units {
-            unit.program(group)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn read_packages(
-    packages: &[IrpPackage],
-    measurement: IrpMeasurement,
-    measurements: &mut IrpMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            let reading = unit.read()?;
-
-            for counter_index in 0..IRP_COUNTER_COUNT {
-                let event = measurement.group.events()[counter_index];
-                measurements.add(
-                    package.scope,
-                    unit.stack,
-                    event.kind,
-                    reading.counters[counter_index],
-                    measurement,
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<IrpEventKind, IrpEventMeasurement>,
-    kind: IrpEventKind,
-) -> Result<&IrpEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("IRP measurement {kind:?} is missing"))
-}
-
-fn unfreeze_packages(packages: &[IrpPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.unfreeze()?;
-        }
-    }
-
-    Ok(())
-}
-
-fn config_unit(packages: &[IrpPackage], target: ConfigTarget<'_>) -> Result<IrpUnit, String> {
-    packages
-        .iter()
-        .filter(|package| package.scope.package_id as u16 == target.package)
-        .flat_map(|package| &package.units)
-        .find(|unit| unit.stack.id() as u16 == target.unit)
-        .copied()
-        .ok_or_else(|| {
-            format!(
-                "IRP stack {} of package {} does not exist",
-                target.unit, target.package
-            )
-        })
-}
-
-/// The writes that freeze and reset an IRP stack and program `group` on it.
-fn irp_config_writes(stack: SkxIioStack, group: &ProgrammedGroup) -> Vec<(u64, u64)> {
-    let mut writes = vec![(
-        irp_unit_control_offset(stack),
-        u64::from(pmon::UNIT_FREEZE_AND_RESET),
-    )];
-    for counter_index in 0..IRP_COUNTER_COUNT {
-        writes.push((
-            irp_control_offset(stack, counter_index),
-            config_counter_control(group, counter_index),
-        ));
-    }
-
-    writes
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::metrics::iio::skx::{ConfigReading, ConfigSlice};
+    use crate::metal::arch::skx::pmon;
+    use crate::metrics::uncore::config::{
+        ConfigBox, ConfigSlice, UnitReading, config_schedule, fold_timed_readings,
+    };
     use crate::pmu_config::types::{
         Aggregate, ChaFilters, CountUnit, CounterSlot, EventLabels, GroupRunning, Grouping,
-        ProgrammedBoxType, ProgrammedCounter, TemporalStart, UnitCount,
+        ProgrammedBoxType, ProgrammedCounter, ProgrammedGroup, TemporalStart, UnitCount,
     };
 
     const CONTROL: u64 = 0x50_0001;
@@ -941,9 +433,9 @@ mod tests {
     #[test]
     fn computes_irp_metrics() {
         let scope = test_scope();
-        let metrics = SkxIrpMetrics::from_measurements(BTreeMap::from([(
+        let scope_metrics = IrpScopeMetrics::from_measurements(
             test_stack_scope(scope, SkxIioStack::Pcie0),
-            BTreeMap::from([
+            &BTreeMap::from([
                 measurement(IrpEventKind::ClFlush, 100, 100),
                 measurement(IrpEventKind::Clockticks, 1_000, 100),
                 measurement(IrpEventKind::CoreRead, 200, 100),
@@ -959,10 +451,9 @@ mod tests {
                 measurement(IrpEventKind::WbMtoI, 500, 100),
                 measurement(IrpEventKind::WriteInserts, 600, 100),
             ]),
-        )]))
+        )
         .unwrap();
 
-        let scope_metrics = metrics.scopes[0];
         assert_eq!(scope_metrics.clflush_bytes_per_second, 64_000.0);
         assert_eq!(scope_metrics.core_read_bytes_per_second, 128_000.0);
         assert_eq!(scope_metrics.demand_read_bytes_per_second, 192_000.0);
@@ -982,22 +473,52 @@ mod tests {
     }
 
     #[test]
+    fn keeps_fractional_counts_for_conflicts_occupancy_and_write_latency() {
+        let ms = Duration::from_millis;
+        let stack = test_stack_scope(test_scope(), SkxIioStack::Pcie0);
+        let mut measurements = BTreeMap::new();
+        for (group, _) in test_collector().schedule.slices(ms(100)) {
+            let (counters, running) = match group.events[0].kind {
+                IrpEventKind::WriteInserts => ([2, 1], ms(15)),
+                IrpEventKind::TotalIrpOccupancy => ([2, 1], ms(30)),
+                IrpEventKind::FafInserts => ([1, 4], ms(20)),
+                _ => ([3, 0], ms(400)),
+            };
+            group.record(&mut measurements, counters, ms(100), running);
+        }
+        let metrics = IrpScopeMetrics::from_measurements(stack, &measurements).unwrap();
+        assert_eq!(metrics.io_write_conflict_ratio, 0.5);
+        assert_eq!(metrics.pcie_read_current_bytes_per_second, 480.0);
+        assert!((metrics.total_irp_occupancy_entries - 1.0 / 3.0).abs() < 1e-12);
+        assert!((metrics.pcie_inbound_write_latency_seconds - 0.00125).abs() < 1e-12);
+
+        measurements
+            .get_mut(&IrpEventKind::FafOccupancy)
+            .unwrap()
+            .value = 3;
+        let metrics = IrpScopeMetrics::from_measurements(stack, &measurements).unwrap();
+        assert_eq!(metrics.pcie_inbound_write_latency_seconds, 0.0);
+    }
+
+    #[test]
     fn rotates_starting_event_group() {
         let mut collector = test_collector();
 
         assert_eq!(
-            slice_groups(collector.schedule(Duration::from_secs(1))),
+            collector.schedule.scheduled_groups(Duration::from_secs(1)),
             SKX_IRP_EVENT_GROUPS
                 .into_iter()
                 .chain(SKX_IRP_EVENT_GROUPS)
                 .collect::<Vec<_>>()
         );
 
-        collector.rotate_group();
+        collector.schedule.rotate();
         let mut expected = SKX_IRP_EVENT_GROUPS.to_vec();
         expected.rotate_left(1);
         assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
+            collector
+                .schedule
+                .scheduled_groups(Duration::from_millis(100)),
             expected
         );
     }
@@ -1034,32 +555,56 @@ mod tests {
 
     #[test]
     fn addresses_config_units_by_package_and_stack_id() {
-        let mut collector = test_collector();
-        collector.packages.push(IrpPackage::new(0, test_scope()));
-        collector.packages.push(IrpPackage::new(
-            28,
-            UncoreScope {
-                package_id: 1,
-                ..test_scope()
-            },
-        ));
+        let collector = SkxIrpCollector::from_packages(vec![
+            IrpPackage::new(0, test_scope()),
+            IrpPackage::new(
+                28,
+                UncoreScope {
+                    package_id: 1,
+                    ..test_scope()
+                },
+            ),
+        ])
+        .unwrap();
 
         let stacks = BTreeSet::from([0, 1, 2, 3, 4, 5]);
         assert_eq!(
             collector.config_units(),
             BTreeMap::from([(0, stacks.clone()), (1, stacks)])
         );
-        let group = test_group(0, &[(0, CONTROL)], &[1], &[2]);
-        let unit = config_unit(
-            &collector.packages,
-            ConfigTarget {
-                package: 1,
-                unit: 2,
-                group: &group,
-            },
-        )
-        .unwrap();
+        let unit = collector.topology.get(1, 2).unwrap();
         assert_eq!((unit.cpu, unit.stack), (28, SkxIioStack::Pcie1));
+    }
+
+    #[test]
+    fn checks_physical_stack_ids_before_programming() {
+        config::fixtures::assert_stack_topology(
+            |a, b| {
+                SkxIrpCollector::from_packages(vec![IrpPackage::new(4, a), IrpPackage::new(9, b)])
+                    .map(|collector| collector.topology)
+            },
+            |unit| unit.cpu,
+        );
+    }
+
+    #[test]
+    fn programs_default_groups_after_reset_on_stack_2() {
+        let unit = test_collector().topology.get(0, 2).unwrap();
+        assert_eq!(IrpUnit::WIDTH, 48);
+        assert_eq!(unit.counters, [0x0a99, 0x0a9a]);
+        assert_eq!(unit.reset_write(), (0x0a98, 0x30103));
+        assert_eq!(
+            SKX_IRP_EVENT_GROUPS.map(|group| unit.program_writes(group).collect::<Vec<_>>()),
+            [
+                [(0x0a9b, 0x52_0110), (0x0a9c, 0x52_0210)],
+                [(0x0a9b, 0x52_0410), (0x0a9c, 0x52_0810)],
+                [(0x0a9b, 0x52_1010), (0x0a9c, 0x52_2010)],
+                [(0x0a9b, 0x52_4010), (0x0a9c, 0x52_8010)],
+                [(0x0a9b, 0x52_040f), (0x0a9c, 0x52_0019)],
+                [(0x0a9b, 0x52_0811), (0x0a9c, 0x52_101d)],
+                [(0x0a9b, 0x52_0018), (0x0a9c, 0x52_0001)],
+            ]
+        );
     }
 
     #[test]
@@ -1069,8 +614,9 @@ mod tests {
         assert_eq!(control, 0x50_0811);
         let group = test_group(0, &[(1, control)], &[0], &[2]);
 
+        let unit = test_collector().topology.get(0, 2).unwrap();
         assert_eq!(
-            irp_config_writes(SkxIioStack::Pcie1, &group),
+            unit.config_writes(&group).collect::<Vec<_>>(),
             vec![(0x0a98, 0x3_0103), (0x0a9b, 0), (0x0a9c, 0x52_0811)]
         );
     }
@@ -1133,26 +679,17 @@ mod tests {
                 )],
             ));
             let readings = [
-                reading(0, 1, 0, 10),
+                reading(0, 1, 0, &[(0, 10), (1, 1)]),
                 // Bits above the 48-bit counter are dropped.
-                reading(0, 2, 0, (1 << 48) | 5),
-                reading(0, 1, 1, 1),
-                reading(0, 2, 1, 2),
-                reading(1, 1, 0, 100),
-                reading(1, 2, 0, 0),
-                reading(1, 1, 1, u64::MAX),
-                reading(1, 2, 1, 0),
+                reading(0, 2, 0, &[(0, (1 << 48) | 5), (1, 2)]),
+                reading(1, 1, 0, &[(0, 100), (1, u64::MAX)]),
+                reading(1, 2, 0, &[(0, 0), (1, 0)]),
             ];
 
             // Two samples of one slice each.
+            let times = [125, 375, 250, 250].map(Duration::from_millis);
             for _ in 0..2 {
-                fold_config_slice(
-                    &mut accumulator,
-                    &slice(1_000, &[0]),
-                    &readings,
-                    Duration::from_millis(250),
-                )
-                .unwrap();
+                fold_timed_readings(&mut accumulator, &readings, &times, mask_irp_counter).unwrap();
             }
             let counts = accumulator.counts();
 
@@ -1176,6 +713,18 @@ mod tests {
             };
             assert_eq!(counts.counts, expected);
             assert_eq!(counts.running, vec![running(0, 0, 0.5), running(1, 0, 0.5)]);
+            if aggregate == Aggregate::Box {
+                assert_eq!(
+                    counts
+                        .unit_running
+                        .iter()
+                        .map(|t| (t.package, t.unit, t.seconds))
+                        .collect::<Vec<_>>(),
+                    [(0, 1, 0.25), (0, 2, 0.75), (1, 1, 0.5), (1, 2, 0.5)]
+                );
+            } else {
+                assert!(counts.unit_running.is_empty());
+            }
         }
     }
 
@@ -1191,27 +740,18 @@ mod tests {
         ));
 
         for _ in 0..2 {
-            fold_config_slice(
+            fold_timed_readings(
                 &mut accumulator,
-                &slice(500, &[0]),
-                &[reading(0, 2, 0, 3), reading(1, 2, 0, 1)],
-                Duration::from_millis(250),
+                &[reading(0, 2, 0, &[(0, 3)]), reading(1, 2, 0, &[(0, 1)])],
+                &[Duration::from_millis(250); 2],
+                mask_irp_counter,
             )
             .unwrap();
-            fold_config_slice(
+            fold_timed_readings(
                 &mut accumulator,
-                &slice(500, &[1]),
-                &[
-                    ConfigReading {
-                        group: 1,
-                        ..reading(0, 2, 1, 4)
-                    },
-                    ConfigReading {
-                        group: 1,
-                        ..reading(1, 2, 1, 0)
-                    },
-                ],
-                Duration::from_millis(500),
+                &[reading(0, 2, 1, &[(1, 4)]), reading(1, 2, 1, &[(1, 0)])],
+                &[Duration::from_millis(500); 2],
+                mask_irp_counter,
             )
             .unwrap();
         }
@@ -1239,7 +779,6 @@ mod tests {
     #[test]
     fn rejects_configs_irp_cannot_run() {
         let mut collector = test_collector();
-        collector.packages.push(IrpPackage::new(0, test_scope()));
         let valid = || {
             test_config(
                 Grouping::Fixed,
@@ -1249,6 +788,7 @@ mod tests {
         };
         collector.set_config(Some(valid())).unwrap();
 
+        let empty = test_config(Grouping::Temporal, Aggregate::Box, Vec::new());
         let mut other_box = valid();
         other_box.program.box_type = BoxType::Iio;
         let mut other_package = valid();
@@ -1266,6 +806,7 @@ mod tests {
         });
 
         for (config, error) in [
+            (empty, "IRP config has no groups"),
             (other_box, "the irp collector cannot run a config for iio"),
             (
                 other_package,
@@ -1292,9 +833,61 @@ mod tests {
     }
 
     #[test]
+    fn rejects_reused_stacks_and_slots_in_one_slice_before_replacing_counts() {
+        let mut collector = test_collector();
+        let mut program = test_config(
+            Grouping::Temporal,
+            Aggregate::Box,
+            vec![
+                test_group(0, &[(0, CONTROL)], &[0], &[2]),
+                test_group(1, &[(1, CONTROL)], &[0], &[2]),
+            ],
+        );
+        // Reusing the same stack in different slices is valid.
+        collector.set_config(Some(program.clone())).unwrap();
+        let accumulator = collector.config.as_mut().unwrap();
+        fold_timed_readings(
+            accumulator,
+            &[reading(0, 2, 1, &[(1, 7)])],
+            &[Duration::from_millis(15)],
+            mask_irp_counter,
+        )
+        .unwrap();
+        let previous = accumulator.counts();
+
+        for (empty, reason) in [
+            (Vec::new(), "no groups"),
+            (vec![test_group(0, &[], &[0], &[2])], "no counters"),
+            (
+                vec![test_group(0, &[(0, CONTROL)], &[], &[2])],
+                "no packages",
+            ),
+            (vec![test_group(0, &[(0, CONTROL)], &[0], &[])], "no stacks"),
+        ] {
+            let invalid = test_config(Grouping::Fixed, Aggregate::Box, empty);
+            let error = collector.set_config(Some(invalid)).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(collector.config.as_ref().unwrap().counts(), previous);
+        }
+
+        let mut overlapping = program.clone();
+        overlapping.program.grouping = Grouping::Spatial;
+        let error = collector.set_config(Some(overlapping)).unwrap_err();
+        assert!(error.contains("package 0 stack 2"), "{error}");
+        assert_eq!(collector.config.as_ref().unwrap().counts(), previous);
+
+        program.program.groups[1] = test_group(1, &[(1, CONTROL), (1, CONTROL)], &[0], &[2]);
+        let error = collector.set_config(Some(program)).unwrap_err();
+        assert!(
+            error.contains("package 0 group 1 unit 2 repeats slot 1"),
+            "{error}"
+        );
+        assert_eq!(collector.config.as_ref().unwrap().counts(), previous);
+    }
+
+    #[test]
     fn setting_a_config_restarts_counts() {
         let mut collector = test_collector();
-        collector.packages.push(IrpPackage::new(0, test_scope()));
         let config = test_config(
             Grouping::Fixed,
             Aggregate::Box,
@@ -1308,13 +901,14 @@ mod tests {
             .add_count(0, 2, 0, CounterSlot::General(0), 5)
             .unwrap();
         accumulator
-            .add_running(0, 0, Duration::from_secs(1))
+            .add_unit_running([(0, 0, 2, Duration::from_secs(1))])
             .unwrap();
 
         collector.set_config(Some(config)).unwrap();
         let counts = collector.config.as_ref().unwrap().counts();
         assert_eq!(counts.counts, vec![count(0, CountUnit::Box(2), 0, 0)]);
         assert_eq!(counts.running, vec![running(0, 0, 0.0)]);
+        assert_eq!(counts.unit_running[0].seconds, 0.0);
 
         collector.set_config(None).unwrap();
         assert!(!collector.has_config());
@@ -1346,10 +940,10 @@ mod tests {
         kind: IrpEventKind,
         value: u64,
         milliseconds: u64,
-    ) -> (IrpEventKind, IrpEventMeasurement) {
+    ) -> (IrpEventKind, EventMeasurement) {
         (
             kind,
-            IrpEventMeasurement {
+            EventMeasurement {
                 enabled: Duration::from_millis(milliseconds),
                 running: Duration::from_millis(milliseconds),
                 value,
@@ -1357,8 +951,8 @@ mod tests {
         )
     }
 
-    fn slice_groups(slices: Vec<IrpMeasurementSlice>) -> Vec<IrpEventGroup> {
-        slices.into_iter().map(|slice| slice.group).collect()
+    fn mask_irp_counter(counter: u64) -> u64 {
+        crate::metrics::uncore::skx::mask_counter(counter, IrpUnit::WIDTH)
     }
 
     fn count(package: u16, unit: CountUnit, slot: u8, value: u64) -> UnitCount {
@@ -1371,13 +965,15 @@ mod tests {
         }
     }
 
-    fn reading(package: u16, unit: u16, slot: u8, raw: u64) -> ConfigReading {
-        ConfigReading {
+    fn reading(package: u16, unit: u16, group: u8, slots: &[(u8, u64)]) -> UnitReading {
+        UnitReading {
             package,
             unit,
-            group: 0,
-            slot: CounterSlot::General(slot),
-            raw,
+            group,
+            counters: slots
+                .iter()
+                .map(|&(slot, raw)| (CounterSlot::General(slot), raw))
+                .collect(),
         }
     }
 
@@ -1439,11 +1035,7 @@ mod tests {
     }
 
     fn test_collector() -> SkxIrpCollector {
-        SkxIrpCollector {
-            config: None,
-            next_group: 0,
-            packages: Vec::new(),
-        }
+        SkxIrpCollector::from_packages(vec![IrpPackage::new(0, test_scope())]).unwrap()
     }
 
     fn test_scope() -> UncoreScope {

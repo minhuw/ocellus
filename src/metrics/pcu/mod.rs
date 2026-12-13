@@ -1,5 +1,6 @@
 pub mod hsx;
 pub mod icx;
+mod multiplexed;
 pub mod skx;
 pub mod snb;
 pub mod spr;
@@ -8,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
-use prometheus_client::registry::Registry;
+use prometheus_client::registry::{Metric, Registry};
 use tokio::sync::mpsc;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
@@ -484,37 +485,18 @@ impl PcuScopeThermalThrottleLabels {
     }
 }
 
-pub(crate) type PcuClockFamily<L> = Family<L, Gauge<f64, std::sync::atomic::AtomicU64>>;
+const FREQUENCY_HELP: &str =
+    "PCU PCLK frequency in hertz over the enabled clock measurement window";
 
-pub(crate) fn register_frequency<L>(
-    registry: &mut Registry,
-    description: &'static str,
-) -> PcuClockFamily<L>
+type PcuFamily<L> = Family<L, Gauge<f64, std::sync::atomic::AtomicU64>>;
+
+fn register_frequency<L>(registry: &mut Registry, description: &'static str) -> PcuFamily<L>
 where
-    L: Clone
-        + std::fmt::Debug
-        + std::hash::Hash
-        + Eq
-        + Send
-        + Sync
-        + prometheus_client::encoding::EncodeLabelSet
-        + 'static,
+    PcuFamily<L>: Metric + Clone + Default + 'static,
 {
-    let metric = Family::<L, Gauge<f64, std::sync::atomic::AtomicU64>>::default();
+    let metric = PcuFamily::<L>::default();
     registry.register("ocellus_pcu_frequency_hz", description, metric.clone());
     metric
-}
-
-pub(crate) fn cycle_ratio(value: u64, ticks: u64) -> f64 {
-    if ticks == 0 {
-        0.0
-    } else {
-        value as f64 / ticks as f64
-    }
-}
-
-pub(crate) fn occupancy_average(value: u64, ticks: u64) -> f64 {
-    cycle_ratio(value, ticks)
 }
 
 #[cfg(test)]
@@ -534,6 +516,93 @@ mod tests {
         assert!(!PcuCollector::is_supported(&test_architecture(0x6c)));
         assert!(PcuCollector::is_supported(&test_architecture(0x8f)));
         assert!(PcuCollector::is_supported(&test_architecture(0xcf)));
+    }
+
+    #[test]
+    fn multiplexed_registry_preserves_descriptors_and_scope_labels() {
+        use multiplexed::{EventKind, Measurement, Metrics};
+        use std::collections::BTreeMap;
+
+        let measurement = |value| Measurement {
+            running: Duration::from_secs(1),
+            value,
+        };
+        let mut events = BTreeMap::from([
+            (EventKind::Clockticks, measurement(100)),
+            (EventKind::CoreCState(PcuCoreCState::C0), measurement(250)),
+            (
+                EventKind::FrequencyLimit(PcuFrequencyLimitReason::Power),
+                measurement(10),
+            ),
+            (EventKind::FrequencyTransition, measurement(20)),
+            (EventKind::MemoryPhaseShedding, measurement(30)),
+            (
+                EventKind::ThermalThrottle(PcuThermalThrottleSource::VrHot),
+                measurement(40),
+            ),
+        ]);
+        let package = PcuPackageScope { package_id: 1 };
+        let scope = PcuScope {
+            die_id: Some(2),
+            die_group_id: Some(3),
+            package_id: 1,
+        };
+        let snb = Metrics::from_measurements(BTreeMap::from([(package, events.clone())])).unwrap();
+        events.insert(EventKind::PackageCState(PcuCoreCState::C6), measurement(50));
+        let hsx = Metrics::from_measurements(BTreeMap::from([(package, events.clone())])).unwrap();
+        let skx = Metrics::from_measurements(BTreeMap::from([(scope, events)])).unwrap();
+
+        for (model, metrics, labels) in [
+            (0x2d, PcuMetrics::Snb(snb), r#"package="1""#),
+            (0x3f, PcuMetrics::Hsx(hsx), r#"package="1""#),
+            (
+                0x55,
+                PcuMetrics::Skx(skx),
+                r#"die="2",die_group="3",package="1""#,
+            ),
+        ] {
+            let mut metadata = crate::metrics::testing::info_metadata();
+            metadata.processor.model = model;
+            let mut registry = Registry::default();
+            PcuPrometheusMetrics::register(&mut registry, &metadata)
+                .unwrap()
+                .update(metrics);
+            let mut text = String::new();
+            prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+            let package_c_state = if model == 0x2d {
+                String::new()
+            } else {
+                format!(
+                    r#"# HELP ocellus_pcu_package_c_state_ratio Ratio of estimated PCU cycles spent in the package C-state during the event window.
+# TYPE ocellus_pcu_package_c_state_ratio gauge
+ocellus_pcu_package_c_state_ratio{{c_state="c6",{labels}}} 0.5
+"#
+                )
+            };
+            let expected = format!(
+                r#"# HELP ocellus_pcu_frequency_hz PCU PCLK frequency in hertz over the enabled clock measurement window.
+# TYPE ocellus_pcu_frequency_hz gauge
+ocellus_pcu_frequency_hz{{{labels}}} 100.0
+# HELP ocellus_pcu_core_c_state_average_cores Average number of cores in the PCU-observed core C-state during the PCLK measurement window.
+# TYPE ocellus_pcu_core_c_state_average_cores gauge
+ocellus_pcu_core_c_state_average_cores{{c_state="c0",{labels}}} 2.5
+# HELP ocellus_pcu_frequency_limit_ratio Fraction of estimated PCLK cycles in the reason's enabled window with a processor frequency constraint. Where supported, io_p and perf_p can indicate minimum-frequency limits.
+# TYPE ocellus_pcu_frequency_limit_ratio gauge
+ocellus_pcu_frequency_limit_ratio{{{labels},reason="power"}} 0.1
+# HELP ocellus_pcu_frequency_transition_ratio Ratio of estimated PCU cycles spent changing processor frequency during the event window.
+# TYPE ocellus_pcu_frequency_transition_ratio gauge
+ocellus_pcu_frequency_transition_ratio{{{labels}}} 0.2
+# HELP ocellus_pcu_memory_phase_shedding_ratio Ratio of estimated PCU cycles with memory phase shedding active during the event window.
+# TYPE ocellus_pcu_memory_phase_shedding_ratio gauge
+ocellus_pcu_memory_phase_shedding_ratio{{{labels}}} 0.3
+{package_c_state}# HELP ocellus_pcu_thermal_throttle_ratio Ratio of estimated PCU cycles spent under the thermal throttle source during the event window.
+# TYPE ocellus_pcu_thermal_throttle_ratio gauge
+ocellus_pcu_thermal_throttle_ratio{{{labels},source="vr_hot"}} 0.4
+# EOF
+"#
+            );
+            assert_eq!(text, expected, "model {model:#x}");
+        }
     }
 
     fn test_architecture(model: u8) -> Architecture {

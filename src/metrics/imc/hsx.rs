@@ -1,35 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use super::control::{IMC_CONFIG_BOX, PciEventGroup, PciEventSpec};
+use super::measurement::{ChannelReading, EventMeasurement, record_channel, required_measurement};
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal;
-use crate::metrics::common::BYTES_PER_CACHE_LINE;
-use crate::metrics::uncore::hsx::{
-    self, HsxConfigBox, HsxUncoreScope, HsxUncoreSpec, HsxUncoreUnit, average_u64,
-    events_per_second, measurement_round_count, scale_to_enabled,
-};
-use crate::pmu_config::types::{BoxType, CountAccumulator, PmuConfig, UncoreCounts};
+use crate::metal::arch::skx::pmon;
+use crate::metal::pci::{PciBus, PciDeviceSpec, PciLocation};
+use crate::metrics::common::measurement_schedule;
+use crate::metrics::uncore;
+use crate::metrics::uncore::hsx::{self, HsxUncoreScope, HsxUncoreSpec, HsxUncoreUnit};
+use crate::metrics::uncore::timing::measure_units;
+use crate::pmu_config::types::{CountAccumulator, PmuConfig, UncoreCounts};
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-const IMC_CONFIG_BOX: HsxConfigBox = HsxConfigBox {
-    box_type: BoxType::Imc,
-    name: "IMC",
-    unit: "channel",
-    fixed: true,
-};
-
 const IMC_EVENT_GROUPS: [HsxImcEventGroup; 2] = [
-    HsxImcEventGroup {
-        events: [
-            HsxImcEventSpec::sum(HsxImcEventKind::ReadCas, 0x04, 0x03),
-            HsxImcEventSpec::sum(HsxImcEventKind::WriteCas, 0x04, 0x0c),
-            HsxImcEventSpec::sum(HsxImcEventKind::Activate, 0x01, 0x0b),
-            HsxImcEventSpec::sum(HsxImcEventKind::PageMissPrecharge, 0x02, 0x01),
-        ],
-    },
+    HsxImcEventGroup::commands(
+        HsxImcEventKind::ReadCas,
+        HsxImcEventKind::WriteCas,
+        HsxImcEventKind::Activate,
+        HsxImcEventKind::PageMissPrecharge,
+    ),
     HsxImcEventGroup {
         events: [
             HsxImcEventSpec::average(HsxImcEventKind::RpqNonEmpty, 0x11, 0x00),
@@ -59,7 +53,7 @@ pub struct HsxImcMetricsByScope {
 impl HsxImcMetricsByScope {
     fn from_measurements(
         scope: HsxUncoreScope,
-        imc_measurements: &BTreeMap<HsxImcEventKind, HsxImcEventMeasurement>,
+        imc_measurements: &BTreeMap<HsxImcEventKind, EventMeasurement>,
     ) -> Result<Self, String> {
         let activate = required_measurement(imc_measurements, HsxImcEventKind::Activate)?;
         let page_miss_precharge =
@@ -71,17 +65,17 @@ impl HsxImcMetricsByScope {
         let write_queue_full = required_measurement(imc_measurements, HsxImcEventKind::WpqFull)?;
 
         Ok(Self {
-            activate_commands_per_second: event_rate(activate),
-            frequency_hz: frequency_hz(read_cas),
-            page_miss_precharge_commands_per_second: event_rate(page_miss_precharge),
-            read_cas_commands_per_second: event_rate(read_cas),
-            read_bytes_per_second: bytes_per_second(read_cas),
-            rpq_non_empty_ratio: queue_cycle_ratio(read_queue),
+            activate_commands_per_second: activate.rate(),
+            frequency_hz: read_cas.frequency_hz(),
+            page_miss_precharge_commands_per_second: page_miss_precharge.rate(),
+            read_cas_commands_per_second: read_cas.rate(),
+            read_bytes_per_second: read_cas.bytes_per_second(),
+            rpq_non_empty_ratio: read_queue.per_cycle(),
             scope,
-            write_cas_commands_per_second: event_rate(write_cas),
-            write_bytes_per_second: bytes_per_second(write_cas),
-            wpq_full_ratio: queue_cycle_ratio(write_queue_full),
-            wpq_non_empty_ratio: queue_cycle_ratio(write_queue),
+            write_cas_commands_per_second: write_cas.rate(),
+            write_bytes_per_second: write_cas.bytes_per_second(),
+            wpq_full_ratio: write_queue_full.per_cycle(),
+            wpq_non_empty_ratio: write_queue.per_cycle(),
         })
     }
 }
@@ -93,10 +87,7 @@ pub struct HsxImcMetrics {
 
 impl HsxImcMetrics {
     fn from_measurements(
-        imc_measurements: BTreeMap<
-            HsxUncoreScope,
-            BTreeMap<HsxImcEventKind, HsxImcEventMeasurement>,
-        >,
+        imc_measurements: BTreeMap<HsxUncoreScope, BTreeMap<HsxImcEventKind, EventMeasurement>>,
     ) -> Result<Self, String> {
         let mut scopes = Vec::with_capacity(imc_measurements.len());
 
@@ -182,55 +173,43 @@ impl HsxImcCollector {
             return Err("HSX IMC measure interval must be non-zero".to_string());
         }
 
-        let mut imc_measurements = HsxImcMeasurementAccumulator::new();
+        let mut measurements = BTreeMap::new();
+        let channels = &self.channels;
 
-        for slice in self.schedule(interval) {
-            program_channels(&self.channels, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_channels(&self.channels)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_channels(&self.channels)?;
-
-            read_channels(
-                &self.channels,
-                HsxImcMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut imc_measurements,
-            )?;
+        for (group, duration) in self.schedule(interval) {
+            program_channels(channels, group)?;
+            let running = measure_units(
+                channels,
+                duration,
+                |channel| channel.unit.unfreeze(),
+                |channel| channel.unit.freeze(),
+            )
+            .await?;
+            for (index, (channel, time)) in channels.iter().zip(running).enumerate() {
+                record_channel(
+                    measurements.entry(channel.scope).or_default(),
+                    index,
+                    group.events.map(|event| (event.kind, event.aggregate)),
+                    channel.read()?,
+                    time,
+                );
+            }
         }
 
         self.rotate_group();
 
-        HsxImcMetrics::from_measurements(imc_measurements.into_measurements())
+        HsxImcMetrics::from_measurements(measurements)
     }
 
     fn rotate_group(&mut self) {
         self.next_group = (self.next_group + 1) % IMC_EVENT_GROUPS.len();
     }
 
-    fn schedule(&self, interval: Duration) -> Vec<HsxImcMeasurementSlice> {
-        let groups = IMC_EVENT_GROUPS;
-        let group_count = groups.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(HsxImcMeasurementSlice {
-                    duration: slice_duration,
-                    group: groups[rotated_index],
-                });
-            }
-        }
-
-        slices
+    fn schedule(
+        &self,
+        interval: Duration,
+    ) -> impl ExactSizeIterator<Item = (HsxImcEventGroup, Duration)> {
+        measurement_schedule(&IMC_EVENT_GROUPS, self.next_group, interval)
     }
 }
 
@@ -276,7 +255,7 @@ impl HsxImcPrometheusMetrics {
         );
         registry.register(
             "ocellus_haswell_imc_frequency_hz",
-            "Interval-derived Haswell IMC DCLK frequency in hertz",
+            "Mean Haswell IMC DCLK frequency across channels in the package, in hertz",
             metrics.frequency_hz.clone(),
         );
         registry.register(
@@ -296,7 +275,7 @@ impl HsxImcPrometheusMetrics {
         );
         registry.register(
             "ocellus_haswell_imc_rpq_non_empty_ratio",
-            "Haswell IMC read pending queue non-empty cycle ratio",
+            "Haswell IMC read pending queue non-empty cycle ratio, mean non-empty cycle rate divided by mean DCLK across channels in the package",
             metrics.rpq_non_empty_ratio.clone(),
         );
         registry.register(
@@ -311,12 +290,12 @@ impl HsxImcPrometheusMetrics {
         );
         registry.register(
             "ocellus_haswell_imc_wpq_full_ratio",
-            "Haswell IMC write pending queue full cycle ratio",
+            "Haswell IMC write pending queue full cycle ratio, mean full cycle rate divided by mean DCLK across channels in the package",
             metrics.wpq_full_ratio.clone(),
         );
         registry.register(
             "ocellus_haswell_imc_wpq_non_empty_ratio",
-            "Haswell IMC write pending queue non-empty cycle ratio",
+            "Haswell IMC write pending queue non-empty cycle ratio, mean non-empty cycle rate divided by mean DCLK across channels in the package",
             metrics.wpq_non_empty_ratio.clone(),
         );
         metrics
@@ -400,21 +379,8 @@ impl HsxImcChannel {
         (self.scope.package_id as u16, self.id)
     }
 
-    fn program(&self, group: HsxImcEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            let Some(_) = event.kind else {
-                continue;
-            };
-
-            self.unit
-                .program_counter(counter_index, event.event, event.umask)?;
-        }
-
-        self.unit.reset_and_enable_fixed_counter()
-    }
-
-    fn read(&self) -> Result<HsxImcChannelReading, String> {
-        Ok(HsxImcChannelReading {
+    fn read(&self) -> Result<ChannelReading, String> {
+        Ok(ChannelReading {
             counters: [
                 self.unit.read_counter(0)?,
                 self.unit.read_counter(1)?,
@@ -426,70 +392,8 @@ impl HsxImcChannel {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HsxImcChannelReading {
-    counters: [u64; hsx::COUNTER_COUNT],
-    ticks: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxImcEventGroup {
-    events: [HsxImcEventSpec; hsx::COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxImcEventSpec {
-    aggregate: HsxImcAggregate,
-    event: u8,
-    kind: Option<HsxImcEventKind>,
-    umask: u8,
-}
-
-impl HsxImcEventSpec {
-    const fn average(kind: HsxImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            aggregate: HsxImcAggregate::Average,
-            event,
-            kind: Some(kind),
-            umask,
-        }
-    }
-
-    const fn disabled() -> Self {
-        Self {
-            aggregate: HsxImcAggregate::Disabled,
-            event: 0,
-            kind: None,
-            umask: 0,
-        }
-    }
-
-    const fn sum(kind: HsxImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            aggregate: HsxImcAggregate::Sum,
-            event,
-            kind: Some(kind),
-            umask,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HsxImcAggregate {
-    Average,
-    Disabled,
-    Sum,
-}
-
-impl HsxImcAggregate {
-    fn aggregate(self, values: impl Iterator<Item = u64>) -> u64 {
-        match self {
-            Self::Average => average_u64(values),
-            Self::Disabled => 0,
-            Self::Sum => values.sum(),
-        }
-    }
-}
+type HsxImcEventGroup = PciEventGroup<HsxImcEventKind>;
+type HsxImcEventSpec = PciEventSpec<HsxImcEventKind>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum HsxImcEventKind {
@@ -502,75 +406,6 @@ enum HsxImcEventKind {
     WriteCas,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HsxImcEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    ticks: u64,
-    value: u64,
-}
-
-impl HsxImcEventMeasurement {
-    fn add(&mut self, value: u64, ticks: u64, running: Duration) {
-        self.running += running;
-        self.ticks += ticks;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct HsxImcMeasurement {
-    enabled: Duration,
-    group: HsxImcEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HsxImcMeasurementSlice {
-    duration: Duration,
-    group: HsxImcEventGroup,
-}
-
-#[derive(Debug, Default)]
-struct HsxImcMeasurementAccumulator {
-    measurements: BTreeMap<HsxUncoreScope, BTreeMap<HsxImcEventKind, HsxImcEventMeasurement>>,
-}
-
-impl HsxImcMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: HsxUncoreScope,
-        kind: HsxImcEventKind,
-        value: u64,
-        ticks: u64,
-        measurement: HsxImcMeasurement,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| {
-                event_measurement.add(value, ticks, measurement.running)
-            })
-            .or_insert(HsxImcEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                ticks,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<HsxUncoreScope, BTreeMap<HsxImcEventKind, HsxImcEventMeasurement>> {
-        self.measurements
-    }
-}
-
 fn discover_channels(model: IntelServerCpuModel) -> Result<Vec<HsxImcChannel>, String> {
     let spec = HsxUncoreSpec::from_model(model)
         .ok_or_else(|| format!("HSX IMC collection is not supported for {model:?}"))?;
@@ -578,9 +413,11 @@ fn discover_channels(model: IntelServerCpuModel) -> Result<Vec<HsxImcChannel>, S
     let mut channels = Vec::new();
 
     for bus_scope in bus_scopes {
-        for (id, location) in hsx::present_units(spec.imc_channels, |channel| {
-            metal::pci::find_intel_device_matching_spec_on_bus(channel, bus_scope.bus).ok()
-        }) {
+        for (id, location) in present_channels(
+            spec,
+            bus_scope,
+            metal::pci::probe_intel_device_matching_spec_on_bus,
+        )? {
             channels.push(HsxImcChannel::new(id, location, bus_scope.scope)?);
         }
     }
@@ -592,103 +429,51 @@ fn discover_channels(model: IntelServerCpuModel) -> Result<Vec<HsxImcChannel>, S
     Ok(channels)
 }
 
+fn present_channels(
+    spec: HsxUncoreSpec,
+    bus_scope: hsx::HsxSocketBusScope,
+    mut probe: impl FnMut(PciDeviceSpec, PciBus) -> Result<Option<PciLocation>, String>,
+) -> Result<Vec<(u16, PciLocation)>, String> {
+    let package = bus_scope.scope.package_id;
+    let bus = bus_scope.bus;
+    let locations = spec
+        .imc_channels
+        .iter()
+        .map(|&channel| {
+            probe(channel, bus).map_err(|error| {
+                format!(
+                    "{} IMC on package {package} at PCI {}: {error}",
+                    spec.name,
+                    channel.location(bus)
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let channels = hsx::present_units(&locations, std::convert::identity);
+    if channels.is_empty() {
+        return Err(format!(
+            "no {} IMC channels on package {package} (PCI bus {bus})",
+            spec.name
+        ));
+    }
+    Ok(channels)
+}
+
 fn program_channels(channels: &[HsxImcChannel], group: HsxImcEventGroup) -> Result<(), String> {
-    for channel in channels {
-        channel.unit.freeze_and_reset()?;
-    }
-
-    for channel in channels {
-        channel.program(group)?;
-    }
-
-    Ok(())
-}
-
-fn read_channels(
-    channels: &[HsxImcChannel],
-    measurement: HsxImcMeasurement,
-    measurements: &mut HsxImcMeasurementAccumulator,
-) -> Result<(), String> {
-    let mut readings = BTreeMap::<HsxUncoreScope, Vec<HsxImcChannelReading>>::new();
-
-    for channel in channels {
-        readings
-            .entry(channel.scope)
-            .or_default()
-            .push(channel.read()?);
-    }
-
-    for (scope, channel_readings) in readings {
-        let ticks = average_u64(channel_readings.iter().map(|reading| reading.ticks));
-
-        for counter_index in 0..measurement.group.events.len() {
-            let event = measurement.group.events[counter_index];
-            let Some(kind) = event.kind else {
-                continue;
-            };
-            let value = event.aggregate.aggregate(
-                channel_readings
-                    .iter()
-                    .map(|reading| reading.counters[counter_index]),
-            );
-
-            measurements.add(scope, kind, value, ticks, measurement);
-        }
-    }
-
-    Ok(())
-}
-
-fn freeze_channels(channels: &[HsxImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.unit.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn unfreeze_channels(channels: &[HsxImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.unit.unfreeze()?;
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<HsxImcEventKind, HsxImcEventMeasurement>,
-    kind: HsxImcEventKind,
-) -> Result<&HsxImcEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("HSX IMC measurement {kind:?} is missing"))
-}
-
-fn bytes_per_second(measurement: &HsxImcEventMeasurement) -> f64 {
-    event_rate(measurement) * BYTES_PER_CACHE_LINE
-}
-
-fn event_rate(measurement: &HsxImcEventMeasurement) -> f64 {
-    events_per_second(scaled_count(measurement), measurement.enabled)
-}
-
-fn frequency_hz(measurement: &HsxImcEventMeasurement) -> f64 {
-    hsx::frequency_hz(measurement.ticks, measurement.running)
-}
-
-fn queue_cycle_ratio(measurement: &HsxImcEventMeasurement) -> f64 {
-    hsx::ratio(measurement.value, measurement.ticks)
-}
-
-fn scaled_count(measurement: &HsxImcEventMeasurement) -> u64 {
-    scale_to_enabled(measurement.value, measurement.enabled, measurement.running)
+    uncore::program_pci_units(
+        channels
+            .iter()
+            .map(|channel| (&channel.unit.device, pmon::UNIT_FREEZE_AND_RESET)),
+        group.writes(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::uncore::config::{ConfigTarget, config_schedule, config_targets};
     use crate::metrics::uncore::hsx::config_fixtures::*;
-    use crate::pmu_config::types::{ChaFilters, CountUnit, CounterSlot, Grouping};
+    use crate::pmu_config::types::{BoxType, ChaFilters, CountUnit, CounterSlot, Grouping};
 
     #[test]
     fn computes_hsx_imc_metrics() {
@@ -721,31 +506,49 @@ mod tests {
     #[test]
     fn averages_queue_cycle_events_across_channels() {
         let group = IMC_EVENT_GROUPS[1];
-        let readings = [
-            HsxImcChannelReading {
-                counters: [400, 600, 10, 20],
-                ticks: 1_000,
-            },
-            HsxImcChannelReading {
-                counters: [400, 600, 10, 20],
-                ticks: 1_000,
-            },
-        ];
-
-        for counter_index in 0..group.events.len() {
-            if group.events[counter_index].kind.is_none() {
-                continue;
-            }
-
-            assert_eq!(
-                group.events[counter_index].aggregate.aggregate(
-                    readings
-                        .iter()
-                        .map(|reading| reading.counters[counter_index])
-                ),
-                readings[0].counters[counter_index]
+        let readings = [ChannelReading {
+            counters: [400, 600, 10, 20],
+            ticks: 1_000,
+        }; 2];
+        let mut measurements = BTreeMap::new();
+        for (index, reading) in readings.into_iter().enumerate() {
+            record_channel(
+                &mut measurements,
+                index,
+                group.events.map(|event| (event.kind, event.aggregate)),
+                reading,
+                Duration::from_secs(1),
             );
         }
+        assert_eq!(measurements.len(), 3);
+        for (event, count) in group.events.into_iter().zip(readings[0].counters) {
+            if let Some(kind) = event.kind {
+                assert_eq!(measurements[&kind].rate(), count as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_fractional_queue_and_clock_averages() {
+        let mut measurements = BTreeMap::new();
+        for (index, (cycles, ticks)) in [(1, 2), (0, 1)].into_iter().enumerate() {
+            record_channel(
+                &mut measurements,
+                index,
+                IMC_EVENT_GROUPS[1]
+                    .events
+                    .map(|event| (event.kind, event.aggregate)),
+                ChannelReading {
+                    counters: [cycles, 0, 0, 0],
+                    ticks,
+                },
+                Duration::from_secs(1),
+            );
+        }
+        let queue = &measurements[&HsxImcEventKind::RpqNonEmpty];
+        assert_eq!(queue.rate(), 0.5);
+        assert_eq!(queue.frequency_hz(), 1.5);
+        assert_eq!(queue.per_cycle(), 1.0 / 3.0);
     }
 
     #[test]
@@ -753,24 +556,21 @@ mod tests {
         let collector = test_collector();
         let slices = collector.schedule(Duration::from_millis(100));
 
-        assert_eq!(slices.len(), 2);
-        assert_eq!(slices[0].group, IMC_EVENT_GROUPS[0]);
-        assert_eq!(slices[1].group, IMC_EVENT_GROUPS[1]);
-        assert!(
-            slices
-                .iter()
-                .all(|slice| slice.duration == Duration::from_millis(50))
+        assert_eq!(
+            slices.collect::<Vec<_>>(),
+            IMC_EVENT_GROUPS.map(|group| (group, Duration::from_millis(50)))
         );
     }
 
     #[test]
     fn gives_each_group_half_of_a_long_interval() {
-        let slices = test_collector().schedule(Duration::from_secs(1));
+        let collector = test_collector();
+        let slices = collector.schedule(Duration::from_secs(1));
 
         assert_eq!(slices.len(), 10);
-        for (position, slice) in slices.iter().enumerate() {
-            assert_eq!(slice.duration, Duration::from_millis(100));
-            assert_eq!(slice.group, IMC_EVENT_GROUPS[position % 2]);
+        for (position, (group, duration)) in slices.enumerate() {
+            assert_eq!(duration, Duration::from_millis(100));
+            assert_eq!(group, IMC_EVENT_GROUPS[position % 2]);
         }
     }
 
@@ -778,16 +578,12 @@ mod tests {
     fn rotates_starting_event_group() {
         let mut collector = test_collector();
 
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            vec![IMC_EVENT_GROUPS[0], IMC_EVENT_GROUPS[1]]
-        );
-
-        collector.rotate_group();
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            vec![IMC_EVENT_GROUPS[1], IMC_EVENT_GROUPS[0]]
-        );
+        let [a, b] = IMC_EVENT_GROUPS;
+        for expected in [[a, b], [b, a], [a, b]] {
+            let slices = collector.schedule(Duration::from_millis(100));
+            assert_eq!(slices.map(|(group, _)| group).collect::<Vec<_>>(), expected);
+            collector.rotate_group();
+        }
     }
 
     fn measurement(
@@ -795,20 +591,48 @@ mod tests {
         value: u64,
         ticks: u64,
         milliseconds: u64,
-    ) -> (HsxImcEventKind, HsxImcEventMeasurement) {
+    ) -> (HsxImcEventKind, EventMeasurement) {
         (
             kind,
-            HsxImcEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
-                running: Duration::from_millis(milliseconds),
-                ticks,
-                value,
-            },
+            EventMeasurement::single(value, ticks, Duration::from_millis(milliseconds)),
         )
     }
 
-    fn slice_groups(slices: Vec<HsxImcMeasurementSlice>) -> Vec<HsxImcEventGroup> {
-        slices.into_iter().map(|slice| slice.group).collect()
+    #[test]
+    fn defaults_skip_disabled_slots_and_write_dclk_last() {
+        assert_eq!(
+            IMC_EVENT_GROUPS[0].writes().collect::<Vec<_>>(),
+            [
+                (0xd8, 0x52_0304),
+                (0xdc, 0x52_0c04),
+                (0xe0, 0x52_0b01),
+                (0xe4, 0x52_0102),
+                (0xf0, 0x48_0000),
+            ]
+        );
+        assert_eq!(
+            IMC_EVENT_GROUPS[1].writes().collect::<Vec<_>>(),
+            [
+                (0xd8, 0x52_0011),
+                (0xdc, 0x52_0021),
+                (0xe0, 0x52_0022),
+                (0xf0, 0x48_0000),
+            ]
+        );
+        let channels = [test_channel(0, 0, &[0xff; 0x100])];
+        program_channels(&channels, IMC_EVENT_GROUPS[1]).unwrap();
+        assert_eq!(
+            [0xf4, 0xd8, 0xdc, 0xe0, 0xe4, 0xf0]
+                .map(|offset| channels[0].unit.read_dword(offset).unwrap()),
+            [
+                0x3_0103,
+                0x52_0011,
+                0x52_0021,
+                0x52_0022,
+                u32::MAX,
+                0x48_0000
+            ]
+        );
     }
 
     #[test]
@@ -826,12 +650,14 @@ mod tests {
                 BTreeMap::from([(1, BTreeSet::from([3]))]),
             )],
         );
-        let ids = [(0, 0), (0, 3), (1, 0), (1, 1), (1, 3)];
-        let slices = hsx::config_schedule(&program, Duration::from_secs(1), 0);
-
+        let slices = config_schedule(&program, Duration::from_secs(1), 0);
         assert_eq!(
-            hsx::slice_units(&ids, &program, &slices[0]).unwrap(),
-            vec![(4, 0)]
+            config_targets(&program, &slices[0]),
+            [ConfigTarget {
+                package: 1,
+                unit: 3,
+                group: &program.groups[0],
+            }]
         );
         assert_eq!(
             IMC_CONFIG_BOX.unit_writes(&program.groups[0]).unwrap(),
@@ -843,6 +669,39 @@ mod tests {
                 (0xe4, 0x42_0c04),
                 (0xf0, 0x48_0000),
             ]
+        );
+    }
+
+    #[test]
+    fn fixed_only_and_empty_groups_clear_all_general_controls() {
+        for (counters, fixed) in [
+            (
+                vec![config_counter(CounterSlot::Fixed, 0x40_0000)],
+                0x48_0000,
+            ),
+            (vec![], 0),
+        ] {
+            let group = config_group(3, counters, BTreeMap::new());
+            assert_eq!(
+                IMC_CONFIG_BOX.unit_writes(&group).unwrap(),
+                [
+                    (0xf4, 0x3_0103),
+                    (0xd8, 0),
+                    (0xdc, 0),
+                    (0xe0, 0),
+                    (0xe4, 0),
+                    (0xf0, fixed),
+                ]
+            );
+        }
+        let wide = config_group(
+            3,
+            vec![config_counter(CounterSlot::Fixed, 1 << 32)],
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            IMC_CONFIG_BOX.unit_writes(&wide).unwrap_err(),
+            "IMC config group 3 slot fixed control 0x100000000 does not fit in 32 bits"
         );
     }
 
@@ -867,18 +726,55 @@ mod tests {
         );
     }
 
+    fn test_bus() -> hsx::HsxSocketBusScope {
+        hsx::HsxSocketBusScope {
+            bus: PciBus {
+                bus: 0x7f,
+                group: 1,
+            },
+            scope: HsxUncoreScope { package_id: 1 },
+        }
+    }
+
+    #[test]
+    fn distinguishes_a_missing_channel_from_a_failed_probe() {
+        for model in [
+            IntelServerCpuModel::HaswellXeon,
+            IntelServerCpuModel::BroadwellXeon,
+        ] {
+            let spec = HsxUncoreSpec::from_model(model).unwrap();
+            let error = present_channels(spec, test_bus(), |_, _| Ok(None)).unwrap_err();
+            assert!(
+                error.contains("package 1") && error.contains("0001:7f"),
+                "{error}"
+            );
+            for failure in ["permission denied", "I/O failure", "wrong device ID"] {
+                let error = present_channels(spec, test_bus(), |channel, bus| {
+                    if channel == spec.imc_channels[7] {
+                        Err(failure.to_string())
+                    } else {
+                        Ok(Some(channel.location(bus)))
+                    }
+                })
+                .unwrap_err();
+                assert!(
+                    error.contains("0001:7f:18.1")
+                        && error.contains("package 1")
+                        && error.contains(failure),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn numbers_channels_by_their_index_in_the_channel_table() {
         // D21:F0, the third channel of the table, is absent.
-        let present =
-            hsx::present_units(&metal::arch::hsx::pci::BROADWELL_IMC_CHANNELS, |channel| {
-                (channel.device != 21 || channel.function != 0).then_some(metal::pci::PciLocation {
-                    bus: 0x7f,
-                    device: channel.device,
-                    function: channel.function,
-                    group: 0,
-                })
-            });
+        let spec = HsxUncoreSpec::from_model(IntelServerCpuModel::BroadwellXeon).unwrap();
+        let present = present_channels(spec, test_bus(), |channel, bus| {
+            Ok((channel.device != 21 || channel.function != 0).then_some(channel.location(bus)))
+        })
+        .unwrap();
         assert_eq!(
             present
                 .iter()

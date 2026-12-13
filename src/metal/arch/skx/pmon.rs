@@ -3,12 +3,34 @@ const COUNTER_OVERFLOW_ENABLE_BIT: u32 = 1 << 20;
 const COUNTER_RESET_BIT: u32 = 1 << 17;
 const FIXED_COUNTER_ENABLE_BIT: u32 = 1 << 22;
 const FIXED_COUNTER_RESET_BIT: u32 = 1 << 19;
-const IIO_CHANNEL_MASK_SHIFT: u32 = 36;
+pub(crate) const IIO_CHANNEL_MASK_SHIFT: u32 = 36;
 const IIO_FUNCTION_CLASS_MASK_SHIFT: u32 = 44;
 const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
 const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
 const UNIT_FREEZE_BIT: u32 = 1 << 8;
-const UNIT_RESERVED_BITS: u32 = 0b11 << 16;
+
+/// The upper bits required by a box must survive both freeze and unfreeze.
+#[derive(Clone, Copy)]
+pub(crate) struct UnitControl {
+    pub freeze: u32,
+    pub freeze_and_reset: u32,
+    pub unfreeze: u32,
+}
+
+impl UnitControl {
+    const fn new(unfreeze: u32) -> Self {
+        let freeze = unfreeze | UNIT_FREEZE_BIT;
+        Self {
+            freeze,
+            freeze_and_reset: freeze | UNIT_CONTROL_RESET_BIT | UNIT_COUNTER_RESET_BIT,
+            unfreeze,
+        }
+    }
+}
+
+pub(crate) const PLAIN_UNIT: UnitControl = UnitControl::new(0);
+pub(crate) const FREEZE_ENABLE_UNIT: UnitControl = UnitControl::new(1 << 16);
+const RESERVED_BITS_UNIT: UnitControl = UnitControl::new(0b11 << 16);
 
 /// Added to a counter control value to reset the counter as it is programmed.
 pub const COUNTER_RESET: u32 = COUNTER_RESET_BIT;
@@ -21,10 +43,9 @@ pub const FIXED_COUNTER_ENABLE: u32 = FIXED_COUNTER_ENABLE_BIT;
 /// Added to the fixed counter's control value to reset it as it is programmed.
 pub const FIXED_COUNTER_RESET: u32 = FIXED_COUNTER_RESET_BIT;
 pub const FIXED_COUNTER_RESET_AND_ENABLE: u32 = FIXED_COUNTER_RESET_BIT | FIXED_COUNTER_ENABLE_BIT;
-pub const UNIT_FREEZE: u32 = UNIT_FREEZE_BIT | UNIT_RESERVED_BITS;
-pub const UNIT_FREEZE_AND_RESET: u32 =
-    UNIT_CONTROL_RESET_BIT | UNIT_COUNTER_RESET_BIT | UNIT_FREEZE_BIT | UNIT_RESERVED_BITS;
-pub const UNIT_UNFREEZE: u32 = UNIT_RESERVED_BITS;
+pub const UNIT_FREEZE: u32 = RESERVED_BITS_UNIT.freeze;
+pub const UNIT_FREEZE_AND_RESET: u32 = RESERVED_BITS_UNIT.freeze_and_reset;
+pub const UNIT_UNFREEZE: u32 = RESERVED_BITS_UNIT.unfreeze;
 
 pub fn counter_control(event: u8, umask: u8, overflow_enabled: bool) -> u32 {
     counter_control_without_reset(event, umask, overflow_enabled) | COUNTER_RESET_BIT

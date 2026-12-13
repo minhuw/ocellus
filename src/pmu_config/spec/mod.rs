@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::arch::IntelServerCpuModel;
+use crate::metal::arch::skx::pmon;
 use crate::pmu_config::types::{
     Aggregate, BoxType, ChaFilters, CounterSlot, Grouping, PmuTopology, ProgrammedBoxType,
     ProgrammedCounter, ProgrammedGroup, TemporalStart,
@@ -336,6 +337,18 @@ struct Encoding {
     umask: u8,
     ch_mask: u8,
     fc_mask: u8,
+}
+
+impl Encoding {
+    /// SNB through BDX general controls leave reset and overflow clear.
+    /// Only CBo events can opt in to TID filtering at bit 19 (Intel 327043
+    /// Table 2-10, 329468 Table 2-14 and 334291 Table 2-16). HA, IMC and
+    /// IRP use the same event, umask and enable fields.
+    fn snb_hsx_control(&self, tid_en: bool) -> u64 {
+        u64::from(pmon::counter_control_without_reset(
+            self.event, self.umask, false,
+        )) | (u64::from(tid_en) << 19)
+    }
 }
 
 pub fn validate(
@@ -1661,11 +1674,72 @@ mod tests {
     }
 
     #[test]
+    fn preserves_valid_cha_threshold_programming() {
+        let aliases = json!([
+            {"alias": "tor_occupancy", "source": "io", "result": "miss", "thresh": 20, "edge_det": true},
+            {"alias": "clockticks", "thresh": 1},
+            {"alias": "tor_inserts", "source": "io", "result": "all", "thresh": 1}
+        ]);
+        let raw = json!([
+            {"event": "0x36", "umask": "0x24", "thresh": "0x14", "edge_det": true},
+            {"event": 0, "thresh": 1},
+            {"event": "0x35", "umask": "0x34", "thresh": 1}
+        ]);
+        for events in [aliases, raw] {
+            let configs = configs(pmu("cha", json!({"events": events}))).unwrap();
+            assert_eq!(configs[0].config_id, 2_735_002_708_275_258);
+            assert_eq!(
+                controls(&configs[0].program.groups[0]),
+                [
+                    (CounterSlot::General(0), 0x1454_2436),
+                    (CounterSlot::General(1), 0x0150_0000),
+                    (CounterSlot::General(2), 0x0150_3435),
+                ]
+            );
+        }
+
+        // Other raw events on counter 0 need not be limited to one per cycle.
+        let programs = validate_json(pmu(
+            "cha",
+            json!({"events": [{"event": "0x11", "thresh": 2}]}),
+        ))
+        .unwrap();
+        assert_eq!(
+            controls(&programs[0].groups[0]),
+            [(CounterSlot::General(0), 0x0250_0011)]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_thresholds() {
         let tor = json!({"alias": "tor_occupancy", "source": "io", "result": "miss"});
         let mirror = json!({"alias": "counter0_occupancy", "thresh": 2});
         let cha = |events: Value| pmu("cha", json!({"events": events}));
         let cases = [
+            (
+                cha(json!([{"alias": "clockticks", "thresh": 2}])),
+                "pmus.cha.groups[0].events[0].thresh: CLOCKTICKS (event 0x00) can increment by at most 1 per cycle, got 2",
+            ),
+            (
+                cha(json!([{"event": "0x00", "thresh": "0x02"}])),
+                "pmus.cha.groups[0].events[0].thresh: CLOCKTICKS (event 0x00) can increment by at most 1 per cycle, got 2",
+            ),
+            (
+                cha(json!([
+                    null, {"alias": "tor_inserts", "source": "io", "result": "all", "thresh": 2}
+                ])),
+                "pmus.cha.groups[0].events[1].thresh: event 0x35 on counter 1 can increment by at most 1 per cycle, got 2",
+            ),
+            (
+                cha(json!([
+                    null, null, {"event": "0x35", "umask": "0x34", "thresh": 20, "edge_det": true}
+                ])),
+                "pmus.cha.groups[0].events[2].thresh: event 0x35 on counter 2 can increment by at most 1 per cycle, got 20",
+            ),
+            (
+                cha(json!([null, null, null, {"alias": "clockticks", "thresh": 2}])),
+                "pmus.cha.groups[0].events[3].thresh: CLOCKTICKS (event 0x00) can increment by at most 1 per cycle, got 2",
+            ),
             (
                 cha(json!([mirror])),
                 "pmus.cha.groups[0].events[0]: COUNTER0_OCCUPANCY (event 0x1f) mirrors counter 0, so it counts only on counters 1-3",

@@ -20,6 +20,7 @@ use crate::pmu_config::types::{BoxType, ChaFilters, CounterSlot, EventLabels, Pr
 /// increment by 1 per cycle" (Skylake-SP uncore guide 2.2.5), so no larger
 /// threshold can be met.
 const CHA_THRESH_MAX: u8 = 20;
+const CHA_CLOCKTICKS_EVENT: u8 = 0x00;
 /// UNC_CHA_COUNTER0_OCCUPANCY: counter 0's increment, on counters 1-3, so they
 /// can threshold counter 0's occupancy event (guide 2.2.5.1).
 const COUNTER0_OCCUPANCY_EVENT: u8 = 0x1f;
@@ -127,7 +128,7 @@ const SF_EVICTION_STATES: Param = Param {
 
 const CHA_ALIASES: &[Alias] = &[
     // UNC_CHA_CLOCKTICKS
-    Alias::new("clockticks", 0x00, 0x00, &[]),
+    Alias::new("clockticks", CHA_CLOCKTICKS_EVENT, 0x00, &[]),
     Alias::new(
         "tor_inserts",
         0x35,
@@ -352,7 +353,7 @@ pub(super) fn program_group(
             }
             tid_used = true;
         }
-        let threshold = threshold(event, &event_path)?;
+        let threshold = threshold(event, encoding.event, slot, &event_path)?;
         if encoding.event == COUNTER0_OCCUPANCY_EVENT && box_type == BoxType::Cha {
             if slot == 0 {
                 return Err(format!(
@@ -671,11 +672,22 @@ impl Threshold {
     }
 }
 
-fn threshold(event: &EventRequest, path: &str) -> Result<Threshold, String> {
+fn threshold(event: &EventRequest, code: u8, slot: usize, path: &str) -> Result<Threshold, String> {
     let thresh = match &event.thresh {
         Some(thresh) => register_field(thresh, CHA_THRESH_MAX, &format!("{path}.thresh"))?,
         None => 0,
     };
+    if thresh > 1 && code == CHA_CLOCKTICKS_EVENT {
+        return Err(format!(
+            "{path}.thresh: CLOCKTICKS (event 0x00) can increment by at most 1 per cycle, got {thresh}"
+        ));
+    }
+    // Only 0x1f compares counter 0's increment on counters 1-3 (guide 2.2.5.1).
+    if thresh > 1 && slot != 0 && code != COUNTER0_OCCUPANCY_EVENT {
+        return Err(format!(
+            "{path}.thresh: event {code:#04x} on counter {slot} can increment by at most 1 per cycle, got {thresh}"
+        ));
+    }
     // "edge_det is in series following thresh ... the thresh field must be set
     // to a non-0 value" (guide Table 1-6).
     if event.edge_det && thresh == 0 {

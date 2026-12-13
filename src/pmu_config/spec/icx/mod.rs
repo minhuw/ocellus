@@ -7,6 +7,8 @@
 mod counters;
 
 use crate::metal::arch::skx::pmon;
+use crate::metrics::cha::{ChaRequestSource as TorSource, ChaTransactionResult, tor};
+use crate::metrics::uncore::spr_pmon;
 use crate::pmu_config::spec::{
     Alias, BoxSpec, Encoding, EventRequest, GroupProgram, GroupRequest, Param, Token,
     check_counter, check_event_count, event_encoding, join, raw_encoding, register_field,
@@ -14,10 +16,7 @@ use crate::pmu_config::spec::{
 use crate::pmu_config::types::{BoxType, CounterSlot, EventLabels, ProgrammedCounter};
 
 const IIO_CH_MASK_MAX: u64 = 0xfff;
-const IIO_CH_MASK_SHIFT: u32 = 36;
 const IIO_FC_MASK_MAX: u8 = 0x07;
-const IIO_FC_MASK_SHIFT: u32 = 48;
-const UMASK_EXT_SHIFT: u32 = 32;
 
 /// How a model lays out its counter controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,13 +132,11 @@ const fn spr(name: &'static str) -> Model {
     }
 }
 
-/// A CHA event by name. Its umask and umask_ext are `umask` and `umask_ext`
-/// or'd with the bits of each parameter's value.
+/// A CHA event by name. Parameters add mask bits to the base umask.
 struct ChaAlias {
     name: &'static str,
     event: u8,
     umask: u8,
-    umask_ext: u32,
     params: &'static [ChaParam],
     /// Whether the alias takes an `opcode` (the TOR events).
     tor: bool,
@@ -151,7 +148,6 @@ impl ChaAlias {
             name,
             event,
             umask,
-            umask_ext: 0,
             params,
             tor: false,
         }
@@ -159,7 +155,6 @@ impl ChaAlias {
 
     const fn tor(name: &'static str, event: u8) -> Self {
         Self {
-            umask_ext: TOR_UMASK_EXT,
             tor: true,
             ..Self::new(name, event, 0x00, &[TOR_SOURCES, TOR_RESULTS])
         }
@@ -171,14 +166,6 @@ impl ChaAlias {
 struct ChaParam {
     field: &'static str,
     values: &'static [(&'static str, u8, u32)],
-}
-
-/// The requests a TOR opcode comes from: IA requests enter the IRQ, IO
-/// requests the PRQ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TorSource {
-    Ia,
-    Io,
 }
 
 /// A TOR opcode by name.
@@ -210,33 +197,29 @@ impl Opcode {
 // `counters`): aliases cover only events of the public files, never ones
 // that only the experimental files list. The comments name the events.
 
-/// The umask_ext bits all public UNC_CHA_TOR_INSERTS.* and
-/// UNC_CHA_TOR_OCCUPANCY.* events set that select no subset: DDR, PMM, bit 4,
-/// MMCFG, MMIO, local and remote targets (bits 2-8) and near and not near
-/// memory (bits 22-23). The experimental single-bit events name them
-/// (UNC_CHA_TOR_INSERTS.DDR = 0x4, .PMM = 0x8, .MMCFG = 0x20, .MMIO = 0x40,
-/// .LOCAL_TGT = 0x80, .REMOTE_TGT = 0x100, .NEARMEM = 0x400000,
-/// .NOT_NEARMEM = 0x800000).
-const TOR_UMASK_EXT: u32 = 0x00c0_01fc;
-/// UNC_CHA_TOR_INSERTS.MATCH_OPC: match the opcode in bits 11-21.
-const TOR_MATCH_OPCODE: u32 = 1 << 9;
-/// UNC_CHA_TOR_INSERTS.PREMORPH_OPC: match the opcode before morphing. Every
-/// public IA opcode event sets it and no IO one does.
-const TOR_PREMORPH_OPCODE: u32 = 1 << 10;
-const TOR_OPCODE_SHIFT: u32 = 11;
-const TOR_OPCODE_MAX: u64 = 0x7ff;
-
 /// UNC_CHA_TOR_*.IA* and .IO*: IRQ (0x01) for IA, PRQ (0x04) for IO; all
 /// counts both.
 const TOR_SOURCES: ChaParam = ChaParam {
     field: "source",
-    values: &[("ia", 0x01, 0), ("io", 0x04, 0), ("all", 0x05, 0)],
+    values: &[
+        ("ia", TorSource::Ia.tor_umask(), 0),
+        ("io", TorSource::Io.tor_umask(), 0),
+        (
+            "all",
+            TorSource::Ia.tor_umask() | TorSource::Io.tor_umask(),
+            0,
+        ),
+    ],
 };
 /// UNC_CHA_TOR_*.IA_HIT*, .IA_MISS*, .IO_HIT* and .IO_MISS*: umask_ext bit 0
 /// for hits, bit 1 for misses.
 const TOR_RESULTS: ChaParam = ChaParam {
     field: "result",
-    values: &[("all", 0, 0x03), ("hit", 0, 0x01), ("miss", 0, 0x02)],
+    values: &[
+        ("all", 0, tor::ALL_RESULTS),
+        ("hit", 0, tor::result_mask(ChaTransactionResult::Hit)),
+        ("miss", 0, tor::result_mask(ChaTransactionResult::Miss)),
+    ],
 };
 /// UNC_CHA_REQUESTS.*
 const REQUEST_OPS: ChaParam = ChaParam {
@@ -681,7 +664,7 @@ fn cha_alias_encoding(
     }
 
     let mut umask = alias.umask;
-    let mut umask_ext = alias.umask_ext;
+    let mut umask_ext = 0;
     for (field, value) in event.params() {
         let param = alias.params.iter().find(|param| param.field == field);
         match (param, value) {
@@ -709,7 +692,7 @@ fn cha_alias_encoding(
             }
         }
     }
-    if let Some(token) = &event.opcode {
+    let opcode = if let Some(token) = &event.opcode {
         if !alias.tor {
             return Err(format!("{path}.opcode: {name} takes no opcode"));
         }
@@ -723,10 +706,12 @@ fn cha_alias_encoding(
             }
         };
         let opcode = opcode(model, source, token, &format!("{path}.opcode"))?;
-        umask_ext |= TOR_MATCH_OPCODE | (u32::from(opcode) << TOR_OPCODE_SHIFT);
-        if source == TorSource::Ia {
-            umask_ext |= TOR_PREMORPH_OPCODE;
-        }
+        Some((source, opcode))
+    } else {
+        None
+    };
+    if alias.tor {
+        umask_ext = tor::umask_ext(umask_ext, opcode);
     }
 
     Ok(IcxEncoding {
@@ -754,7 +739,7 @@ fn opcode(model: &Model, source: TorSource, token: &Token, path: &str) -> Result
         )
     };
     match token {
-        Token::Integer(value) if *value <= TOR_OPCODE_MAX => Ok(*value as u16),
+        Token::Integer(value) if *value <= u64::from(tor::OPCODE_MAX) => Ok(*value as u16),
         Token::Integer(value) => Err(format!("{path}: opcodes are 11 bits, got {value:#x}")),
         Token::Name(name) => model
             .opcodes
@@ -774,20 +759,14 @@ fn opcode(model: &Model, source: TorSource, token: &Token, path: &str) -> Result
 fn control(model: &Model, box_type: BoxType, encoding: &IcxEncoding) -> u64 {
     let base = &encoding.base;
     let select = match model.layout {
-        Layout::Icx => u64::from(pmon::counter_control_without_reset(
-            base.event, base.umask, true,
-        )),
-        Layout::Spr => u64::from(base.event) | (u64::from(base.umask) << 8),
+        Layout::Icx => pmon::counter_control_without_reset(base.event, base.umask, true),
+        Layout::Spr => spr_pmon::counter_control(base.event, base.umask),
     };
 
     match box_type {
-        BoxType::Cha => select | (u64::from(encoding.umask_ext) << UMASK_EXT_SHIFT),
-        BoxType::Iio => {
-            select
-                | (u64::from(encoding.ch_mask) << IIO_CH_MASK_SHIFT)
-                | (u64::from(base.fc_mask) << IIO_FC_MASK_SHIFT)
-        }
-        _ => select,
+        BoxType::Cha => spr_pmon::cha_counter_control(select, encoding.umask_ext),
+        BoxType::Iio => spr_pmon::iio_counter_control(select, encoding.ch_mask, base.fc_mask),
+        _ => u64::from(select),
     }
 }
 
@@ -932,10 +911,19 @@ mod tests {
                     model.name,
                     alias.name
                 );
-                assert!(alias.umask_ext <= model.umask_ext_max, "{}", alias.name);
+                for param in alias.params {
+                    for &(_, _, bits) in param.values {
+                        let mask = if alias.tor {
+                            tor::umask_ext(bits, None)
+                        } else {
+                            bits
+                        };
+                        assert!(mask <= model.umask_ext_max, "{}", alias.name);
+                    }
+                }
             }
             for (index, opcode) in model.opcodes.iter().enumerate() {
-                assert!(u64::from(opcode.value) <= TOR_OPCODE_MAX, "{}", opcode.name);
+                assert!(opcode.value <= tor::OPCODE_MAX, "{}", opcode.name);
                 assert!(
                     model.opcodes[..index]
                         .iter()
@@ -1131,6 +1119,30 @@ mod tests {
         );
         assert_eq!(labels["alias"], "raw");
         assert_eq!(labels["umask_ext"], "0x0");
+    }
+
+    #[test]
+    fn all_eleven_bit_tor_opcodes_match_the_control_layout() {
+        // Fixed control bits for opcode zero, independent of the encoder.
+        for (source, result, base) in [
+            ("ia", "hit", 0x00c0_07fd_0000_0135_u64),
+            ("ia", "miss", 0x00c0_07fe_0000_0135),
+            ("io", "hit", 0x00c0_03fd_0000_0435),
+            ("io", "miss", 0x00c0_03fe_0000_0435),
+        ] {
+            for opcode in 0..=0x7ff_u64 {
+                let event = json!({"alias": "tor_inserts", "source": source, "result": result, "opcode": opcode});
+                let expected = base | (opcode << 43);
+                for (model, enable) in [
+                    (IntelServerCpuModel::IceLakeXeon, 0x0050_0000),
+                    (IntelServerCpuModel::SapphireRapids, 0),
+                    (IntelServerCpuModel::EmeraldRapids, 0),
+                ] {
+                    let (control, _) = cha_counter(model, 0, event.clone());
+                    assert_eq!(control, expected | enable, "{model:?} {event}");
+                }
+            }
+        }
     }
 
     #[test]

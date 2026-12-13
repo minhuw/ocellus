@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::arch::Architecture;
@@ -19,13 +18,69 @@ use crate::metrics::rdt::{RdtCollector, RdtTask};
 use crate::metrics::tsc::{TscCollector, TscTask};
 use crate::metrics::{
     CollectorMetadata, ConfigurableCollector, EventProfile, InfoMetadata, MetricEvent,
-    MetricsState, SampledUpdate, SamplerUpdate,
+    MetricUpdate, MetricsState, SampleMetadata, SampleWindow, SampledUpdate,
 };
 use crate::pmu_config::types::BoxType;
 use crate::runtime::pmu_control::PmuControl;
 
 const EVENT_CHANNEL_CAPACITY: usize = 64;
-const UPDATE_CHANNEL_CAPACITY: usize = 64;
+
+/// Bounded by the number of collectors. Sequences survive a reset, and a
+/// config change stays observable even after its first sample has arrived.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SamplerSnapshot {
+    pub samples: BTreeMap<&'static str, SampledUpdate>,
+    pub stopped: BTreeSet<&'static str>,
+    pub config_changes: BTreeMap<BoxType, u64>,
+    pub sequences: BTreeMap<&'static str, u64>,
+}
+
+impl SamplerSnapshot {
+    fn record(
+        &mut self,
+        update: MetricUpdate,
+        window: SampleWindow,
+        interval: Duration,
+        restarted: bool,
+    ) {
+        let collector = update.collector();
+        let sequence = self.sequences.entry(collector).or_default();
+        *sequence += 1;
+        let first = restarted || !self.samples.contains_key(collector);
+        self.samples.insert(
+            collector,
+            SampledUpdate {
+                metadata: SampleMetadata::new(*sequence, window, first, interval),
+                update: update.into(),
+            },
+        );
+    }
+
+    /// Materialize the legacy JSON fields after releasing the watch lock.
+    pub fn state(&self) -> MetricsState {
+        let mut state = MetricsState::default();
+        for sample in self.samples.values() {
+            state.apply((*sample.update).clone());
+        }
+        state
+    }
+}
+
+#[cfg(test)]
+impl From<MetricsState> for SamplerSnapshot {
+    fn from(state: MetricsState) -> Self {
+        let mut snapshot = Self::default();
+        let interval = Duration::from_secs(1);
+        let window = SampleWindow {
+            start: std::time::UNIX_EPOCH,
+            end: std::time::UNIX_EPOCH + interval,
+        };
+        for update in state.into_updates() {
+            snapshot.record(update, window, interval, false);
+        }
+        snapshot
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SamplerMetadata {
@@ -37,8 +92,7 @@ pub struct SamplerMetadata {
 pub struct SamplerReader {
     control: PmuControl,
     metadata: SamplerMetadata,
-    latest: Arc<RwLock<MetricsState>>,
-    updates: broadcast::Sender<SamplerUpdate>,
+    latest: watch::Receiver<SamplerSnapshot>,
 }
 
 impl SamplerReader {
@@ -47,28 +101,26 @@ impl SamplerReader {
         self.control.clone()
     }
 
-    pub async fn latest_state(&self) -> MetricsState {
-        self.latest.read().await.clone()
+    pub(super) fn latest_snapshot(&self) -> SamplerSnapshot {
+        self.latest.borrow().clone()
     }
 
     pub fn metadata(&self) -> SamplerMetadata {
         self.metadata.clone()
     }
 
-    pub fn subscribe_updates(&self) -> broadcast::Receiver<SamplerUpdate> {
-        self.updates.subscribe()
+    pub(super) fn subscribe_updates(&self) -> watch::Receiver<SamplerSnapshot> {
+        self.latest.clone()
     }
 
     #[cfg(test)]
     pub fn new_for_test(metadata: SamplerMetadata, latest_state: MetricsState) -> Self {
-        let (updates, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
-
-        Self::from_parts(
-            PmuControl::new(crate::arch::IntelServerCpuModel::SkylakeXeon),
+        let (_, latest) = watch::channel(latest_state.into());
+        Self {
+            control: PmuControl::new(crate::arch::IntelServerCpuModel::SkylakeXeon),
             metadata,
-            Arc::new(RwLock::new(latest_state)),
-            updates,
-        )
+            latest,
+        }
     }
 
     /// A sampler of one fake collector of `box_type`.
@@ -78,9 +130,7 @@ impl SamplerReader {
         box_type: BoxType,
         collector: crate::metrics::testing::FakeCollector,
     ) -> Self {
-        let latest = Arc::new(RwLock::new(MetricsState::default()));
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-        let (update_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
         let mut control = PmuControl::new(crate::arch::IntelServerCpuModel::SkylakeXeon);
         let requests = control.register(box_type, collector.config_units());
         tokio::spawn(crate::metrics::run_configurable_collector(
@@ -89,32 +139,28 @@ impl SamplerReader {
             requests,
             event_tx,
         ));
-        tokio::spawn(aggregate_events(
-            event_rx,
-            latest.clone(),
-            update_tx.clone(),
-        ));
-
-        Self::from_parts(control, metadata, latest, update_tx)
+        Sampler::start(control, metadata, event_rx).reader()
     }
 
     #[cfg(test)]
-    pub fn send_update_for_test(&self, update: SamplerUpdate) {
-        let _ = self.updates.send(update);
+    pub(super) fn with_events() -> (Self, mpsc::Sender<MetricEvent>) {
+        let control = PmuControl::new(crate::arch::IntelServerCpuModel::SkylakeXeon);
+        let metadata = SamplerMetadata {
+            info: crate::metrics::testing::info_metadata(),
+            measure_interval: Duration::from_secs(1),
+        };
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        (Sampler::start(control, metadata, rx).reader(), tx)
     }
 
-    fn from_parts(
-        control: PmuControl,
-        metadata: SamplerMetadata,
-        latest: Arc<RwLock<MetricsState>>,
-        updates: broadcast::Sender<SamplerUpdate>,
-    ) -> Self {
-        Self {
-            control,
-            metadata,
-            latest,
-            updates,
-        }
+    /// Send one event to a sampler with no other producers and wait for it
+    /// to be aggregated, independent of any exporter.
+    #[cfg(test)]
+    pub(super) async fn publish(&self, events: &mpsc::Sender<MetricEvent>, event: MetricEvent) {
+        let mut latest = self.subscribe_updates();
+        latest.mark_unchanged();
+        events.send(event).await.unwrap();
+        latest.changed().await.unwrap();
     }
 }
 
@@ -125,6 +171,23 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    fn start(
+        control: PmuControl,
+        metadata: SamplerMetadata,
+        events: mpsc::Receiver<MetricEvent>,
+    ) -> Self {
+        let (updates, latest) = watch::channel(SamplerSnapshot::default());
+        let task = tokio::spawn(aggregate_events(events, updates, metadata.measure_interval));
+        Self {
+            reader: SamplerReader {
+                control,
+                metadata,
+                latest,
+            },
+            task,
+        }
+    }
+
     pub fn reader(&self) -> SamplerReader {
         self.reader.clone()
     }
@@ -148,9 +211,7 @@ pub struct SamplerConfig {
 pub fn spawn(config: SamplerConfig, architecture: Architecture) -> Sampler {
     let measure_interval = config.measure_interval;
     let metadata = sampler_metadata(config, &architecture);
-    let latest = Arc::new(RwLock::new(MetricsState::default()));
     let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-    let (update_tx, _) = broadcast::channel(UPDATE_CHANNEL_CAPACITY);
     let mut control = PmuControl::new(architecture.intel_server_model());
 
     spawn_cha_collector(&architecture, config, &event_tx, &mut control);
@@ -168,16 +229,7 @@ pub fn spawn(config: SamplerConfig, architecture: Architecture) -> Sampler {
         event_tx,
     );
 
-    let task = tokio::spawn(aggregate_events(
-        event_rx,
-        latest.clone(),
-        update_tx.clone(),
-    ));
-
-    Sampler {
-        reader: SamplerReader::from_parts(control, metadata, latest, update_tx),
-        task,
-    }
+    Sampler::start(control, metadata, event_rx)
 }
 
 fn sampler_metadata(config: SamplerConfig, architecture: &Architecture) -> SamplerMetadata {
@@ -458,12 +510,9 @@ fn spawn_isolated_collector(
 
 async fn aggregate_events(
     mut events: mpsc::Receiver<MetricEvent>,
-    latest: Arc<RwLock<MetricsState>>,
-    updates: broadcast::Sender<SamplerUpdate>,
+    updates: watch::Sender<SamplerSnapshot>,
+    interval: Duration,
 ) -> Result<(), String> {
-    let mut state = MetricsState::default();
-    let mut sequences = BTreeMap::<&'static str, u64>::new();
-
     while let Some(event) = events.recv().await {
         match event {
             MetricEvent::Failure(error) => return Err(error),
@@ -471,27 +520,20 @@ async fn aggregate_events(
                 eprintln!(
                     "ocellus: {collector} collector stopped: {error}; the other collectors continue"
                 );
-                state.clear(collector);
-                *latest.write().await = state.clone();
-                let _ = updates.send(SamplerUpdate::Stopped(collector));
+                updates.send_modify(|latest| {
+                    latest.samples.remove(collector);
+                    latest.stopped.insert(collector);
+                });
             }
-            MetricEvent::ConfigChanged(box_type) => {
-                state.config_changed(box_type);
-                *latest.write().await = state.clone();
-                let _ = updates.send(SamplerUpdate::ConfigChanged(box_type));
-            }
+            MetricEvent::ConfigChanged(box_type) => updates.send_modify(|latest| {
+                latest.samples.remove(box_type.label());
+                *latest.config_changes.entry(box_type).or_default() += 1;
+            }),
             MetricEvent::Update(update, window) => {
-                let update = *update;
-                let sequence = sequences.entry(update.collector()).or_default();
-                *sequence += 1;
-                let sequence = *sequence;
-                state.apply(update.clone());
-                *latest.write().await = state.clone();
-                let _ = updates.send(SamplerUpdate::Sample(SampledUpdate {
-                    update,
-                    sequence,
-                    window,
-                }));
+                updates.send_modify(|latest| latest.record(*update, window, interval, false));
+            }
+            MetricEvent::RestartedUpdate(update, window) => {
+                updates.send_modify(|latest| latest.record(*update, window, interval, true));
             }
         }
     }
@@ -504,7 +546,6 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::metrics::MetricUpdate;
 
     fn tsc_event() -> MetricEvent {
         MetricEvent::update(
@@ -530,23 +571,20 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         let received = runtime.block_on(async {
-            let (event_tx, event_rx) = mpsc::channel(8);
-            let (update_tx, mut update_rx) = broadcast::channel(8);
-            let latest = Arc::new(RwLock::new(MetricsState::default()));
-            tokio::spawn(aggregate_events(event_rx, latest.clone(), update_tx));
-
-            for event in [tsc_event(), rdt_event(), tsc_event()] {
-                event_tx.send(event).await.unwrap();
-            }
+            let (sampler, events) = SamplerReader::with_events();
             let mut received = Vec::new();
-            for _ in 0..3 {
-                let SamplerUpdate::Sample(update) = update_rx.recv().await.unwrap() else {
+            for event in [tsc_event(), rdt_event(), tsc_event()] {
+                let MetricEvent::Update(update, window) = &event else {
                     panic!("expected a sample");
                 };
-                assert!(update.window.start <= update.window.end);
-                received.push((update.update.collector(), update.sequence));
+                let (collector, window) = (update.collector(), *window);
+                sampler.publish(&events, event).await;
+                let sample = sampler.latest_snapshot().samples[collector].metadata;
+                assert!(sample.window.start <= sample.window.end);
+                assert_eq!(window, sample.window);
+                received.push((collector, sample.sequence));
             }
-            assert!(latest.read().await.tsc.is_some());
+            assert!(sampler.latest_snapshot().state().tsc.is_some());
             received
         });
 
@@ -558,37 +596,30 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         runtime.block_on(async {
-            let (event_tx, event_rx) = mpsc::channel(8);
-            let (update_tx, mut update_rx) = broadcast::channel(8);
-            let latest = Arc::new(RwLock::new(MetricsState::default()));
-            let aggregate = tokio::spawn(aggregate_events(event_rx, latest.clone(), update_tx));
-
-            event_tx.send(rdt_event()).await.unwrap();
-            event_tx
-                .send(MetricEvent::Stopped {
-                    collector: "rdt",
-                    error: "monitor group disappeared".to_string(),
-                })
-                .await
-                .unwrap();
-            event_tx.send(tsc_event()).await.unwrap();
-
-            assert!(matches!(
-                update_rx.recv().await.unwrap(),
-                SamplerUpdate::Sample(SampledUpdate { sequence: 1, .. })
-            ));
-            assert!(matches!(
-                update_rx.recv().await.unwrap(),
-                SamplerUpdate::Stopped("rdt")
-            ));
-            let SamplerUpdate::Sample(update) = update_rx.recv().await.unwrap() else {
-                panic!("expected a sample");
-            };
-            assert_eq!(update.update.collector(), "tsc");
-            assert!(!aggregate.is_finished());
-            let state = latest.read().await;
-            assert!(state.rdt.is_none());
-            assert!(state.tsc.is_some());
+            let (sampler, events) = SamplerReader::with_events();
+            sampler.publish(&events, rdt_event()).await;
+            assert_eq!(
+                sampler.latest_snapshot().samples["rdt"].metadata.sequence,
+                1
+            );
+            sampler
+                .publish(
+                    &events,
+                    MetricEvent::Stopped {
+                        collector: "rdt",
+                        error: "monitor group disappeared".to_string(),
+                    },
+                )
+                .await;
+            assert!(sampler.latest_snapshot().stopped.contains("rdt"));
+            sampler.publish(&events, tsc_event()).await;
+            let latest = sampler.latest_snapshot();
+            assert!(!events.is_closed());
+            assert!(latest.state().rdt.is_none());
+            assert!(!latest.samples.contains_key("rdt"));
+            assert!(latest.stopped.contains("rdt"));
+            assert!(latest.state().tsc.is_some());
+            assert_eq!(latest.samples["tsc"].metadata.sequence, 1);
         });
     }
 
@@ -597,48 +628,68 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
 
         runtime.block_on(async {
-            let (event_tx, event_rx) = mpsc::channel(8);
-            let (update_tx, mut update_rx) = broadcast::channel(8);
-            let latest = Arc::new(RwLock::new(MetricsState::default()));
-            tokio::spawn(aggregate_events(event_rx, latest.clone(), update_tx));
+            let (sampler, events) = SamplerReader::with_events();
             let counts = crate::metrics::testing::uncore_counts(
                 crate::metrics::testing::pmu_config(BoxType::Irp, 7, 1_000),
                 42,
             );
 
-            event_tx.send(tsc_event()).await.unwrap();
-            event_tx
-                .send(MetricEvent::ConfigChanged(BoxType::Irp))
-                .await
-                .unwrap();
-            event_tx
-                .send(MetricEvent::update(
-                    MetricUpdate::Uncore(Box::new(counts.clone())),
-                    SystemTime::now(),
-                ))
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                update_rx.recv().await.unwrap();
-            }
-            let SamplerUpdate::Sample(update) = update_rx.recv().await.unwrap() else {
-                panic!("expected a sample");
-            };
-            assert_eq!((update.update.collector(), update.sequence), ("irp", 1));
-            assert_eq!(latest.read().await.uncore[&BoxType::Irp], counts);
+            sampler.publish(&events, tsc_event()).await;
+            let change = MetricEvent::ConfigChanged(BoxType::Irp);
+            sampler.publish(&events, change.clone()).await;
+            let event = MetricEvent::update(
+                MetricUpdate::Uncore(Box::new(counts.clone())),
+                SystemTime::now(),
+            );
+            sampler.publish(&events, event).await;
+            let latest = sampler.latest_snapshot();
+            assert_eq!(latest.samples["irp"].metadata.sequence, 1);
+            assert_eq!(latest.state().uncore[&BoxType::Irp], counts);
 
-            event_tx
-                .send(MetricEvent::ConfigChanged(BoxType::Irp))
+            sampler.publish(&events, change).await;
+            let latest = sampler.latest_snapshot();
+            assert_eq!(latest.config_changes[&BoxType::Irp], 2);
+            assert!(latest.state().uncore.is_empty());
+            assert!(!latest.samples.contains_key("irp"));
+            assert!(latest.state().tsc.is_some());
+        });
+    }
+
+    #[tokio::test]
+    async fn local_sampling_does_not_wait_for_a_subscriber() {
+        let (events, receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let (updates, latest) = watch::channel(SamplerSnapshot::default());
+        let aggregate = tokio::spawn(aggregate_events(receiver, updates, Duration::from_secs(1)));
+        for sequence in 1..=200 {
+            events
+                .send(crate::metrics::testing::tsc_event(sequence))
                 .await
                 .unwrap();
-            assert!(matches!(
-                update_rx.recv().await.unwrap(),
-                SamplerUpdate::ConfigChanged(BoxType::Irp)
-            ));
-            let state = latest.read().await;
-            assert!(state.uncore.is_empty());
-            assert!(state.tsc.is_some());
-        });
+        }
+        drop(events);
+        assert_eq!(
+            aggregate.await.unwrap(),
+            Err("sampler event channel closed".into())
+        );
+        let final_state = latest.borrow();
+        assert_eq!(final_state.samples.len(), 1);
+        assert_eq!(final_state.samples["tsc"].metadata.sequence, 200);
+        assert_eq!(final_state.state().tsc.unwrap().frequency_hz, 200.0);
+    }
+
+    #[tokio::test]
+    async fn ordinary_collector_failures_still_terminate_the_sampler() {
+        let (events, receiver) = mpsc::channel(1);
+        let (updates, _) = watch::channel(SamplerSnapshot::default());
+        events
+            .send(MetricEvent::Failure("collector failed".into()))
+            .await
+            .unwrap();
+        drop(events);
+        assert_eq!(
+            aggregate_events(receiver, updates, Duration::from_secs(1)).await,
+            Err("collector failed".into())
+        );
     }
 
     #[test]

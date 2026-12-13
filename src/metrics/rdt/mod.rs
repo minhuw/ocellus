@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant, SystemTime};
@@ -15,12 +17,17 @@ use crate::metal::msr::Msr;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind, format_cpu_list, parse_cpu_list};
 use crate::metrics::common::topology_label;
 use crate::metrics::sample::until_next_boundary;
-use crate::metrics::{InfoMetadata, MetricEvent, MetricUpdate};
+use crate::metrics::{InfoMetadata, MetricEvent, MetricUpdate, SampleWindow};
 
-const IA32_QM_EVTSEL: u64 = 0xC8D;
-const IA32_QM_CTR: u64 = 0xC8E;
-const IA32_PQR_ASSOC: u64 = 0xC8F;
-const MSR_RMID_SNC_CONFIG: u64 = 0xCA0;
+mod direct;
+mod ownership;
+use direct::MsrRdtCollector;
+use ownership::{ResctrlLock, write_cpu_list};
+
+pub(super) const IA32_QM_EVTSEL: u64 = 0xC8D;
+pub(super) const IA32_QM_CTR: u64 = 0xC8E;
+pub(super) const IA32_PQR_ASSOC: u64 = 0xC8F;
+pub(super) const MSR_RMID_SNC_CONFIG: u64 = 0xCA0;
 const RMID_LOCALIZED_DISTRIBUTION_MODE_ENABLE: u64 = 1;
 
 const PROC_SELF_MOUNTINFO: &str = "/proc/self/mountinfo";
@@ -32,6 +39,7 @@ const RESCTRL_MBM_TOTAL: &str = "mbm_total_bytes";
 const RESCTRL_MBM_LOCAL: &str = "mbm_local_bytes";
 const RESCTRL_MON_GROUP_PREFIX: &str = "ocellus-";
 const RESCTRL_NUM_RMIDS: &str = "num_rmids";
+const RESCTRL_RECOVERY: &str = "inspect cpus_list and tasks with the resctrl owner; release only confirmed abandoned groups before retrying";
 
 const CPUID_RDT_MONITORING: u32 = 0x0F;
 const CPUID_RDT_L3_MONITORING_SUBLEAF: u32 = 1;
@@ -139,23 +147,10 @@ struct RdtDomainBuilder {
 #[derive(Clone, Debug)]
 struct RdtDomain {
     cpus: Vec<u32>,
-    original_pqr_assoc: Vec<RdtCpuAssociation>,
     physical_rmid: u32,
     rmid: u32,
     scope: RdtScope,
     snc_nodes_per_l3_cache: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RdtCpuAssociation {
-    cpu: u32,
-    value: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RdtSavedMsr {
-    cpu: u32,
-    value: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +173,7 @@ struct RdtCounters {
 #[derive(Clone, Debug)]
 struct RdtReading {
     at: Instant,
+    wall_time: SystemTime,
     scopes: Vec<RdtScopeReading>,
     unavailable_scopes: Vec<RdtScope>,
 }
@@ -283,6 +279,18 @@ impl RdtScopeMetrics {
             mbm_counter_mask,
             elapsed,
         );
+        Self::from_rates(
+            current,
+            total_memory_bandwidth_bytes_per_second,
+            local_memory_bandwidth_bytes_per_second,
+        )
+    }
+
+    fn from_rates(
+        current: &RdtScopeReading,
+        total_memory_bandwidth_bytes_per_second: Option<f64>,
+        local_memory_bandwidth_bytes_per_second: Option<f64>,
+    ) -> Self {
         let remote_memory_bandwidth_bytes_per_second = match (
             total_memory_bandwidth_bytes_per_second,
             local_memory_bandwidth_bytes_per_second,
@@ -336,81 +344,31 @@ impl RdtCollector {
             }
     }
 
+    fn window_start(&self) -> Option<SystemTime> {
+        match &self.backend {
+            RdtBackend::Msr(collector) => collector.window_start(),
+            RdtBackend::Resctrl(collector) => collector.previous.as_ref().map(|r| r.wall_time),
+        }
+    }
+
+    async fn poll_until(&mut self, boundary: Instant) -> Result<(), String> {
+        if let RdtBackend::Msr(collector) = &mut self.backend {
+            while let Some(next) = collector.next_poll_before(boundary) {
+                tokio::time::sleep_until(next.into()).await;
+                if Instant::now() >= boundary {
+                    break;
+                }
+                collector.poll(false)?;
+            }
+        }
+        tokio::time::sleep_until(boundary.into()).await;
+        Ok(())
+    }
+
     pub fn sample(&mut self) -> Result<Option<RdtMetrics>, String> {
         match &mut self.backend {
-            RdtBackend::Msr(collector) => collector.sample(),
+            RdtBackend::Msr(collector) => collector.poll(true),
             RdtBackend::Resctrl(collector) => collector.sample(),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct MsrRdtCollector {
-    capabilities: RdtCapabilities,
-    domains: Vec<RdtDomain>,
-    original_rmid_snc_configs: Vec<RdtSavedMsr>,
-    previous: Option<RdtReading>,
-    restore_msr_state: bool,
-}
-
-impl MsrRdtCollector {
-    fn new(capabilities: RdtCapabilities) -> Result<Self, String> {
-        ensure_resctrl_unmounted()?;
-        let mut domains = rdt_domains(capabilities.max_rmid)?;
-        let original_rmid_snc_configs = initialize_snc_rmid_sharing(&domains)?;
-
-        if let Err(error) = initialize_domains(&mut domains, capabilities.rmid_mask) {
-            restore_snc_configs_if_resctrl_unmounted(&original_rmid_snc_configs);
-            return Err(error);
-        }
-
-        Ok(Self {
-            capabilities,
-            domains,
-            original_rmid_snc_configs,
-            previous: None,
-            restore_msr_state: true,
-        })
-    }
-
-    fn read(&self) -> Result<RdtReading, String> {
-        let mut scopes = Vec::with_capacity(self.domains.len());
-        for domain in &self.domains {
-            scopes.push(read_domain(domain, self.capabilities)?);
-        }
-
-        Ok(RdtReading {
-            at: Instant::now(),
-            scopes,
-            unavailable_scopes: Vec::new(),
-        })
-    }
-
-    fn sample(&mut self) -> Result<Option<RdtMetrics>, String> {
-        if let Err(error) = ensure_resctrl_unmounted() {
-            self.restore_msr_state = false;
-            return Err(error);
-        }
-
-        let current = self.read()?;
-        let previous = match self.previous.replace(current.clone()) {
-            Some(previous) => previous,
-            None => return Ok(None),
-        };
-
-        Ok(Some(RdtMetrics::from_readings(
-            previous,
-            current,
-            self.capabilities.mbm_counter_mask,
-        )?))
-    }
-}
-
-impl Drop for MsrRdtCollector {
-    fn drop(&mut self) {
-        if self.restore_msr_state && !resctrl_is_mounted().unwrap_or(true) {
-            restore_domains(&self.domains);
-            restore_snc_configs(&self.original_rmid_snc_configs);
         }
     }
 }
@@ -424,6 +382,7 @@ struct ResctrlRdtCollector {
 
 impl ResctrlRdtCollector {
     fn new(mount_point: PathBuf) -> Result<Self, String> {
+        let lock = ResctrlLock::acquire(&mount_point)?;
         let features = ResctrlMonitorFeatures::from_resctrl(&mount_point)?;
         if !features.occupancy {
             return Err(format!(
@@ -433,7 +392,8 @@ impl ResctrlRdtCollector {
         }
 
         let domains = resctrl_rdt_domains()?;
-        let groups = create_resctrl_monitor_groups(&mount_point, &domains, &features)?;
+        let groups =
+            create_resctrl_monitor_groups(&lock, &domains, &features, resctrl_l3_domains_for_cpus)?;
         if groups.is_empty() {
             return Err(format!(
                 "Linux resctrl at {} has no RDT domains available for Ocellus monitor groups",
@@ -454,7 +414,7 @@ impl ResctrlRdtCollector {
 
     fn read(
         &mut self,
-        write_cpus_list: &mut impl FnMut(&Path, &str) -> io::Result<()>,
+        write_cpus_list: &mut impl FnMut(&mut File, &str) -> io::Result<()>,
     ) -> Result<RdtReading, String> {
         let mut scopes = Vec::with_capacity(self.groups.len());
         let mut unavailable_scopes = Vec::new();
@@ -467,20 +427,25 @@ impl ResctrlRdtCollector {
 
         Ok(RdtReading {
             at: Instant::now(),
+            wall_time: SystemTime::now(),
             scopes,
             unavailable_scopes,
         })
     }
 
     fn sample(&mut self) -> Result<Option<RdtMetrics>, String> {
-        self.sample_with_cpus_list_writer(|path, cpus| std::fs::write(path, cpus))
+        self.sample_with_cpus_list_writer(write_cpu_list)
     }
 
     fn sample_with_cpus_list_writer(
         &mut self,
-        mut write_cpus_list: impl FnMut(&Path, &str) -> io::Result<()>,
+        mut write_cpus_list: impl FnMut(&mut File, &str) -> io::Result<()>,
     ) -> Result<Option<RdtMetrics>, String> {
         let current = self.read(&mut write_cpus_list)?;
+        self.observe(current)
+    }
+
+    fn observe(&mut self, current: RdtReading) -> Result<Option<RdtMetrics>, String> {
         let previous = match self.previous.replace(current.clone()) {
             Some(previous) => previous,
             None => return Ok(None),
@@ -496,8 +461,8 @@ impl ResctrlRdtCollector {
 
 impl Drop for ResctrlRdtCollector {
     fn drop(&mut self) {
-        for group in &self.groups {
-            let _ = remove_resctrl_monitor_group(&group.path);
+        if let Err(error) = cleanup_resctrl_monitor_groups(&self.groups) {
+            eprintln!("ocellus: {error}");
         }
     }
 }
@@ -522,23 +487,43 @@ impl RdtTask {
         }
     }
 
+    fn sample_event(&mut self) -> Result<Option<MetricEvent>, String> {
+        Self::sample_event_with(
+            &mut self.collector,
+            RdtCollector::window_start,
+            RdtCollector::sample,
+        )
+    }
+
+    fn sample_event_with<C>(
+        collector: &mut C,
+        baseline: impl Fn(&C) -> Option<SystemTime>,
+        sample: impl FnOnce(&mut C) -> Result<Option<RdtMetrics>, String>,
+    ) -> Result<Option<MetricEvent>, String> {
+        let start = baseline(collector);
+        Ok(sample(collector)?.map(|rdt| {
+            // Both backends retain the endpoint as the next output baseline.
+            let window = SampleWindow {
+                start: start.expect("RDT delta requires a baseline"),
+                end: baseline(collector).expect("RDT sample must retain its endpoint"),
+            };
+            MetricEvent::Update(Box::new(MetricUpdate::Rdt(Box::new(rdt))), window)
+        }))
+    }
+
     /// Samples until an error, which it returns instead of reporting a
     /// sampler failure: resctrl state is shared with other users of the
     /// machine, so an RDT error stops only RDT. Returning drops the collector,
-    /// which removes the monitor groups it created.
+    /// which attempts to remove its verified monitor groups.
     pub async fn run(mut self) -> Result<(), String> {
         loop {
-            tokio::time::sleep(until_next_boundary(SystemTime::now(), self.interval)).await;
-            let started_at = SystemTime::now();
-            if let Some(rdt) = self.collector.sample()?
-                && self
-                    .events
-                    .send(MetricEvent::update(
-                        MetricUpdate::Rdt(Box::new(rdt)),
-                        started_at,
-                    ))
-                    .await
-                    .is_err()
+            let boundary = Instant::now() + until_next_boundary(SystemTime::now(), self.interval);
+            tokio::select! {
+                _ = self.events.closed() => return Ok(()),
+                result = self.collector.poll_until(boundary) => result?,
+            }
+            if let Some(event) = self.sample_event()?
+                && self.events.send(event).await.is_err()
             {
                 return Ok(());
             }
@@ -604,25 +589,29 @@ impl RdtPrometheusMetrics {
             return None;
         }
 
+        Some(Self::register_supported(registry))
+    }
+
+    fn register_supported(registry: &mut Registry) -> Self {
         let l3_occupancy_bytes = Family::<RdtScopeLabels, Gauge<f64, AtomicU64>>::default();
         let memory_bandwidth_bytes_per_second =
             Family::<RdtMemoryBandwidthLabels, Gauge<f64, AtomicU64>>::default();
 
         registry.register(
             "ocellus_rdt_l3_occupancy_bytes",
-            "RDT CMT L3 cache occupancy in bytes for the monitored RDT domain",
+            "RDT CMT L3 cache occupancy in bytes at the end of the domain's sample window",
             l3_occupancy_bytes.clone(),
         );
         registry.register(
             "ocellus_rdt_memory_bandwidth_bytes_per_second",
-            "RDT MBM memory bandwidth in bytes per second for the monitored RDT domain",
+            "RDT MBM bytes per second over the domain's measured read interval. Remote is total minus local, clamped to zero. Unsafe direct MSR poll gaps omit bandwidth for the affected window",
             memory_bandwidth_bytes_per_second.clone(),
         );
 
-        Some(Self {
+        Self {
             l3_occupancy_bytes,
             memory_bandwidth_bytes_per_second,
-        })
+        }
     }
 
     pub fn clear(&self) {
@@ -640,10 +629,11 @@ impl RdtPrometheusMetrics {
         }
 
         for scope_metrics in metrics.scopes {
-            if let Some(l3_occupancy_bytes) = scope_metrics.l3_occupancy_bytes {
-                self.l3_occupancy_bytes
-                    .get_or_create(&RdtScopeLabels::new(scope_metrics.scope))
-                    .set(l3_occupancy_bytes);
+            let labels = RdtScopeLabels::new(scope_metrics.scope);
+            if let Some(value) = scope_metrics.l3_occupancy_bytes {
+                self.l3_occupancy_bytes.get_or_create(&labels).set(value);
+            } else {
+                self.l3_occupancy_bytes.remove(&labels);
             }
 
             let bandwidths = [
@@ -652,10 +642,13 @@ impl RdtPrometheusMetrics {
                 scope_metrics.remote_memory_bandwidth_bytes_per_second,
             ];
             for (traffic, bytes_per_second) in RDT_TRAFFIC.into_iter().zip(bandwidths) {
+                let labels = RdtMemoryBandwidthLabels::new(scope_metrics.scope, traffic);
                 if let Some(bytes_per_second) = bytes_per_second {
                     self.memory_bandwidth_bytes_per_second
-                        .get_or_create(&RdtMemoryBandwidthLabels::new(scope_metrics.scope, traffic))
+                        .get_or_create(&labels)
                         .set(bytes_per_second);
+                } else {
+                    self.memory_bandwidth_bytes_per_second.remove(&labels);
                 }
             }
         }
@@ -725,123 +718,6 @@ fn supported_model_for_rdt_monitoring(
     )
 }
 
-fn initialize_domains(domains: &mut [RdtDomain], rmid_mask: u64) -> Result<(), String> {
-    for domain_index in 0..domains.len() {
-        let result = initialize_domain(&mut domains[domain_index], rmid_mask);
-
-        if let Err(error) = result {
-            restore_domains_if_resctrl_unmounted(domains);
-            return Err(error);
-        }
-    }
-
-    Ok(())
-}
-
-fn initialize_domain(domain: &mut RdtDomain, rmid_mask: u64) -> Result<(), String> {
-    for cpu in &domain.cpus {
-        let msr = Msr::open(*cpu)?;
-        let current = msr.read(IA32_PQR_ASSOC)?;
-        let current_rmid = pqr_assoc_rmid(current, rmid_mask);
-        if current_rmid != 0 {
-            return Err(format!(
-                "CPU {cpu} already has RDT RMID {current_rmid}; refusing to overwrite existing RMID assignments"
-            ));
-        }
-
-        domain.original_pqr_assoc.push(RdtCpuAssociation {
-            cpu: *cpu,
-            value: current,
-        });
-        write_pqr_assoc_rmid(&msr, current, domain.rmid, rmid_mask)?;
-    }
-
-    Ok(())
-}
-
-fn restore_domains_if_resctrl_unmounted(domains: &[RdtDomain]) {
-    if !resctrl_is_mounted().unwrap_or(true) {
-        restore_domains(domains);
-    }
-}
-
-fn restore_domains(domains: &[RdtDomain]) {
-    for domain in domains {
-        for association in &domain.original_pqr_assoc {
-            let Ok(msr) = Msr::open(association.cpu) else {
-                continue;
-            };
-            let _ = msr.write(IA32_PQR_ASSOC, association.value);
-        }
-    }
-}
-
-fn initialize_snc_rmid_sharing(domains: &[RdtDomain]) -> Result<Vec<RdtSavedMsr>, String> {
-    let mut saved_configs = Vec::new();
-    let mut package_cpus: BTreeMap<u32, u32> = BTreeMap::new();
-
-    for domain in domains {
-        if domain.snc_nodes_per_l3_cache <= 1 {
-            continue;
-        }
-
-        package_cpus
-            .entry(domain.scope.package_id)
-            .and_modify(|cpu| *cpu = (*cpu).min(domain.scope.cpu))
-            .or_insert(domain.scope.cpu);
-    }
-
-    for (package_id, cpu) in package_cpus {
-        let msr = match Msr::open(cpu) {
-            Ok(msr) => msr,
-            Err(error) => {
-                restore_snc_configs_if_resctrl_unmounted(&saved_configs);
-                return Err(error);
-            }
-        };
-        let current = match msr.read(MSR_RMID_SNC_CONFIG) {
-            Ok(current) => current,
-            Err(error) => {
-                restore_snc_configs_if_resctrl_unmounted(&saved_configs);
-                return Err(format!(
-                    "failed to read RDT SNC RMID mode for package {package_id}: {error}"
-                ));
-            }
-        };
-        saved_configs.push(RdtSavedMsr {
-            cpu,
-            value: current,
-        });
-
-        let sharing_mode = rmid_snc_sharing_mode_value(current);
-        if sharing_mode != current
-            && let Err(error) = msr.write(MSR_RMID_SNC_CONFIG, sharing_mode)
-        {
-            restore_snc_configs_if_resctrl_unmounted(&saved_configs);
-            return Err(format!(
-                "failed to enable RDT SNC RMID sharing mode for package {package_id}: {error}"
-            ));
-        }
-    }
-
-    Ok(saved_configs)
-}
-
-fn restore_snc_configs_if_resctrl_unmounted(configs: &[RdtSavedMsr]) {
-    if !resctrl_is_mounted().unwrap_or(true) {
-        restore_snc_configs(configs);
-    }
-}
-
-fn restore_snc_configs(configs: &[RdtSavedMsr]) {
-    for config in configs {
-        let Ok(msr) = Msr::open(config.cpu) else {
-            continue;
-        };
-        let _ = msr.write(MSR_RMID_SNC_CONFIG, config.value);
-    }
-}
-
 fn rmid_snc_sharing_mode_value(current: u64) -> u64 {
     current & !RMID_LOCALIZED_DISTRIBUTION_MODE_ENABLE
 }
@@ -849,26 +725,25 @@ fn rmid_snc_sharing_mode_value(current: u64) -> u64 {
 fn read_domain(
     domain: &RdtDomain,
     capabilities: RdtCapabilities,
+    mut read_monitoring_value: impl FnMut(u64) -> Result<Option<u64>, String>,
 ) -> Result<RdtScopeReading, String> {
-    assign_domain_rmid(domain, capabilities.rmid_mask)?;
-    let msr = Msr::open(domain.scope.cpu)?;
     let conversion_factor_bytes =
         domain_conversion_factor_bytes(capabilities.conversion_factor_bytes, domain);
 
     let l3_occupancy_bytes = if capabilities.occupancy {
-        read_monitoring_value(&msr, domain.physical_rmid, L3_OCCUPANCY_EVENT)?
+        read_monitoring_value(L3_OCCUPANCY_EVENT)?
             .map(|value| value as f64 * conversion_factor_bytes)
     } else {
         None
     };
 
     let total_memory_bandwidth = if capabilities.total_bandwidth {
-        read_monitoring_value(&msr, domain.physical_rmid, TOTAL_MEMORY_BANDWIDTH_EVENT)?
+        read_monitoring_value(TOTAL_MEMORY_BANDWIDTH_EVENT)?
     } else {
         None
     };
     let local_memory_bandwidth = if capabilities.local_bandwidth {
-        read_monitoring_value(&msr, domain.physical_rmid, LOCAL_MEMORY_BANDWIDTH_EVENT)?
+        read_monitoring_value(LOCAL_MEMORY_BANDWIDTH_EVENT)?
     } else {
         None
     };
@@ -931,6 +806,10 @@ impl ResctrlMonitorFeatures {
 
 #[derive(Debug)]
 struct ResctrlMonitorGroup {
+    // Keep the inode pinned so a replacement at the same path cannot be
+    // mistaken for the group we created.
+    directory: File,
+    mount_point: PathBuf,
     cpus: Vec<u32>,
     l3_domains: Vec<String>,
     lost_cpus: bool,
@@ -960,24 +839,12 @@ struct ResctrlMonitorAssignment {
 }
 
 fn create_resctrl_monitor_groups(
-    mount_point: &Path,
-    domains: &[RdtDomain],
-    features: &ResctrlMonitorFeatures,
-) -> Result<Vec<ResctrlMonitorGroup>, String> {
-    create_resctrl_monitor_groups_with_l3_domain_mapper(
-        mount_point,
-        domains,
-        features,
-        resctrl_l3_domains_for_cpus,
-    )
-}
-
-fn create_resctrl_monitor_groups_with_l3_domain_mapper(
-    mount_point: &Path,
+    lock: &ResctrlLock<'_>,
     domains: &[RdtDomain],
     features: &ResctrlMonitorFeatures,
     mut l3_domains_for_cpus: impl FnMut(&[u32], &[String]) -> Result<Vec<String>, String>,
 ) -> Result<Vec<ResctrlMonitorGroup>, String> {
+    let mount_point = lock.mount_point;
     let l3_domains = discover_resctrl_l3_domains(mount_point)?;
     if l3_domains.is_empty() {
         return Err(format!(
@@ -986,132 +853,167 @@ fn create_resctrl_monitor_groups_with_l3_domain_mapper(
         ));
     }
 
-    let group_names = domains
-        .iter()
-        .map(resctrl_monitor_group_name)
-        .collect::<BTreeSet<_>>();
-
-    let control_groups = discover_resctrl_control_groups(mount_point)?;
-    reject_task_assigned_resctrl_control_groups(mount_point, &control_groups)?;
-    let monitor_assignments = discover_resctrl_monitor_assignments(mount_point)?;
-    reject_task_assigned_resctrl_monitor_groups(&monitor_assignments)?;
-    remove_stale_ocellus_groups_by_name(mount_point, &group_names)?;
-    let monitor_assignments = discover_resctrl_monitor_assignments(mount_point)?;
-    reject_task_assigned_resctrl_monitor_groups(&monitor_assignments)?;
-    let free_rmids =
-        free_resctrl_monitor_rmids(features.num_rmids, &control_groups, &monitor_assignments);
+    let (control_groups, assignments) = discover_resctrl_groups(mount_point)
+        .map_err(|error| format!("{error}; {RESCTRL_RECOVERY}"))?;
+    let mut free_rmids =
+        free_resctrl_monitor_rmids(features.num_rmids, &control_groups, &assignments);
+    let mut issues = Vec::new();
+    for group in &control_groups {
+        if group.tasks_assigned && group.path != mount_point {
+            issues.push(format!(
+                "control group {} has task assignments (CPUs {:?})",
+                resctrl_path(&group.path),
+                group.cpus
+            ));
+        }
+    }
+    for group in &assignments {
+        if group.tasks_assigned {
+            issues.push(format!(
+                "monitor group {} has task assignments (CPUs {:?})",
+                resctrl_path(&group.path),
+                group.cpus
+            ));
+        }
+    }
+    let tasks_assigned = !issues.is_empty();
+    let mut available = Vec::new();
+    // Diagnose all conflicts before allocating anything, including domains
+    // beyond the RMID budget. Even an empty group could still be starting up.
+    for domain in domains {
+        let conflicts = conflicting_resctrl_monitor_assignments(domain, &assignments);
+        if conflicts.is_empty() {
+            available.push(domain);
+        } else {
+            issues.extend(conflicts);
+        }
+    }
+    if tasks_assigned {
+        let cpus = domains
+            .iter()
+            .flat_map(|d| d.cpus.iter().copied())
+            .collect::<Vec<_>>();
+        return Err(format!(
+            "task RMIDs take precedence over CPU monitoring on CPUs {}: {}; {RESCTRL_RECOVERY}",
+            format_cpu_list(&cpus),
+            issues.join("; ")
+        ));
+    }
 
     let mut groups = Vec::new();
-    let mut created_paths = Vec::new();
-    let mut conflicts = Vec::new();
     let mut capacity_skips = Vec::new();
-    for (domain_index, domain) in domains.iter().enumerate() {
-        if let Some(conflict) = conflicting_resctrl_monitor_assignment(domain, &monitor_assignments)
-        {
-            conflicts.push(format!(
-                "CPU(s) {} already assigned to {}",
-                format_cpu_list(&domain.cpus),
-                conflict.display()
-            ));
-            continue;
-        }
-
-        if groups.len() >= free_rmids {
-            capacity_skips.extend(
-                domains[domain_index..]
-                    .iter()
-                    .map(|domain| format_cpu_list(&domain.cpus)),
-            );
-            break;
-        }
-
-        let group_l3_domains = match l3_domains_for_cpus(&domain.cpus, &l3_domains) {
-            Ok(group_l3_domains) if !group_l3_domains.is_empty() => group_l3_domains,
-            Ok(_) => {
-                cleanup_resctrl_monitor_groups(&created_paths);
+    let setup = (|| {
+        for domain in available {
+            let cpu_list = format_cpu_list(&domain.cpus);
+            if groups.len() >= free_rmids {
+                capacity_skips.push(cpu_list);
+                continue;
+            }
+            let control_group = resctrl_control_group_for_domain(domain, &control_groups)?;
+            let path = control_group
+                .path
+                .join("mon_groups")
+                .join(resctrl_monitor_group_name(domain));
+            let l3_domains = l3_domains_for_cpus(&domain.cpus, &l3_domains).map_err(|error| {
+                format!(
+                    "failed to map CPUs {cpu_list} for {}: {error}",
+                    resctrl_path(&path)
+                )
+            })?;
+            if l3_domains.is_empty() {
                 return Err(format!(
-                    "failed to map CPU(s) {} to any Linux resctrl L3 monitor domain",
-                    format_cpu_list(&domain.cpus)
+                    "failed to map CPU(s) {cpu_list} to any Linux resctrl L3 monitor domain"
                 ));
             }
-            Err(error) => {
-                cleanup_resctrl_monitor_groups(&created_paths);
-                return Err(error);
+            let parent = lock.watch_parent(&path)?;
+            if let Err(error) = parent.mkdir(path.file_name().unwrap()) {
+                if resctrl_monitor_rmid_exhausted(&error) {
+                    free_rmids = groups.len();
+                    capacity_skips.push(cpu_list);
+                    issues.push(format!("failed to create {}: {error}", resctrl_path(&path)));
+                    continue;
+                }
+                return Err(format!(
+                    "failed to create {} for CPUs {cpu_list}: {error}",
+                    resctrl_path(&path)
+                ));
             }
-        };
-
-        let control_group = match resctrl_control_group_for_domain(domain, &control_groups) {
-            Ok(control_group) => control_group,
-            Err(error) => {
-                cleanup_resctrl_monitor_groups(&created_paths);
-                return Err(error);
+            #[cfg(test)]
+            (lock.after_mkdir)(&path);
+            let directory = parent.pin_created(&path).map_err(|error| {
+                format!(
+                    "cannot verify newly created {} for CPUs {cpu_list}, leaving it untouched: {error}",
+                    resctrl_path(&path)
+                )
+            })?;
+            groups.push(ResctrlMonitorGroup {
+                directory,
+                mount_point: mount_point.to_path_buf(),
+                cpus: Vec::new(),
+                l3_domains,
+                lost_cpus: false,
+                path,
+                scope: domain.scope,
+            });
+            let group = groups.last_mut().unwrap();
+            #[cfg(test)]
+            {
+                group.create_fixture_files().unwrap();
+                (lock.before_assign)(&group.path);
             }
-        };
-        let group_name = resctrl_monitor_group_name(domain);
-        let group_path = control_group.path.join("mon_groups").join(&group_name);
-        if let Err(error) = std::fs::create_dir(&group_path) {
-            if resctrl_monitor_rmid_exhausted(&error) {
-                capacity_skips.extend(
-                    domains[domain_index..]
-                        .iter()
-                        .map(|domain| format_cpu_list(&domain.cpus)),
-                );
-                break;
+            let conflicts = group.assignment_conflicts(&domain.cpus)?;
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "cannot assign CPUs {cpu_list} to {}: {}",
+                    resctrl_path(&group.path),
+                    conflicts.join(", ")
+                ));
             }
-            cleanup_resctrl_monitor_groups(&created_paths);
-            return Err(format!(
-                "failed to create {}: {error}",
-                group_path.display()
-            ));
+            let mut writer = group.cpu_writer(lock)?;
+            write_cpu_list(&mut writer, &format!("{cpu_list}\n")).map_err(|error| {
+                format!(
+                    "failed to assign CPUs {cpu_list} to {}: {error}",
+                    resctrl_path(&group.path)
+                )
+            })?;
+            group.cpus = domain.cpus.clone();
+            group.owned_cpus()?;
         }
-        created_paths.push(group_path.clone());
-        let cpu_list = format_cpu_list(&domain.cpus);
-        if let Err(error) = std::fs::write(group_path.join("cpus_list"), format!("{cpu_list}\n")) {
-            cleanup_resctrl_monitor_groups(&created_paths);
-            return Err(format!(
-                "failed to assign CPUs {cpu_list} to {}: {error}",
-                group_path.display()
-            ));
-        }
-
-        groups.push(ResctrlMonitorGroup {
-            cpus: domain.cpus.clone(),
-            l3_domains: group_l3_domains,
-            lost_cpus: false,
-            path: group_path,
-            scope: domain.scope,
-        });
-    }
-
-    if groups.is_empty() && !capacity_skips.is_empty() {
-        return Err(format!(
-            "all RDT domains require new resctrl monitor groups, but Linux resctrl has no free monitor RMIDs: {} available, {} occupied by control/monitor groups",
-            features.num_rmids,
-            occupied_resctrl_monitor_rmids(&control_groups, &monitor_assignments)
-        ));
-    }
-
-    if groups.is_empty() && !conflicts.is_empty() {
-        return Err(format!(
-            "all RDT domains conflict with existing resctrl monitor groups: {}",
-            conflicts.join("; ")
-        ));
-    }
-
-    if !conflicts.is_empty() {
-        eprintln!(
-            "ocellus: skipping {} RDT domain(s) with existing resctrl monitor assignments: {}",
-            conflicts.len(),
-            conflicts.join("; ")
-        );
-    }
-
+        Ok(())
+    })();
     if !capacity_skips.is_empty() {
-        eprintln!(
-            "ocellus: skipping {} RDT domain(s) because Linux resctrl has only {free_rmids} free monitor RMID(s): CPU(s) {}",
-            capacity_skips.len(),
-            capacity_skips.join("; ")
+        let occupied = control_groups
+            .iter()
+            .map(|g| resctrl_path(&g.path).to_string())
+            .chain(
+                assignments
+                    .iter()
+                    .map(|g| format!("{} (CPUs {:?})", resctrl_path(&g.path), g.cpus)),
+            )
+            .collect::<Vec<_>>();
+        issues.push(format!(
+            "no free monitor RMIDs for CPU(s) {} ({} total, {free_rmids} usable at setup, existing groups: {})",
+            capacity_skips.join(", "), features.num_rmids, occupied.join(", ")
+        ));
+    }
+    if let Err(error) = setup {
+        issues.insert(0, error);
+        // Roll back before releasing the setup flock. A second open would
+        // contend with our own lock.
+        if let Err(cleanup) = lock.cleanup(&groups) {
+            issues.push(cleanup);
+        }
+        return Err(format!("{}; {RESCTRL_RECOVERY}", issues.join("; ")));
+    }
+    if !issues.is_empty() {
+        let message = format!(
+            "skipping RDT domains: {}; {RESCTRL_RECOVERY}",
+            issues.join("; ")
         );
+        if groups.is_empty() {
+            return Err(message);
+        }
+        eprintln!("ocellus: {message}");
     }
 
     if features.total_bandwidth && !features.local_bandwidth {
@@ -1128,17 +1030,13 @@ fn create_resctrl_monitor_groups_with_l3_domain_mapper(
 fn read_resctrl_monitor_group(
     group: &mut ResctrlMonitorGroup,
     features: ResctrlMonitorFeatures,
-    write_cpus_list: &mut impl FnMut(&Path, &str) -> io::Result<()>,
+    write_cpus_list: &mut impl FnMut(&mut File, &str) -> io::Result<()>,
 ) -> Result<Option<RdtScopeReading>, String> {
-    if !group.path.is_dir() {
-        return Err(format!(
-            "Ocellus resctrl monitor group {} disappeared",
-            group.path.display()
-        ));
-    }
     // Assigning a CPU to another control group moves it out of this monitor
     // group, which would leave the group counting nothing for that CPU.
-    let mut cpus = read_optional_cpu_list(&group.path.join("cpus_list"))?.unwrap_or_default();
+    let mut cpus = group
+        .owned_cpus()
+        .map_err(|error| format!("{error}; {RESCTRL_RECOVERY}"))?;
     cpus.sort_unstable();
     let mut expected = group.cpus.clone();
     expected.sort_unstable();
@@ -1146,7 +1044,7 @@ fn read_resctrl_monitor_group(
         if !group.lost_cpus {
             eprintln!(
                 "ocellus: Ocellus resctrl monitor group {} lost CPU(s): it monitors CPU(s) {:?} but holds {:?}; another resctrl group took them, so its RDT metrics are omitted until they rejoin",
-                group.path.display(),
+                resctrl_path(&group.path),
                 expected,
                 cpus
             );
@@ -1159,7 +1057,7 @@ fn read_resctrl_monitor_group(
         eprintln!(
             "ocellus: CPU(s) {:?} rejoined Ocellus resctrl monitor group {}; its RDT metrics resume",
             expected,
-            group.path.display()
+            resctrl_path(&group.path)
         );
         group.lost_cpus = false;
     }
@@ -1180,6 +1078,9 @@ fn read_resctrl_monitor_group(
         None
     };
 
+    group
+        .verify_identity()
+        .map_err(|error| format!("{error}; {RESCTRL_RECOVERY}"))?;
     Ok(Some(RdtScopeReading {
         conversion_factor_bytes: 1.0,
         counters: RdtCounters {
@@ -1191,49 +1092,39 @@ fn read_resctrl_monitor_group(
     }))
 }
 
-/// Writes the group's CPUs back to its `cpus_list` once its parent control
-/// group holds them again. The kernel takes only CPUs of the parent, so while
-/// another control group holds one of them the group stays without them
-/// until a later sample. The parent is read before the write, so a group
-/// removed between the write and the read cannot turn an expected EINVAL
-/// into an error.
+/// Recheck ownership under the mount lock. Rejoin only when the parent
+/// holds every CPU and no sibling monitor claims any of them.
 fn rejoin_resctrl_monitor_group(
     group: &ResctrlMonitorGroup,
-    write_cpus_list: &mut impl FnMut(&Path, &str) -> io::Result<()>,
+    write_cpus_list: &mut impl FnMut(&mut File, &str) -> io::Result<()>,
 ) -> Result<(), String> {
-    if !parent_holds_resctrl_monitor_group_cpus(group)? {
+    let cpu_list = format_cpu_list(&group.cpus);
+    let lock = ResctrlLock::acquire(&group.mount_point).map_err(|error| {
+        format!(
+            "cannot rejoin CPUs {cpu_list} at {}: {error}",
+            resctrl_path(&group.path)
+        )
+    })?;
+    if group.owned_cpus()? == group.cpus || !group.assignment_conflicts(&group.cpus)?.is_empty() {
         return Ok(());
     }
-    let cpu_list = format_cpu_list(&group.cpus);
-    let error = match write_cpus_list(&group.path.join("cpus_list"), &format!("{cpu_list}\n")) {
-        Ok(()) => return Ok(()),
-        Err(error) => error,
+    let mut writer = group.cpu_writer(&lock)?;
+    let result = write_cpus_list(&mut writer, &format!("{cpu_list}\n"));
+    group.owned_cpus()?;
+    let Err(error) = result else {
+        return Ok(());
     };
     // Another control group took a CPU between the read and the write.
     if error.raw_os_error() == Some(nix::errno::Errno::EINVAL as i32)
-        && !parent_holds_resctrl_monitor_group_cpus(group)?
+        && !group.assignment_conflicts(&group.cpus)?.is_empty()
     {
         return Ok(());
     }
 
     Err(format!(
         "failed to assign CPUs {cpu_list} back to {}: {error}",
-        group.path.display()
+        resctrl_path(&group.path)
     ))
-}
-
-fn parent_holds_resctrl_monitor_group_cpus(group: &ResctrlMonitorGroup) -> Result<bool, String> {
-    let parent = group.path.parent().and_then(Path::parent).ok_or_else(|| {
-        format!(
-            "Ocellus resctrl monitor group {} has no parent control group",
-            group.path.display()
-        )
-    })?;
-    let parent_cpus_path = parent.join("cpus_list");
-    let parent_cpus = read_optional_cpu_list(&parent_cpus_path)?
-        .ok_or_else(|| format!("{} is missing", parent_cpus_path.display()))?;
-
-    Ok(cpus_are_subset(&group.cpus, &parent_cpus))
 }
 
 fn sum_resctrl_counters(group: &ResctrlMonitorGroup, counter: &str) -> Result<Option<u64>, String> {
@@ -1243,8 +1134,8 @@ fn sum_resctrl_counters(group: &ResctrlMonitorGroup, counter: &str) -> Result<Op
 
     let mut total = 0_u64;
     for l3_domain in &group.l3_domains {
-        let counter_path = group.path.join("mon_data").join(l3_domain).join(counter);
-        let Some(value) = read_resctrl_counter(&counter_path)? else {
+        let counter_path = Path::new("mon_data").join(l3_domain).join(counter);
+        let Some(value) = read_resctrl_counter(group, &counter_path)? else {
             return Ok(None);
         };
         total = total.wrapping_add(value);
@@ -1253,13 +1144,23 @@ fn sum_resctrl_counters(group: &ResctrlMonitorGroup, counter: &str) -> Result<Op
     Ok(Some(total))
 }
 
-fn read_resctrl_counter(path: &Path) -> Result<Option<u64>, String> {
-    let Some(value) = read_optional_string(path)? else {
-        return Ok(None);
+fn read_resctrl_counter(group: &ResctrlMonitorGroup, path: &Path) -> Result<Option<u64>, String> {
+    let value = match group.read_file(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "failed to read {}: {error}",
+                resctrl_path(&group.path.join(path))
+            ));
+        }
     };
-
-    parse_resctrl_counter_value(&value)
-        .map_err(|error| format!("failed to parse {} value: {error}", path.display()))
+    parse_resctrl_counter_value(&value).map_err(|error| {
+        format!(
+            "failed to parse {} value: {error}",
+            resctrl_path(&group.path.join(path))
+        )
+    })
 }
 
 fn parse_resctrl_counter_value(value: &str) -> Result<Option<u64>, String> {
@@ -1320,21 +1221,31 @@ fn parse_resctrl_num_rmids(value: &str) -> Result<usize, String> {
     Ok(num_rmids)
 }
 
-fn discover_resctrl_control_groups(mount_point: &Path) -> Result<Vec<ResctrlControlGroup>, String> {
+// Escape arbitrary Unix bytes and literal backslashes distinctly in recovery messages.
+fn resctrl_path(path: &Path) -> impl std::fmt::Display + '_ {
+    path.as_os_str().as_bytes().escape_ascii()
+}
+
+fn discover_resctrl_groups(
+    mount_point: &Path,
+) -> Result<(Vec<ResctrlControlGroup>, Vec<ResctrlMonitorAssignment>), String> {
     let mut groups = Vec::new();
-    discover_resctrl_control_groups_recursive(mount_point, &mut groups)?;
+    let mut assignments = Vec::new();
+    discover_resctrl_groups_recursive(mount_point, true, &mut groups, &mut assignments)?;
     groups.sort_by(|left, right| {
         left.cpus
             .len()
             .cmp(&right.cpus.len())
             .then_with(|| left.path.cmp(&right.path))
     });
-    Ok(groups)
+    Ok((groups, assignments))
 }
 
-fn discover_resctrl_control_groups_recursive(
+fn discover_resctrl_groups_recursive(
     path: &Path,
+    is_root: bool,
     groups: &mut Vec<ResctrlControlGroup>,
+    assignments: &mut Vec<ResctrlMonitorAssignment>,
 ) -> Result<(), String> {
     if let Some(cpus) = read_optional_cpu_list(&path.join("cpus_list"))? {
         let tasks_assigned = resctrl_tasks_assigned(&path.join("tasks"))?;
@@ -1345,63 +1256,12 @@ fn discover_resctrl_control_groups_recursive(
         });
     }
 
-    let entries = std::fs::read_dir(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("failed to read {} entry: {error}", path.display()))?;
-        let file_type = entry.file_type().map_err(|error| {
-            format!(
-                "failed to read {} file type: {error}",
-                entry.path().display()
-            )
-        })?;
-        if !file_type.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name == "info" || name == "mon_groups" || name == "mon_data" {
-            continue;
-        }
-
-        discover_resctrl_control_groups_recursive(&entry.path(), groups)?;
-    }
-
-    Ok(())
-}
-
-fn discover_resctrl_monitor_assignments(
-    mount_point: &Path,
-) -> Result<Vec<ResctrlMonitorAssignment>, String> {
-    let mut assignments = Vec::new();
-    discover_resctrl_monitor_assignments_recursive(mount_point, &mut assignments)?;
-    Ok(assignments)
-}
-
-fn discover_resctrl_monitor_assignments_recursive(
-    path: &Path,
-    assignments: &mut Vec<ResctrlMonitorAssignment>,
-) -> Result<(), String> {
     let mon_groups = path.join("mon_groups");
-    if mon_groups.is_dir() {
-        let entries = std::fs::read_dir(&mon_groups)
-            .map_err(|error| format!("failed to read {}: {error}", mon_groups.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!("failed to read {} entry: {error}", mon_groups.display())
-            })?;
-            let file_type = entry.file_type().map_err(|error| {
-                format!(
-                    "failed to read {} file type: {error}",
-                    entry.path().display()
-                )
-            })?;
-            if !file_type.is_dir() {
-                continue;
-            }
+    if mon_groups
+        .try_exists()
+        .map_err(|error| format!("failed to inspect {}: {error}", resctrl_path(&mon_groups)))?
+    {
+        for entry in resctrl_subdirectories(&mon_groups)? {
             let group_path = entry.path();
             let cpus = read_optional_cpu_list(&group_path.join("cpus_list"))?.unwrap_or_default();
             let tasks_assigned = resctrl_tasks_assigned(&group_path.join("tasks"))?;
@@ -1413,32 +1273,34 @@ fn discover_resctrl_monitor_assignments_recursive(
         }
     }
 
+    for child in resctrl_subdirectories(path)? {
+        let name = child.file_name();
+        if name == "mon_groups" || name == "mon_data" || (is_root && name == "info") {
+            continue;
+        }
+        discover_resctrl_groups_recursive(&child.path(), false, groups, assignments)?;
+    }
+    Ok(())
+}
+
+fn resctrl_subdirectories(path: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
     let entries = std::fs::read_dir(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+        .map_err(|error| format!("failed to read {}: {error}", resctrl_path(path)))?;
+    let mut directories = Vec::new();
     for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("failed to read {} entry: {error}", path.display()))?;
+        let entry = entry
+            .map_err(|error| format!("failed to read {} entry: {error}", resctrl_path(path)))?;
         let file_type = entry.file_type().map_err(|error| {
             format!(
                 "failed to read {} file type: {error}",
-                entry.path().display()
+                resctrl_path(&entry.path())
             )
         })?;
-        if !file_type.is_dir() {
-            continue;
+        if file_type.is_dir() {
+            directories.push(entry);
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name == "info" || name == "mon_groups" || name == "mon_data" {
-            continue;
-        }
-
-        discover_resctrl_monitor_assignments_recursive(&entry.path(), assignments)?;
     }
-
-    Ok(())
+    Ok(directories)
 }
 
 fn discover_resctrl_l3_domains(mount_point: &Path) -> Result<Vec<String>, String> {
@@ -1659,51 +1521,28 @@ fn resctrl_l3_domain_name(id: u32) -> String {
     format!("mon_L3_{id:02}")
 }
 
-fn reject_task_assigned_resctrl_control_groups(
-    mount_point: &Path,
-    groups: &[ResctrlControlGroup],
-) -> Result<(), String> {
-    let groups = groups
-        .iter()
-        .filter(|group| group.tasks_assigned && group.path != mount_point)
-        .map(|group| group.path.display().to_string())
-        .collect::<Vec<_>>();
-    if groups.is_empty() {
-        return Ok(());
-    }
-
-    Err(format!(
-        "existing non-root resctrl control group(s) have task assignments; refusing CPU-based RDT monitoring because control-group task RMIDs take precedence over CPU monitor groups: {}",
-        groups.join(", ")
-    ))
-}
-
-fn reject_task_assigned_resctrl_monitor_groups(
-    assignments: &[ResctrlMonitorAssignment],
-) -> Result<(), String> {
-    let groups = assignments
-        .iter()
-        .filter(|assignment| assignment.tasks_assigned)
-        .map(|assignment| assignment.path.display().to_string())
-        .collect::<Vec<_>>();
-    if groups.is_empty() {
-        return Ok(());
-    }
-
-    Err(format!(
-        "existing resctrl monitor group(s) have task assignments; refusing CPU-based RDT monitoring because task monitor groups take precedence over CPU monitor groups: {}",
-        groups.join(", ")
-    ))
-}
-
-fn conflicting_resctrl_monitor_assignment<'a>(
+fn conflicting_resctrl_monitor_assignments(
     domain: &RdtDomain,
-    assignments: &'a [ResctrlMonitorAssignment],
-) -> Option<&'a Path> {
-    assignments
-        .iter()
-        .find(|assignment| cpu_lists_overlap(&domain.cpus, &assignment.cpus))
-        .map(|assignment| assignment.path.as_path())
+    assignments: &[ResctrlMonitorAssignment],
+) -> Vec<String> {
+    let name = resctrl_monitor_group_name(domain);
+    let mut conflicts = Vec::new();
+    for assignment in assignments {
+        let reason = if cpu_lists_overlap(&domain.cpus, &assignment.cpus) {
+            "already assigned to"
+        } else if assignment.path.ends_with(&name) {
+            "monitor name already in use at"
+        } else {
+            continue;
+        };
+        conflicts.push(format!(
+            "domain {name} CPU(s) {} {reason} {} (holds CPUs {:?})",
+            format_cpu_list(&domain.cpus),
+            resctrl_path(&assignment.path),
+            assignment.cpus
+        ));
+    }
+    conflicts
 }
 
 fn free_resctrl_monitor_rmids(
@@ -1750,94 +1589,19 @@ fn resctrl_control_group_for_domain<'a>(
         })
 }
 
-fn remove_stale_ocellus_groups_by_name(
-    path: &Path,
-    group_names: &BTreeSet<String>,
-) -> Result<(), String> {
-    let mon_groups = path.join("mon_groups");
-    if mon_groups.is_dir() {
-        let entries = std::fs::read_dir(&mon_groups)
-            .map_err(|error| format!("failed to read {}: {error}", mon_groups.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                format!("failed to read {} entry: {error}", mon_groups.display())
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !group_names.contains(name) {
-                continue;
-            }
-            let group_path = entry.path();
-            let cpus = read_optional_cpu_list(&group_path.join("cpus_list"))?.unwrap_or_default();
-            let tasks_assigned = resctrl_tasks_assigned(&group_path.join("tasks"))?;
-            if !cpus.is_empty() || tasks_assigned {
-                continue;
-            }
-            match remove_resctrl_monitor_group(&group_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!(
-                        "failed to remove stale Ocellus resctrl monitor group {}: {error}",
-                        group_path.display()
-                    ));
-                }
-            }
-        }
-    }
-
-    let entries = std::fs::read_dir(path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("failed to read {} entry: {error}", path.display()))?;
-        let file_type = entry.file_type().map_err(|error| {
-            format!(
-                "failed to read {} file type: {error}",
-                entry.path().display()
-            )
-        })?;
-        if !file_type.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name == "info" || name == "mon_groups" || name == "mon_data" {
-            continue;
-        }
-
-        remove_stale_ocellus_groups_by_name(&entry.path(), group_names)?;
-    }
-
-    Ok(())
-}
-
-fn cleanup_resctrl_monitor_groups(paths: &[PathBuf]) {
-    for path in paths.iter().rev() {
-        let _ = remove_resctrl_monitor_group(path);
-    }
-}
-
-fn remove_resctrl_monitor_group(path: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    {
-        match std::fs::remove_dir(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                std::fs::remove_dir_all(path)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(not(test))]
-    {
-        std::fs::remove_dir(path)
-    }
+fn cleanup_resctrl_monitor_groups(groups: &[ResctrlMonitorGroup]) -> Result<(), String> {
+    let Some(first) = groups.first() else {
+        return Ok(());
+    };
+    let lock = ResctrlLock::acquire(&first.mount_point).map_err(|error| {
+        let paths = groups
+            .iter()
+            .map(|group| format!("{} (CPUs {:?})", resctrl_path(&group.path), group.cpus))
+            .collect::<Vec<_>>();
+        format!("resctrl cleanup failed for {}: {error}", paths.join(", "))
+    })?;
+    lock.cleanup(groups)
+        .map_err(|error| format!("{error}; {RESCTRL_RECOVERY}"))
 }
 
 fn resctrl_monitor_group_name(domain: &RdtDomain) -> String {
@@ -1853,7 +1617,7 @@ fn read_optional_cpu_list(path: &Path) -> Result<Option<Vec<u32>>, String> {
             parse_cpu_list(&value).map_err(|error| {
                 format!(
                     "failed to parse {} value {value:?}: {error}",
-                    path.display()
+                    resctrl_path(path)
                 )
             })
         })
@@ -1870,7 +1634,7 @@ fn read_optional_string(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
+        Err(error) => Err(format!("failed to read {}: {error}", resctrl_path(path))),
     }
 }
 
@@ -1886,38 +1650,8 @@ fn domain_conversion_factor_bytes(conversion_factor_bytes: u64, domain: &RdtDoma
     conversion_factor_bytes as f64 / f64::from(domain.snc_nodes_per_l3_cache.max(1))
 }
 
-fn assign_domain_rmid(domain: &RdtDomain, rmid_mask: u64) -> Result<(), String> {
-    for cpu in &domain.cpus {
-        let msr = Msr::open(*cpu)?;
-        assign_rmid(&msr, domain.rmid, rmid_mask)?;
-    }
-
-    Ok(())
-}
-
-fn assign_rmid(msr: &Msr, rmid: u32, rmid_mask: u64) -> Result<(), String> {
-    let current = msr.read(IA32_PQR_ASSOC)?;
-
-    write_pqr_assoc_rmid(msr, current, rmid, rmid_mask)
-}
-
-fn write_pqr_assoc_rmid(msr: &Msr, current: u64, rmid: u32, rmid_mask: u64) -> Result<(), String> {
-    let next = (current & !rmid_mask) | (u64::from(rmid) & rmid_mask);
-
-    if next != current {
-        msr.write(IA32_PQR_ASSOC, next)?;
-    }
-
-    Ok(())
-}
-
 fn pqr_assoc_rmid(value: u64, rmid_mask: u64) -> u64 {
     value & rmid_mask
-}
-
-fn read_monitoring_value(msr: &Msr, rmid: u32, event: u64) -> Result<Option<u64>, String> {
-    msr.write(IA32_QM_EVTSEL, event_select_value(rmid, event))?;
-    parse_monitoring_counter(msr.read(IA32_QM_CTR)?, event, rmid)
 }
 
 fn event_select_value(rmid: u32, event: u64) -> u64 {
@@ -2069,7 +1803,6 @@ fn rdt_domains_from_topologies_with_optional_rmid(
 
         result.push(RdtDomain {
             cpus: builder.cpus,
-            original_pqr_assoc: Vec::new(),
             physical_rmid,
             rmid,
             scope: builder.scope,
@@ -2251,9 +1984,12 @@ fn bandwidth_bytes_per_second(
     counter_mask: u64,
     elapsed: f64,
 ) -> Option<f64> {
-    let delta = current?.wrapping_sub(previous?) & counter_mask;
-
+    let delta = counter_delta(previous, current, counter_mask)?;
     Some(delta as f64 * conversion_factor_bytes / elapsed)
+}
+
+fn counter_delta(previous: Option<u64>, current: Option<u64>, mask: u64) -> Option<u64> {
+    Some(current?.wrapping_sub(previous?) & mask)
 }
 
 fn ensure_resctrl_unmounted() -> Result<(), String> {
@@ -2266,10 +2002,6 @@ fn ensure_resctrl_unmounted() -> Result<(), String> {
         "Linux resctrl is mounted at {}; refusing MSR-based RDT RMID assignment to avoid corrupting kernel-managed RMID state",
         mount_points.join(", ")
     ))
-}
-
-fn resctrl_is_mounted() -> Result<bool, String> {
-    Ok(!resctrl_mount_points()?.is_empty())
 }
 
 fn resctrl_mount_points() -> Result<Vec<String>, String> {
@@ -2342,6 +2074,19 @@ fn decode_mountinfo_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    mod regression;
+
+    fn create_resctrl_monitor_groups_with_l3_domain_mapper(
+        mount_point: &Path,
+        domains: &[RdtDomain],
+        features: &ResctrlMonitorFeatures,
+        mapper: impl FnMut(&[u32], &[String]) -> Result<Vec<String>, String>,
+    ) -> Result<Vec<ResctrlMonitorGroup>, String> {
+        let lock = ResctrlLock::acquire(mount_point)?;
+        create_resctrl_monitor_groups(&lock, domains, features, mapper)
+    }
 
     #[test]
     fn computes_event_select_value() {
@@ -2531,9 +2276,10 @@ mod tests {
             tasks_assigned: false,
         }];
 
-        let conflict = conflicting_resctrl_monitor_assignment(&domain, &assignments).unwrap();
+        let conflicts = conflicting_resctrl_monitor_assignments(&domain, &assignments);
 
-        assert_eq!(conflict, Path::new("/sys/fs/resctrl/mon_groups/other"));
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("/sys/fs/resctrl/mon_groups/other"));
     }
 
     #[test]
@@ -2583,6 +2329,7 @@ mod tests {
     fn converts_resctrl_readings_to_existing_rdt_metrics() {
         let previous = RdtReading {
             at: Instant::now(),
+            wall_time: SystemTime::now(),
             scopes: vec![RdtScopeReading {
                 conversion_factor_bytes: 1.0,
                 counters: RdtCounters {
@@ -2596,6 +2343,7 @@ mod tests {
         };
         let current = RdtReading {
             at: previous.at + Duration::from_secs(2),
+            wall_time: previous.wall_time + Duration::from_secs(2),
             scopes: vec![RdtScopeReading {
                 conversion_factor_bytes: 1.0,
                 counters: RdtCounters {
@@ -2634,6 +2382,8 @@ mod tests {
         std::fs::write(root.join("mon_data/mon_L3_00/llc_occupancy"), "100\n").unwrap();
         std::fs::write(root.join("mon_data/mon_L3_01/llc_occupancy"), "200\n").unwrap();
         let group = ResctrlMonitorGroup {
+            directory: std::fs::File::open(&root).unwrap(),
+            mount_point: root.clone(),
             cpus: vec![0],
             l3_domains: vec!["mon_L3_00".to_string(), "mon_L3_01".to_string()],
             lost_cpus: false,
@@ -2800,6 +2550,8 @@ mod tests {
         )
         .unwrap();
         let group = ResctrlMonitorGroup {
+            directory: std::fs::File::open(&root).unwrap(),
+            mount_point: root.clone(),
             cpus: vec![0],
             l3_domains: vec!["mon_L3_00".to_string(), "mon_L3_01".to_string()],
             lost_cpus: false,
@@ -2914,7 +2666,7 @@ mod tests {
         // Removing the other control group gives CPU 0 back to the root group.
         std::fs::write(root.join("cpus_list"), "0-1\n").unwrap();
         let metrics = collector
-            .sample_with_cpus_list_writer(|path, cpus| std::fs::write(path, cpus))
+            .sample_with_cpus_list_writer(write_cpu_list)
             .unwrap()
             .unwrap();
         assert!(test_scope_metrics(&metrics, 0).is_none());
@@ -3012,22 +2764,25 @@ mod tests {
     }
 
     #[test]
-    fn removes_only_exact_stale_ocellus_monitor_group_names() {
+    fn reports_only_exact_name_collisions_and_preserves_unowned_groups() {
         let root = unique_test_dir("resctrl-rdt-stale");
         std::fs::create_dir_all(root.join("mon_groups/ocellus-p0-c0-cpu0")).unwrap();
         std::fs::create_dir_all(root.join("mon_groups/ocellus-user")).unwrap();
-        let group_names = BTreeSet::from(["ocellus-p0-c0-cpu0".to_string()]);
-
-        remove_stale_ocellus_groups_by_name(&root, &group_names).unwrap();
-
-        assert!(!root.join("mon_groups/ocellus-p0-c0-cpu0").exists());
+        let (_, assignments) = discover_resctrl_groups(&root).unwrap();
+        let conflicts = conflicting_resctrl_monitor_assignments(
+            &test_domain(vec![0], test_scope()),
+            &assignments,
+        );
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("ocellus-p0-c0-cpu0"));
+        assert!(root.join("mon_groups/ocellus-p0-c0-cpu0").exists());
         assert!(root.join("mon_groups/ocellus-user").exists());
 
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn removes_stale_resctrl_groups_before_counting_free_rmids() {
+    fn empty_named_groups_are_not_proof_of_ownership_and_still_consume_rmids() {
         let root = unique_test_dir("resctrl-rdt-stale-rmid-capacity");
         let stale_path = root.join("mon_groups/ocellus-p0-c0-cpu0");
         std::fs::create_dir_all(root.join("info/L3_MON")).unwrap();
@@ -3037,20 +2792,33 @@ mod tests {
         std::fs::write(root.join("info/L3_MON/mon_features"), "llc_occupancy\n").unwrap();
         std::fs::write(stale_path.join("cpus_list"), "\n").unwrap();
         let features = ResctrlMonitorFeatures::parse_with_num_rmids("llc_occupancy\n", 2);
-        let domains = vec![test_domain(vec![0], test_scope())];
+        let domains = vec![
+            test_domain(vec![0], test_scope()),
+            test_domain(
+                vec![1],
+                RdtScope {
+                    cpu: 1,
+                    ..test_scope()
+                },
+            ),
+        ];
 
-        let groups = create_resctrl_monitor_groups_with_l3_domain_mapper(
+        let error = create_resctrl_monitor_groups_with_l3_domain_mapper(
             &root,
             &domains,
             &features,
             test_first_l3_domain_for_cpus,
         )
-        .unwrap();
+        .unwrap_err();
 
-        assert_eq!(groups.len(), 1);
+        assert!(error.contains("monitor name already in use"), "{error}");
+        assert!(
+            error.contains("no free monitor RMIDs for CPU(s) 1"),
+            "{error}"
+        );
         assert_eq!(
             std::fs::read_to_string(stale_path.join("cpus_list")).unwrap(),
-            "0\n"
+            "\n"
         );
 
         let _ = std::fs::remove_dir_all(root);
@@ -3328,7 +3096,6 @@ mod tests {
     fn scales_conversion_factor_by_snc_node_count() {
         let domain = RdtDomain {
             cpus: vec![0],
-            original_pqr_assoc: Vec::new(),
             physical_rmid: 1,
             rmid: 1,
             scope: test_scope(),
@@ -3492,7 +3259,6 @@ mod tests {
     fn test_domain(cpus: Vec<u32>, scope: RdtScope) -> RdtDomain {
         RdtDomain {
             cpus,
-            original_pqr_assoc: Vec::new(),
             physical_rmid: 1,
             rmid: 1,
             scope,
@@ -3531,8 +3297,11 @@ mod tests {
             let path = root.join(format!("mon_groups/ocellus-p0-c{cpu}-cpu{cpu}"));
             std::fs::create_dir_all(path.join("mon_data/mon_L3_00")).unwrap();
             std::fs::write(path.join("cpus_list"), format!("{cpu}\n")).unwrap();
+            std::fs::write(path.join("tasks"), "\n").unwrap();
             write_test_resctrl_counters(root, cpu, 4096, 1000, 500);
             ResctrlMonitorGroup {
+                directory: std::fs::File::open(&path).unwrap(),
+                mount_point: root.to_path_buf(),
                 cpus: vec![cpu],
                 l3_domains: vec!["mon_L3_00".to_string()],
                 lost_cpus: false,
@@ -3576,14 +3345,14 @@ mod tests {
         std::fs::write(root.join("mon_groups/ocellus-p0-c0-cpu0/cpus_list"), "\n").unwrap();
     }
 
-    fn einval_cpus_list_write(_path: &Path, _cpus: &str) -> io::Result<()> {
+    fn einval_cpus_list_write(_file: &mut File, _cpus: &str) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(
             nix::errno::Errno::EINVAL as i32,
         ))
     }
 
-    fn unexpected_cpus_list_write(path: &Path, _cpus: &str) -> io::Result<()> {
-        panic!("unexpected write to {}", path.display())
+    fn unexpected_cpus_list_write(file: &mut File, _cpus: &str) -> io::Result<()> {
+        panic!("unexpected write to {file:?}")
     }
 
     fn test_scope_metrics(metrics: &RdtMetrics, cpu: u32) -> Option<RdtScopeMetrics> {

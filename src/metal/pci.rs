@@ -5,6 +5,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use crate::metal::topology::parse_cpu_list;
+use crate::metal::ubox::UboxNodeMap;
 
 const INTEL_VENDOR_ID: u16 = 0x8086;
 const PCI_CONFIG_ROOT: &str = "/proc/bus/pci";
@@ -24,13 +25,36 @@ pub struct PciDeviceSpec {
     pub function: u8,
 }
 
+impl PciDeviceSpec {
+    pub fn location(self, bus: PciBus) -> PciLocation {
+        PciLocation {
+            bus: bus.bus,
+            device: self.device,
+            function: self.function,
+            group: bus.group,
+        }
+    }
+
+    pub fn verify_on_bus(self, bus: PciBus, vendor_device: u32) -> Result<(), String> {
+        let (vendor, device) = split_ids(vendor_device);
+        if (vendor, device) != (INTEL_VENDOR_ID, self.device_id) {
+            return Err(format!(
+                "PCI {} has {vendor:04x}:{device:04x}, expected Intel {INTEL_VENDOR_ID:04x}:{:04x}",
+                self.location(bus),
+                self.device_id
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciVendorDevice {
     pub device_id: u16,
     pub location: PciLocation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PciLocation {
     pub bus: u8,
     pub device: u8,
@@ -85,13 +109,21 @@ impl PciDevice {
     }
 
     fn open_with_options(location: PciLocation, write: bool) -> Result<Self, String> {
-        let path = pci_config_path(location);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(&path)
-            .map_err(|error| format!("failed to open {}: {error}", path.display()))?;
+        Self::open_raw(location, write).map_err(|error| open_error(location, error))
+    }
 
+    fn open_raw(location: PciLocation, write: bool) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write);
+        let file = match options.open(pci_config_path(location)) {
+            // Some kernels include the domain even for segment zero.
+            Err(error) if location.group == 0 && error.kind() == io::ErrorKind::NotFound => options
+                .open(format!(
+                    "{PCI_CONFIG_ROOT}/0000:{:02x}/{:02x}.{:x}",
+                    location.bus, location.device, location.function
+                ))?,
+            result => result?,
+        };
         Ok(Self { file, location })
     }
 
@@ -132,45 +164,27 @@ pub fn find_intel_device_matching_spec_on_bus(
     spec: PciDeviceSpec,
     bus: PciBus,
 ) -> Result<PciLocation, String> {
-    let location = PciLocation {
-        bus: bus.bus,
-        device: spec.device,
-        function: spec.function,
-        group: bus.group,
-    };
-
-    if is_matching_intel_device(location, spec.device_id) {
-        Ok(location)
-    } else {
-        Err(format!(
-            "failed to find Intel PCI device {spec:?} on bus {bus}"
-        ))
-    }
+    probe_intel_device_matching_spec_on_bus(spec, bus)?.ok_or_else(|| {
+        format!(
+            "Intel PCI device 0x{:04x} is absent at {}",
+            spec.device_id,
+            spec.location(bus)
+        )
+    })
 }
 
-pub fn find_intel_device_at_address_on_bus(
-    device: u8,
-    function: u8,
+/// For a known bus and optional function. Only a missing function is absent.
+/// A present device with a different identity is unsafe to program.
+pub fn probe_intel_device_matching_spec_on_bus(
+    spec: PciDeviceSpec,
     bus: PciBus,
-) -> Result<PciLocation, String> {
-    let location = PciLocation {
-        bus: bus.bus,
-        device,
-        function,
-        group: bus.group,
+) -> Result<Option<PciLocation>, String> {
+    let location = spec.location(bus);
+    let Some(ids) = vendor_device_id(location)? else {
+        return Ok(None);
     };
-
-    if is_intel_device(location) {
-        Ok(location)
-    } else {
-        Err(format!(
-            "failed to find Intel PCI device {device:02x}.{function:x} on bus {bus}"
-        ))
-    }
-}
-
-pub fn find_intel_devices_matching_spec(spec: PciDeviceSpec) -> Result<Vec<PciLocation>, String> {
-    find_intel_devices_matching_any_spec(&[spec])
+    spec.verify_on_bus(bus, ids)?;
+    Ok(Some(location))
 }
 
 pub fn find_intel_devices() -> Result<Vec<PciVendorDevice>, String> {
@@ -216,43 +230,69 @@ pub fn find_intel_devices_matching_device_id(device_id: u16) -> Result<Vec<PciLo
     Ok(locations)
 }
 
-pub fn find_intel_devices_matching_any_spec(
-    specs: &[PciDeviceSpec],
-) -> Result<Vec<PciLocation>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImcSocketBus {
+    pub bus: PciBus,
+    pub package_id: u32,
+}
+
+/// The bus of each package's IMC channels, by package.
+pub fn imc_socket_buses(
+    channels: &[PciDeviceSpec],
+    node_map: &UboxNodeMap,
+) -> Result<Vec<ImcSocketBus>, String> {
+    imc_socket_buses_with(
+        channels,
+        node_map,
+        pci_buses()?.into_iter().map(|(bus, _)| bus),
+        vendor_device_id,
+    )
+}
+
+fn imc_socket_buses_with(
+    channels: &[PciDeviceSpec],
+    node_map: &UboxNodeMap,
+    buses: impl IntoIterator<Item = PciBus>,
+    mut probe: impl FnMut(PciLocation) -> Result<Option<u32>, String>,
+) -> Result<Vec<ImcSocketBus>, String> {
     let mut locations = Vec::new();
-
-    for entry in std::fs::read_dir(PCI_CONFIG_ROOT)
-        .map_err(|error| format!("failed to read {PCI_CONFIG_ROOT}: {error}"))?
-    {
-        let entry =
-            entry.map_err(|error| format!("failed to read {PCI_CONFIG_ROOT} entry: {error}"))?;
-        if !entry
-            .file_type()
-            .map_err(|error| format!("failed to read PCI entry type: {error}"))?
-            .is_dir()
-        {
-            continue;
-        }
-
-        let Some(bus) = parse_pci_bus_dir(&entry.file_name()) else {
-            continue;
-        };
-        for spec in specs {
-            let location = PciLocation {
-                bus: bus.bus,
-                device: spec.device,
-                function: spec.function,
-                group: bus.group,
-            };
-
-            if is_matching_intel_device(location, spec.device_id) {
-                locations.push(location);
-                break;
-            }
-        }
+    for bus in buses {
+        locations.extend(matching_locations_on_bus(bus, channels, &mut probe)?);
     }
 
+    // Keep one representative per segment and bus for the UBOX package checks.
     sort_and_dedup_locations(&mut locations);
+    locations.dedup_by_key(|location| (location.group, location.bus));
+    let socket_devices = node_map.socket_devices(&locations, "IMC")?;
+
+    Ok(socket_devices
+        .into_iter()
+        .map(|(package_id, location)| ImcSocketBus {
+            bus: PciBus {
+                bus: location.bus,
+                group: location.group,
+            },
+            package_id,
+        })
+        .collect())
+}
+
+// During a search across all buses the same address can legitimately hold
+// an unrelated device. Check every candidate, including later channels.
+fn matching_locations_on_bus(
+    bus: PciBus,
+    specs: &[PciDeviceSpec],
+    mut probe: impl FnMut(PciLocation) -> Result<Option<u32>, String>,
+) -> Result<Vec<PciLocation>, String> {
+    let mut locations = Vec::new();
+    for &spec in specs {
+        let location = spec.location(bus);
+        if let Some(ids) = probe(location)?
+            && split_ids(ids) == (INTEL_VENDOR_ID, spec.device_id)
+        {
+            locations.push(location);
+        }
+    }
     Ok(locations)
 }
 
@@ -274,39 +314,52 @@ impl fmt::Display for PciBus {
     }
 }
 
-fn scan_pci_devices(mut on_intel_device: impl FnMut(PciLocation, u16)) -> Result<(), String> {
+fn pci_buses() -> Result<Vec<(PciBus, PathBuf)>, String> {
+    let mut buses = Vec::new();
     for entry in std::fs::read_dir(PCI_CONFIG_ROOT)
         .map_err(|error| format!("failed to read {PCI_CONFIG_ROOT}: {error}"))?
     {
         let entry =
             entry.map_err(|error| format!("failed to read {PCI_CONFIG_ROOT} entry: {error}"))?;
-        if !entry
-            .file_type()
-            .map_err(|error| format!("failed to read PCI entry type: {error}"))?
-            .is_dir()
+        if let Some(bus) = parse_pci_bus_dir(&entry.file_name())
+            && entry
+                .file_type()
+                .map_err(|error| {
+                    format!(
+                        "failed to read PCI entry type at {}: {error}",
+                        entry.path().display()
+                    )
+                })?
+                .is_dir()
         {
-            continue;
+            buses.push((bus, entry.path()));
         }
+    }
+    Ok(buses)
+}
 
-        let Some(bus) = parse_pci_bus_dir(&entry.file_name()) else {
-            continue;
-        };
-
-        for device_entry in std::fs::read_dir(entry.path()).map_err(|error| {
+fn scan_pci_devices(mut on_intel_device: impl FnMut(PciLocation, u16)) -> Result<(), String> {
+    for (bus, path) in pci_buses()? {
+        for device_entry in std::fs::read_dir(&path).map_err(|error| {
             format!(
                 "failed to read PCI bus directory {}: {error}",
-                entry.path().display()
+                path.display()
             )
         })? {
             let device_entry = device_entry.map_err(|error| {
                 format!(
                     "failed to read PCI bus directory {} entry: {error}",
-                    entry.path().display()
+                    path.display()
                 )
             })?;
             if !device_entry
                 .file_type()
-                .map_err(|error| format!("failed to read PCI device entry type: {error}"))?
+                .map_err(|error| {
+                    format!(
+                        "failed to read PCI device entry type at {}: {error}",
+                        device_entry.path().display()
+                    )
+                })?
                 .is_file()
             {
                 continue;
@@ -323,9 +376,10 @@ fn scan_pci_devices(mut on_intel_device: impl FnMut(PciLocation, u16)) -> Result
                 group: bus.group,
             };
 
-            if let Some((vendor_id, device_id)) = vendor_device_ids(location)
-                && vendor_id == INTEL_VENDOR_ID
-            {
+            let ids = vendor_device_id(location)?
+                .ok_or_else(|| format!("PCI {location} disappeared during enumeration"))?;
+            let (vendor_id, device_id) = split_ids(ids);
+            if vendor_id == INTEL_VENDOR_ID {
                 on_intel_device(location, device_id);
             }
         }
@@ -353,29 +407,40 @@ fn sort_and_dedup_locations(locations: &mut Vec<PciLocation>) {
     });
 }
 
-fn is_matching_intel_device(location: PciLocation, expected_device_id: u16) -> bool {
-    let Some((vendor_id, device_id)) = vendor_device_ids(location) else {
-        return false;
-    };
-
-    vendor_id == INTEL_VENDOR_ID && device_id == expected_device_id
+fn open_error(location: PciLocation, error: io::Error) -> String {
+    format!("failed to open PCI {location} under {PCI_CONFIG_ROOT}: {error}")
 }
 
-fn is_intel_device(location: PciLocation) -> bool {
-    vendor_device_ids(location).is_some_and(|(vendor_id, _)| vendor_id == INTEL_VENDOR_ID)
+fn split_ids(ids: u32) -> (u16, u16) {
+    (ids as u16, (ids >> 16) as u16)
 }
 
-fn vendor_device_ids(location: PciLocation) -> Option<(u16, u16)> {
-    let Ok(device) = PciDevice::open_readonly(location) else {
-        return None;
-    };
-    let Ok(vendor_device) = device.read_u32(PCI_VENDOR_DEVICE_OFFSET) else {
-        return None;
-    };
+/// The vendor/device dword, or None if the PCI function does not exist.
+pub fn vendor_device_id(location: PciLocation) -> Result<Option<u32>, String> {
+    read_identity(location, PciDevice::open_raw(location, false), |device| {
+        device.read_u32_raw(PCI_VENDOR_DEVICE_OFFSET)
+    })
+}
 
-    let vendor_id = (vendor_device & 0xffff) as u16;
-    let device_id = (vendor_device >> 16) as u16;
-    Some((vendor_id, device_id))
+fn read_identity<D>(
+    location: PciLocation,
+    opened: io::Result<D>,
+    read: impl FnOnce(D) -> io::Result<u32>,
+) -> Result<Option<u32>, String> {
+    let device = match opened {
+        Ok(device) => device,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(open_error(location, error)),
+    };
+    let ids = read(device).map_err(|error| {
+        format!("failed to read PCI {location} vendor/device ID at offset 0x0: {error}")
+    })?;
+    if ids == u32::MAX {
+        return Err(format!(
+            "PCI {location} returned all ones for its vendor/device ID at offset 0x0"
+        ));
+    }
+    Ok(Some(ids))
 }
 
 fn parse_pci_bus_dir(name: &std::ffi::OsStr) -> Option<PciBus> {
@@ -421,6 +486,170 @@ fn pci_sysfs_path(location: PciLocation) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metal::arch::skx::pci::IMC_CHANNELS;
+    use crate::metal::ubox::{SKYLAKE_UBOX, tests::fake_node_map};
+
+    const BUS: PciBus = PciBus {
+        group: 1,
+        bus: 0x7f,
+    };
+    const CHANNEL: PciDeviceSpec = PciDeviceSpec {
+        device: 20,
+        function: 0,
+        device_id: 0x2fb0,
+    };
+
+    #[test]
+    fn only_a_missing_function_is_an_absent_probe() {
+        let location = CHANNEL.location(BUS);
+        let open_error = |kind| {
+            read_identity(
+                location,
+                Err::<(), _>(io::Error::from(kind)),
+                |_| unreachable!(),
+            )
+        };
+        assert_eq!(open_error(io::ErrorKind::NotFound), Ok(None));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            let error = open_error(kind).unwrap_err();
+            assert!(
+                error.contains("open PCI 0001:7f:14.0")
+                    && error.contains(&io::Error::from(kind).to_string()),
+                "{error}"
+            );
+        }
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            let error =
+                read_identity(location, Ok(()), |_| Err(io::Error::from(kind))).unwrap_err();
+            assert!(
+                error.contains("read PCI 0001:7f:14.0")
+                    && error.contains("offset 0x0")
+                    && error.contains(&io::Error::from(kind).to_string()),
+                "{error}"
+            );
+        }
+        assert!(read_identity(location, Ok(()), |_| Ok(u32::MAX)).is_err());
+        assert_eq!(
+            read_identity(location, Ok(()), |_| Ok(0x2fb0_8086)),
+            Ok(Some(0x2fb0_8086))
+        );
+    }
+
+    #[test]
+    fn scans_later_channels_and_propagates_their_read_errors() {
+        let second = PciDeviceSpec {
+            function: 1,
+            device_id: 0x2fb1,
+            ..CHANNEL
+        };
+        let specs = [CHANNEL, second];
+        let matches = matching_locations_on_bus(BUS, &specs, |location| {
+            Ok(Some(if location.function == 0 {
+                0x2fb0_8086
+            } else {
+                0x2fb1_8086
+            }))
+        })
+        .unwrap();
+        assert_eq!(matches, [CHANNEL.location(BUS), second.location(BUS)]);
+        for other in [None, Some(0x2fb0_1234), Some(0x6fb0_8086)] {
+            assert!(
+                matching_locations_on_bus(BUS, &specs, |_| Ok(other))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let error = matching_locations_on_bus(BUS, &specs, |location| {
+            read_identity(location, Ok(()), |_| match location.function {
+                0 => Ok(0x2fb0_8086),
+                _ => Err(io::Error::other("injected I/O failure")),
+            })
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("0001:7f:14.1") && error.contains("injected I/O failure"),
+            "{error}"
+        );
+    }
+
+    fn bus(bus: u8) -> PciBus {
+        PciBus { group: 0, bus }
+    }
+
+    fn skx_channel(location: PciLocation) -> Option<u32> {
+        match (location.device, location.function) {
+            (10 | 12, 2) => Some(0x2042_8086),
+            (10 | 12, 6) => Some(0x2046_8086),
+            (11 | 13, 2) => Some(0x204a_8086),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn skx_rejects_an_extra_bus_matching_only_the_second_channel() {
+        let map = fake_node_map(SKYLAKE_UBOX, &[0x10], &[0], 0, &[0]).unwrap();
+        let scan = |second_channel: Result<Option<u32>, String>| {
+            imc_socket_buses_with(
+                &IMC_CHANNELS,
+                &map,
+                [bus(0x10), bus(0x11)],
+                |location| match (location.bus, location.device, location.function) {
+                    (0x10, _, _) => Ok(skx_channel(location)),
+                    (0x11, 10, 6) => second_channel.clone(),
+                    _ => Ok(None),
+                },
+            )
+        };
+        let error = scan(Ok(Some(0x2046_8086))).unwrap_err();
+        assert!(
+            error.contains("0000:10:0a.2")
+                && error.contains("0000:11:0a.6")
+                && error.contains("both map to package 0"),
+            "{error}"
+        );
+        assert_eq!(scan(Ok(None)).unwrap().len(), 1);
+        let failure = "failed to read PCI 0000:11:0a.6".to_string();
+        assert_eq!(scan(Err(failure.clone())), Err(failure));
+    }
+
+    #[test]
+    fn skx_groups_six_channels_per_bus_in_ubox_package_order() {
+        let single = fake_node_map(SKYLAKE_UBOX, &[0x10], &[0], 0, &[0]).unwrap();
+        let mut probes = Vec::new();
+        let sockets = imc_socket_buses_with(&IMC_CHANNELS, &single, [bus(0x10)], |location| {
+            probes.push((location.device, location.function));
+            Ok(skx_channel(location))
+        })
+        .unwrap();
+        assert_eq!(
+            probes,
+            [(10, 2), (10, 6), (11, 2), (12, 2), (12, 6), (13, 2)]
+        );
+        let socket = |package_id, id| ImcSocketBus {
+            bus: bus(id),
+            package_id,
+        };
+        assert_eq!(sockets, [socket(0, 0x10)]);
+
+        let map = fake_node_map(SKYLAKE_UBOX, &[0, 0x80], &[1, 0], 0b001_000, &[0, 1]).unwrap();
+        let scan = |buses: &[PciBus]| {
+            imc_socket_buses_with(&IMC_CHANNELS, &map, buses.iter().copied(), |location| {
+                Ok(skx_channel(location))
+            })
+        };
+        for buses in [[bus(0x10), bus(0x90)], [bus(0x90), bus(0x10)]] {
+            assert_eq!(scan(&buses).unwrap(), [socket(0, 0x90), socket(1, 0x10)]);
+        }
+        let error = scan(&[bus(0x10)]).unwrap_err();
+        assert!(
+            error.contains("packages [1] for packages {0, 1}"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn builds_zero_group_pci_path() {

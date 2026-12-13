@@ -1,96 +1,30 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
-use prometheus_client::registry::Registry;
-
-use crate::arch::{Architecture, IntelServerCpuModel};
-use crate::metal::msr::Msr;
-use crate::metrics::pcu::{
-    PcuClockMetrics, PcuCoreCState, PcuCoreCStateMetrics, PcuCycleRatioMetrics,
-    PcuFrequencyLimitMetrics, PcuFrequencyLimitReason, PcuPackageCStateLabels,
-    PcuPackageFrequencyLimitLabels, PcuPackageLabels, PcuPackageScope,
-    PcuPackageThermalThrottleLabels, PcuThermalThrottleSource, cycle_ratio, occupancy_average,
-    register_frequency,
+pub use super::multiplexed::PackagePrometheusMetrics as SnbPcuPrometheusMetrics;
+use super::multiplexed::{
+    EventKind as SnbPcuEventKind, Metrics, Package, Unit, package_leaders, read_counters,
+    sample_groups,
 };
-use crate::metrics::uncore::hsx::HsxUncoreScope;
-use crate::metrics::uncore::skx::wrapping_delta;
+use super::{PcuCoreCState, PcuFrequencyLimitReason, PcuPackageScope, PcuThermalThrottleSource};
+use crate::arch::Architecture;
+use crate::metal::arch::skx::pmon;
+use crate::metal::msr::Msr;
+use crate::metrics::uncore::snb::SnbArchitecture as SnbPcuArchitecture;
 
 const COUNTER_COUNT: usize = 4;
-const COUNTER_WIDTH: u32 = 48;
 const PCU_COUNTER_BASE: u64 = 0xc36;
 const PCU_CONTROL_BASE: u64 = 0xc30;
 const PCU_BOX_CONTROL: u64 = 0xc24;
 const PCU_FILTER: u64 = 0xc34;
-const UNIT_COUNTER_RESET_BIT: u64 = 1 << 1;
-const UNIT_CONTROL_RESET_BIT: u64 = 1 << 0;
-const UNIT_FREEZE_BIT: u64 = 1 << 8;
-const UNIT_FREEZE_ENABLE_BIT: u64 = 1 << 16;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnbPcuArchitecture {
-    Ivb,
-    Snb,
-}
 
 impl SnbPcuArchitecture {
-    fn from_model(model: IntelServerCpuModel) -> Option<Self> {
-        match model {
-            IntelServerCpuModel::IvyTown => Some(Self::Ivb),
-            IntelServerCpuModel::SandyBridgeEp => Some(Self::Snb),
-            _ => None,
-        }
-    }
-
-    fn event_groups(self) -> &'static [SnbPcuEventGroup] {
+    fn pcu_event_groups(self) -> &'static [SnbPcuEventGroup] {
         match self {
             Self::Ivb => &IVB_PCU_EVENT_GROUPS,
             Self::Snb => &SNB_PCU_EVENT_GROUPS,
         }
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Ivb => "Ivy Bridge-EP",
-            Self::Snb => "Sandy Bridge-EP",
-        }
-    }
-
-    const fn unit_freeze(self) -> u64 {
-        UNIT_FREEZE_BIT | self.unit_freeze_enable()
-    }
-
-    const fn unit_freeze_and_reset(self) -> u64 {
-        UNIT_CONTROL_RESET_BIT
-            | UNIT_COUNTER_RESET_BIT
-            | UNIT_FREEZE_BIT
-            | self.unit_freeze_enable()
-    }
-
-    const fn unit_freeze_enable(self) -> u64 {
-        match self {
-            Self::Ivb => 0,
-            Self::Snb => UNIT_FREEZE_ENABLE_BIT,
-        }
-    }
-
-    const fn unit_unfreeze(self) -> u64 {
-        self.unit_freeze_enable()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SnbPcuEventKind {
-    Clockticks,
-    CoreCState(PcuCoreCState),
-    FrequencyLimit(PcuFrequencyLimitReason),
-    FrequencyTransition,
-    MemoryPhaseShedding,
-    PackageCState(PcuCoreCState),
-    ThermalThrottle(PcuThermalThrottleSource),
-    Unused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,26 +137,7 @@ const SNB_PCU_EVENT_GROUPS: [SnbPcuEventGroup; 4] = [
 
 const IVB_PCU_EVENT_GROUPS: [SnbPcuEventGroup; 5] = [
     SNB_PCU_EVENT_GROUPS[0],
-    SnbPcuEventGroup {
-        events: [
-            SnbPcuEventSpec::new(
-                SnbPcuEventKind::FrequencyLimit(PcuFrequencyLimitReason::Power),
-                0x05,
-            ),
-            SnbPcuEventSpec::new(
-                SnbPcuEventKind::FrequencyLimit(PcuFrequencyLimitReason::Thermal),
-                0x04,
-            ),
-            SnbPcuEventSpec::new(
-                SnbPcuEventKind::FrequencyLimit(PcuFrequencyLimitReason::Os),
-                0x06,
-            ),
-            SnbPcuEventSpec::new(
-                SnbPcuEventKind::FrequencyLimit(PcuFrequencyLimitReason::Current),
-                0x07,
-            ),
-        ],
-    },
+    SNB_PCU_EVENT_GROUPS[1],
     SnbPcuEventGroup {
         events: [
             SnbPcuEventSpec::new(SnbPcuEventKind::FrequencyTransition, 0x60),
@@ -249,127 +164,13 @@ const IVB_PCU_EVENT_GROUPS: [SnbPcuEventGroup; 5] = [
     },
 ];
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct SnbPcuMetrics {
-    pub clocks: Vec<PcuClockMetrics<PcuPackageScope>>,
-    pub core_c_states: Vec<PcuCoreCStateMetrics<PcuPackageScope>>,
-    pub frequency_limits: Vec<PcuFrequencyLimitMetrics<PcuPackageScope>>,
-    pub frequency_transition: Vec<PcuCycleRatioMetrics<PcuPackageScope, &'static str>>,
-    pub memory_phase_shedding: Vec<PcuCycleRatioMetrics<PcuPackageScope, &'static str>>,
-    pub package_c_states: Vec<crate::metrics::pcu::PcuPackageCStateMetrics<PcuPackageScope>>,
-    pub thermal_throttles: Vec<PcuCycleRatioMetrics<PcuPackageScope, PcuThermalThrottleSource>>,
-}
-
-impl SnbPcuMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<PcuPackageScope, BTreeMap<SnbPcuEventKind, SnbPcuMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut clocks = Vec::new();
-        let mut core_c_states = Vec::new();
-        let mut frequency_limits = Vec::new();
-        let mut frequency_transition = Vec::new();
-        let mut memory_phase_shedding = Vec::new();
-        let mut package_c_states = Vec::new();
-        let mut thermal_throttles = Vec::new();
-
-        for (scope, measurements) in measurements {
-            let clockticks = required_measurement(&measurements, SnbPcuEventKind::Clockticks)?;
-            clocks.push(PcuClockMetrics {
-                frequency_hz: event_rate(clockticks),
-                scope,
-            });
-
-            for c_state in [PcuCoreCState::C0, PcuCoreCState::C3, PcuCoreCState::C6] {
-                if let Some(measurement) = measurements.get(&SnbPcuEventKind::CoreCState(c_state)) {
-                    core_c_states.push(PcuCoreCStateMetrics {
-                        average_cores: occupancy_average(measurement.value, measurement.ticks),
-                        c_state,
-                        scope,
-                    });
-                }
-            }
-
-            for reason in [
-                PcuFrequencyLimitReason::Power,
-                PcuFrequencyLimitReason::Thermal,
-                PcuFrequencyLimitReason::Os,
-                PcuFrequencyLimitReason::Current,
-                PcuFrequencyLimitReason::IoP,
-                PcuFrequencyLimitReason::PerfP,
-            ] {
-                if let Some(measurement) =
-                    measurements.get(&SnbPcuEventKind::FrequencyLimit(reason))
-                {
-                    frequency_limits.push(PcuFrequencyLimitMetrics {
-                        ratio: cycle_ratio(measurement.value, measurement.ticks),
-                        reason,
-                        scope,
-                    });
-                }
-            }
-
-            if let Some(measurement) = measurements.get(&SnbPcuEventKind::FrequencyTransition) {
-                frequency_transition.push(PcuCycleRatioMetrics {
-                    ratio: cycle_ratio(measurement.value, measurement.ticks),
-                    scope,
-                    source: "frequency_transition",
-                });
-            }
-
-            if let Some(measurement) = measurements.get(&SnbPcuEventKind::MemoryPhaseShedding) {
-                memory_phase_shedding.push(PcuCycleRatioMetrics {
-                    ratio: cycle_ratio(measurement.value, measurement.ticks),
-                    scope,
-                    source: "memory_phase_shedding",
-                });
-            }
-
-            for c_state in [PcuCoreCState::C0, PcuCoreCState::C3, PcuCoreCState::C6] {
-                if let Some(measurement) =
-                    measurements.get(&SnbPcuEventKind::PackageCState(c_state))
-                {
-                    package_c_states.push(crate::metrics::pcu::PcuPackageCStateMetrics {
-                        c_state,
-                        ratio: cycle_ratio(measurement.value, measurement.ticks),
-                        scope,
-                    });
-                }
-            }
-
-            for source in [
-                PcuThermalThrottleSource::InternalProchot,
-                PcuThermalThrottleSource::ExternalProchot,
-                PcuThermalThrottleSource::VrHot,
-            ] {
-                if let Some(measurement) =
-                    measurements.get(&SnbPcuEventKind::ThermalThrottle(source))
-                {
-                    thermal_throttles.push(PcuCycleRatioMetrics {
-                        ratio: cycle_ratio(measurement.value, measurement.ticks),
-                        scope,
-                        source,
-                    });
-                }
-            }
-        }
-
-        Ok(Self {
-            clocks,
-            core_c_states,
-            frequency_limits,
-            frequency_transition,
-            memory_phase_shedding,
-            package_c_states,
-            thermal_throttles,
-        })
-    }
-}
+pub type SnbPcuMetrics = Metrics<PcuPackageScope>;
 
 #[derive(Debug)]
 pub struct SnbPcuCollector {
     architecture: SnbPcuArchitecture,
     next_group: usize,
-    packages: Vec<SnbPcuPackage>,
+    packages: Vec<Package<PcuPackageScope, SnbPcuUnit>>,
 }
 
 impl SnbPcuCollector {
@@ -378,8 +179,12 @@ impl SnbPcuCollector {
         let architecture = SnbPcuArchitecture::from_model(model).ok_or_else(|| {
             format!("Sandy/Ivy Bridge-EP PCU collection is not supported for {model:?}")
         })?;
-        let packages = discover_packages(architecture)?;
-        probe_writable_msrs(&packages)?;
+        let mut packages = Vec::new();
+        for (scope, cpu) in package_leaders()? {
+            let unit = SnbPcuUnit { architecture, cpu };
+            unit.probe_writable()?;
+            packages.push(Package { scope, unit });
+        }
 
         Ok(Self {
             architecture,
@@ -395,52 +200,13 @@ impl SnbPcuCollector {
                 self.architecture.name()
             ));
         }
-
-        let mut measurements = SnbPcuMeasurementAccumulator::new();
-        let groups = self.architecture.event_groups();
-        let slice_count = groups.len();
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let clock_group = groups[0];
-
-        program_packages(&self.packages, clock_group)?;
-
-        let started_at = Instant::now();
-        unfreeze_packages(&self.packages)?;
-        tokio::time::sleep(slice_duration).await;
-        freeze_packages(&self.packages)?;
-
-        read_packages(
+        sample_groups(
             &self.packages,
-            started_at.elapsed(),
-            clock_group,
-            None,
-            &mut measurements,
-        )?;
-
-        let clock_estimates = measurements.clock_estimates()?;
-        let multiplexed_groups = &groups[1..];
-
-        for offset in 0..multiplexed_groups.len() {
-            let group = multiplexed_groups[(self.next_group + offset) % multiplexed_groups.len()];
-            program_packages(&self.packages, group)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(&self.packages)?;
-            tokio::time::sleep(slice_duration).await;
-            freeze_packages(&self.packages)?;
-
-            read_packages(
-                &self.packages,
-                started_at.elapsed(),
-                group,
-                Some(&clock_estimates),
-                &mut measurements,
-            )?;
-        }
-
-        self.next_group = (self.next_group + 1) % multiplexed_groups.len();
-
-        SnbPcuMetrics::from_measurements(measurements.into_measurements())
+            self.architecture.pcu_event_groups(),
+            &mut self.next_group,
+            interval,
+        )
+        .await
     }
 }
 
@@ -451,246 +217,50 @@ struct SnbPcuUnit {
 }
 
 impl SnbPcuUnit {
-    fn freeze(self) -> Result<(), String> {
-        self.write_unit_control(self.architecture.unit_freeze())
-    }
-
-    fn freeze_and_reset(self) -> Result<(), String> {
-        self.write_unit_control(self.architecture.unit_freeze_and_reset())
-    }
-
-    fn program(self, group: SnbPcuEventGroup) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        msr.write(PCU_FILTER, 0)?;
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            msr.write(pcu_control_offset(counter_index), counter_control(event))?;
-        }
-        Ok(())
-    }
-
-    fn read(self, group: SnbPcuEventGroup) -> Result<SnbPcuUnitReading, String> {
-        let mut counters = BTreeMap::new();
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            if !matches!(event.kind, SnbPcuEventKind::Unused) {
-                counters.insert(
-                    event.kind,
-                    mask_counter(
-                        Msr::open_readonly(self.cpu)?.read(pcu_counter_offset(counter_index))?,
-                    ),
-                );
-            }
-        }
-        Ok(SnbPcuUnitReading { counters })
-    }
-
-    fn unfreeze(self) -> Result<(), String> {
-        self.write_unit_control(self.architecture.unit_unfreeze())
-    }
-
-    fn write_unit_control(self, value: u64) -> Result<(), String> {
-        Msr::open(self.cpu)?.write(PCU_BOX_CONTROL, value)
-    }
-
     fn probe_writable(self) -> Result<(), String> {
         let msr = Msr::open(self.cpu)?;
-        msr.write(PCU_BOX_CONTROL, self.architecture.unit_freeze())?;
+        msr.write(PCU_BOX_CONTROL, u64::from(self.architecture.unit_freeze()))?;
         msr.write(PCU_FILTER, 0)?;
         msr.write(PCU_CONTROL_BASE, 0)?;
         Ok(())
     }
 }
 
-#[derive(Debug)]
-struct SnbPcuPackage {
-    scope: PcuPackageScope,
-    unit: SnbPcuUnit,
-}
+impl Unit for SnbPcuUnit {
+    type Group = SnbPcuEventGroup;
 
-#[derive(Debug)]
-struct SnbPcuUnitReading {
-    counters: BTreeMap<SnbPcuEventKind, u64>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnbPcuMeasurement {
-    running: Duration,
-    ticks: u64,
-    value: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnbPcuClockEstimate {
-    running: Duration,
-    ticks: u64,
-}
-
-impl SnbPcuClockEstimate {
-    fn ticks_for(self, running: Duration) -> u64 {
-        if self.running.is_zero() {
-            return 0;
-        }
-
-        (self.ticks as f64 * running.as_secs_f64() / self.running.as_secs_f64()) as u64
-    }
-}
-
-#[derive(Debug, Default)]
-struct SnbPcuMeasurementAccumulator {
-    measurements: BTreeMap<PcuPackageScope, BTreeMap<SnbPcuEventKind, SnbPcuMeasurement>>,
-}
-
-impl SnbPcuMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
+    fn freeze(&self) -> Result<(), String> {
+        Msr::open(self.cpu)?.write(PCU_BOX_CONTROL, u64::from(self.architecture.unit_freeze()))
     }
 
-    fn add(
-        &mut self,
-        scope: PcuPackageScope,
-        kind: SnbPcuEventKind,
-        value: u64,
-        ticks: u64,
-        running: Duration,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|measurement| {
-                measurement.value += value;
-                measurement.ticks += ticks;
-                measurement.running += running;
-            })
-            .or_insert(SnbPcuMeasurement {
-                running,
-                ticks,
-                value,
-            });
+    fn program(&self, group: SnbPcuEventGroup) -> Result<(), String> {
+        let msr = Msr::open(self.cpu)?;
+        msr.write(
+            PCU_BOX_CONTROL,
+            u64::from(self.architecture.unit_freeze_and_reset()),
+        )?;
+        msr.write(PCU_FILTER, 0)?;
+        for (counter_index, event) in group.events.into_iter().enumerate() {
+            msr.write(
+                PCU_CONTROL_BASE + counter_index as u64,
+                counter_control(event),
+            )?;
+        }
+        Ok(())
     }
 
-    fn clock_estimates(&self) -> Result<BTreeMap<PcuPackageScope, SnbPcuClockEstimate>, String> {
-        let mut estimates = BTreeMap::new();
-
-        for (scope, measurements) in &self.measurements {
-            let clockticks = required_measurement(measurements, SnbPcuEventKind::Clockticks)?;
-            estimates.insert(
-                *scope,
-                SnbPcuClockEstimate {
-                    running: clockticks.running,
-                    ticks: clockticks.value,
-                },
-            );
-        }
-
-        Ok(estimates)
+    fn read(&self, group: SnbPcuEventGroup) -> Result<BTreeMap<SnbPcuEventKind, u64>, String> {
+        let msr = Msr::open_readonly(self.cpu)?;
+        read_counters(group.events.map(|event| event.kind), |index| {
+            msr.read(PCU_COUNTER_BASE + index as u64)
+        })
     }
 
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<PcuPackageScope, BTreeMap<SnbPcuEventKind, SnbPcuMeasurement>> {
-        self.measurements
-    }
-}
-
-#[derive(Debug)]
-pub struct SnbPcuPrometheusMetrics {
-    core_c_state_average_cores: Family<PcuPackageCStateLabels, Gauge<f64, AtomicU64>>,
-    frequency: Family<PcuPackageLabels, Gauge<f64, AtomicU64>>,
-    frequency_limit_ratio: Family<PcuPackageFrequencyLimitLabels, Gauge<f64, AtomicU64>>,
-    frequency_transition_ratio: Family<PcuPackageLabels, Gauge<f64, AtomicU64>>,
-    memory_phase_shedding_ratio: Family<PcuPackageLabels, Gauge<f64, AtomicU64>>,
-    package_c_state_ratio: Family<PcuPackageCStateLabels, Gauge<f64, AtomicU64>>,
-    thermal_throttle_ratio: Family<PcuPackageThermalThrottleLabels, Gauge<f64, AtomicU64>>,
-}
-
-impl SnbPcuPrometheusMetrics {
-    pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            core_c_state_average_cores: Family::default(),
-            frequency: register_frequency(registry, "Interval-derived PCU PCLK frequency in hertz"),
-            frequency_limit_ratio: Family::default(),
-            frequency_transition_ratio: Family::default(),
-            memory_phase_shedding_ratio: Family::default(),
-            package_c_state_ratio: Family::default(),
-            thermal_throttle_ratio: Family::default(),
-        };
-
-        registry.register(
-            "ocellus_pcu_core_c_state_average_cores",
-            "Average number of cores in the PCU-observed core C-state during the interval",
-            metrics.core_c_state_average_cores.clone(),
-        );
-        registry.register(
-            "ocellus_pcu_frequency_limit_ratio",
-            "Ratio of PCU cycles where the given reason limited processor frequency",
-            metrics.frequency_limit_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_pcu_frequency_transition_ratio",
-            "Ratio of PCU cycles spent changing processor frequency",
-            metrics.frequency_transition_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_pcu_memory_phase_shedding_ratio",
-            "Ratio of PCU cycles with memory phase shedding active",
-            metrics.memory_phase_shedding_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_pcu_package_c_state_ratio",
-            "Ratio of PCU cycles spent in the package C-state",
-            metrics.package_c_state_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_pcu_thermal_throttle_ratio",
-            "Ratio of PCU cycles spent under the thermal throttle source",
-            metrics.thermal_throttle_ratio.clone(),
-        );
-
-        metrics
-    }
-
-    pub fn update(&self, metrics: SnbPcuMetrics) {
-        for metric in metrics.clocks {
-            self.frequency
-                .get_or_create(&PcuPackageLabels::new(metric.scope))
-                .set(metric.frequency_hz);
-        }
-        for metric in metrics.core_c_states {
-            self.core_c_state_average_cores
-                .get_or_create(&PcuPackageCStateLabels::new(metric.scope, metric.c_state))
-                .set(metric.average_cores);
-        }
-        for metric in metrics.frequency_limits {
-            self.frequency_limit_ratio
-                .get_or_create(&PcuPackageFrequencyLimitLabels::new(
-                    metric.scope,
-                    metric.reason,
-                ))
-                .set(metric.ratio);
-        }
-        for metric in metrics.frequency_transition {
-            self.frequency_transition_ratio
-                .get_or_create(&PcuPackageLabels::new(metric.scope))
-                .set(metric.ratio);
-        }
-        for metric in metrics.memory_phase_shedding {
-            self.memory_phase_shedding_ratio
-                .get_or_create(&PcuPackageLabels::new(metric.scope))
-                .set(metric.ratio);
-        }
-        for metric in metrics.package_c_states {
-            self.package_c_state_ratio
-                .get_or_create(&PcuPackageCStateLabels::new(metric.scope, metric.c_state))
-                .set(metric.ratio);
-        }
-        for metric in metrics.thermal_throttles {
-            self.thermal_throttle_ratio
-                .get_or_create(&PcuPackageThermalThrottleLabels::new(
-                    metric.scope,
-                    metric.source,
-                ))
-                .set(metric.ratio);
-        }
+    fn unfreeze(&self) -> Result<(), String> {
+        Msr::open(self.cpu)?.write(
+            PCU_BOX_CONTROL,
+            u64::from(self.architecture.unit_unfreeze()),
+        )
     }
 }
 
@@ -699,170 +269,216 @@ fn counter_control(event: SnbPcuEventSpec) -> u64 {
         return 0;
     }
 
-    u64::from(event.event)
+    u64::from(pmon::counter_control(event.event, 0, true))
         | (u64::from(event.occ_sel) << 14)
-        | ((event.ext_sel as u64) << 21)
-        | (1 << 17)
-        | (1 << 20)
-        | (1 << 22)
-}
-
-fn discover_packages(architecture: SnbPcuArchitecture) -> Result<Vec<SnbPcuPackage>, String> {
-    let packages = package_leaders()?
-        .into_iter()
-        .map(|(scope, cpu)| SnbPcuPackage {
-            scope,
-            unit: SnbPcuUnit { architecture, cpu },
-        })
-        .collect::<Vec<_>>();
-
-    if packages.is_empty() {
-        return Err("failed to discover any Sandy/Ivy Bridge-EP PCU packages".to_string());
-    }
-
-    Ok(packages)
-}
-
-fn package_leaders() -> Result<Vec<(PcuPackageScope, u32)>, String> {
-    let mut leaders = BTreeMap::new();
-
-    for topology in crate::metal::topology::cpu_topologies()? {
-        let package_id = topology
-            .level_id(crate::metal::topology::TopologyLevelKind::Package)
-            .ok_or_else(|| "CPU topology is missing package level".to_string())?;
-        leaders
-            .entry(PcuPackageScope::from_hsx_scope(HsxUncoreScope {
-                package_id,
-            }))
-            .or_insert(topology.cpu);
-    }
-
-    if leaders.is_empty() {
-        return Err("failed to discover any CPU package leaders".to_string());
-    }
-
-    Ok(leaders.into_iter().collect())
-}
-
-fn event_rate(measurement: &SnbPcuMeasurement) -> f64 {
-    let elapsed = measurement.running.as_secs_f64();
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        measurement.value as f64 / elapsed
-    }
-}
-
-fn freeze_packages(packages: &[SnbPcuPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.freeze()?;
-    }
-    Ok(())
-}
-
-fn mask_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << COUNTER_WIDTH) - 1)
-}
-
-const fn pcu_control_offset(counter_index: usize) -> u64 {
-    PCU_CONTROL_BASE + counter_index as u64
-}
-
-const fn pcu_counter_offset(counter_index: usize) -> u64 {
-    PCU_COUNTER_BASE + counter_index as u64
-}
-
-fn probe_writable_msrs(packages: &[SnbPcuPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.probe_writable()?;
-    }
-    Ok(())
-}
-
-fn program_packages(packages: &[SnbPcuPackage], group: SnbPcuEventGroup) -> Result<(), String> {
-    for package in packages {
-        package.unit.freeze_and_reset()?;
-        package.unit.program(group)?;
-    }
-    Ok(())
-}
-
-fn read_packages(
-    packages: &[SnbPcuPackage],
-    running: Duration,
-    group: SnbPcuEventGroup,
-    clock_estimates: Option<&BTreeMap<PcuPackageScope, SnbPcuClockEstimate>>,
-    measurements: &mut SnbPcuMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        let reading = package.unit.read(group)?;
-        let ticks = match reading.counters.get(&SnbPcuEventKind::Clockticks) {
-            Some(clockticks) => wrapping_delta(0, *clockticks, COUNTER_WIDTH),
-            None => clock_estimates
-                .and_then(|estimates| estimates.get(&package.scope))
-                .ok_or_else(|| {
-                    format!(
-                        "PCU clock estimate is missing for package {}",
-                        package.scope.package_id
-                    )
-                })?
-                .ticks_for(running),
-        };
-
-        for (kind, value) in reading.counters {
-            let value = wrapping_delta(0, value, COUNTER_WIDTH);
-            measurements.add(package.scope, kind, value, ticks, running);
-        }
-    }
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<SnbPcuEventKind, SnbPcuMeasurement>,
-    kind: SnbPcuEventKind,
-) -> Result<&SnbPcuMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("PCU measurement {kind:?} is missing"))
-}
-
-fn unfreeze_packages(packages: &[SnbPcuPackage]) -> Result<(), String> {
-    for package in packages {
-        package.unit.unfreeze()?;
-    }
-    Ok(())
+        | (u64::from(event.ext_sel) << 21)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
+    use crate::metrics::pcu::multiplexed::{Measurement, read_group};
+
+    #[derive(Default)]
+    struct FakeUnit {
+        active: Cell<bool>,
+        programmed: RefCell<Vec<usize>>,
+        fail_read: Cell<Option<usize>>,
+        fail_start: Cell<bool>,
+        fail_freeze: Cell<bool>,
+    }
+
+    fn group_index(group: SnbPcuEventGroup) -> usize {
+        SNB_PCU_EVENT_GROUPS
+            .iter()
+            .position(|&g| g == group)
+            .unwrap()
+    }
+
+    impl Unit for FakeUnit {
+        type Group = SnbPcuEventGroup;
+
+        fn program(&self, group: Self::Group) -> Result<(), String> {
+            assert!(!self.active.get());
+            self.programmed.borrow_mut().push(group_index(group));
+            Ok(())
+        }
+
+        fn unfreeze(&self) -> Result<(), String> {
+            assert!(!self.active.replace(true));
+            if self.fail_start.get() {
+                return Err("failed start".into());
+            }
+            Ok(())
+        }
+
+        fn freeze(&self) -> Result<(), String> {
+            if self.fail_freeze.replace(false) {
+                return Err("failed stop".into());
+            }
+            assert!(self.active.replace(false));
+            Ok(())
+        }
+
+        fn read(&self, group: Self::Group) -> Result<BTreeMap<SnbPcuEventKind, u64>, String> {
+            assert!(!self.active.get());
+            let index = group_index(group);
+            if self.fail_read.get() == Some(index) {
+                return Err("failed read".into());
+            }
+            let slots: &[u64] = match index {
+                // A failed attempt has a distinctive C0 count to detect stale data on retry.
+                0 if self.fail_read.get().is_some() => &[3, 9, 0, 0],
+                0 => &[3, 1, 0, 0],
+                1 => &[1, 0, 0, 0],
+                2 => &[1, 1, 2, 1],
+                3 => &[0, 0, 1], // Slot 3 is disabled.
+                _ => unreachable!(),
+            };
+            read_counters(group.events.map(|event| event.kind), |slot| {
+                Ok((1 << 48) | slots[slot])
+            })
+        }
+    }
+
+    fn fake_packages() -> [Package<PcuPackageScope, FakeUnit>; 2] {
+        [1, 0].map(|package_id| Package {
+            scope: PcuPackageScope { package_id },
+            unit: FakeUnit::default(),
+        })
+    }
+
+    #[test]
+    fn scales_package_clocks_to_each_reason_group_window() {
+        let packages = fake_packages();
+        let mut measurements = BTreeMap::new();
+        for (group, times) in
+            SNB_PCU_EVENT_GROUPS
+                .into_iter()
+                .zip([[500, 250], [250, 375], [750, 250], [1000, 500]])
+        {
+            read_group(
+                &packages,
+                group,
+                times.map(Duration::from_millis).to_vec(),
+                &mut measurements,
+            )
+            .unwrap();
+        }
+        let metrics = SnbPcuMetrics::from_measurements(measurements).unwrap();
+        assert_eq!(metrics.clocks[0].scope.package_id, 0);
+        assert_eq!(metrics.clocks[0].frequency_hz, 12.0);
+        assert_eq!(metrics.clocks[1].frequency_hz, 6.0);
+        assert_eq!(metrics.core_c_states[0].average_cores, 1.0 / 3.0);
+        let limit = |package, reason| {
+            metrics
+                .frequency_limits
+                .iter()
+                .find(|metric| metric.scope.package_id == package && metric.reason == reason)
+                .unwrap()
+                .ratio
+        };
+        assert_eq!(limit(0, PcuFrequencyLimitReason::Power), 1.0 / 4.5);
+        assert_eq!(limit(1, PcuFrequencyLimitReason::Power), 1.0 / 1.5);
+        assert_eq!(limit(0, PcuFrequencyLimitReason::IoP), 1.0 / 3.0);
+        assert_eq!(limit(1, PcuFrequencyLimitReason::PerfP), 2.0 / 4.5);
+        assert_eq!(metrics.frequency_transition[1].ratio, 1.0 / 4.5);
+        assert_eq!(metrics.memory_phase_shedding[0].ratio, 1.0 / 3.0);
+        assert_eq!(metrics.thermal_throttles[2].ratio, 1.0 / 6.0);
+        assert!(metrics.package_c_states.is_empty());
+
+        let mut registry = prometheus_client::registry::Registry::default();
+        SnbPcuPrometheusMetrics::register(&mut registry).update(metrics);
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let help = text
+            .lines()
+            .find(|line| line.starts_with("# HELP ocellus_pcu_frequency_limit_ratio "))
+            .unwrap();
+        for term in ["io_p", "perf_p", "minimum-frequency"] {
+            assert!(help.contains(term), "{help}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_group_discards_sample_and_preserves_rotation() {
+        let packages = fake_packages();
+        let mut next = 1;
+        let interval = Duration::from_millis(4);
+        packages[1].unit.fail_read.set(Some(3));
+        let error = sample_groups(&packages, &SNB_PCU_EVENT_GROUPS, &mut next, interval)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "failed read");
+        assert_eq!(next, 1);
+        assert!(packages.iter().all(|p| !p.unit.active.get()));
+        packages[1].unit.fail_read.set(None);
+        let metrics = sample_groups(&packages, &SNB_PCU_EVENT_GROUPS, &mut next, interval)
+            .await
+            .unwrap();
+        assert_eq!(next, 2);
+        for package in &packages {
+            assert_eq!(*package.unit.programmed.borrow(), [0, 2, 3, 0, 2, 3, 1]);
+        }
+        assert_eq!(metrics.frequency_limits.len(), 12);
+        assert_eq!(metrics.core_c_states[0].scope.package_id, 0);
+        assert_eq!(metrics.core_c_states[0].average_cores, 1.0 / 3.0);
+    }
+
+    #[tokio::test]
+    async fn uncertain_start_reports_cleanup_failure_and_still_stops_last_unit() {
+        let packages = fake_packages();
+        packages[0].unit.fail_freeze.set(true);
+        packages[1].unit.fail_start.set(true);
+        let mut next = 0;
+        let error = sample_groups(
+            &packages,
+            &SNB_PCU_EVENT_GROUPS,
+            &mut next,
+            Duration::from_millis(4),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("failed start"), "{error}");
+        assert!(error.contains("failed stop"), "{error}");
+        assert!(!packages[1].unit.active.get());
+        assert_eq!(next, 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_pcu_sample_attempts_every_freeze_after_a_failure() {
+        let packages = fake_packages();
+        packages[0].unit.fail_freeze.set(true);
+        let mut next = 1;
+        let mut sample = Box::pin(sample_groups(
+            &packages,
+            &SNB_PCU_EVENT_GROUPS,
+            &mut next,
+            Duration::from_secs(60),
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(sample.as_mut().poll(&mut context), Poll::Pending));
+        assert!(packages.iter().all(|p| p.unit.active.get()));
+        drop(sample);
+        assert!(!packages[0].unit.fail_freeze.get());
+        assert!(!packages[1].unit.active.get());
+        assert_eq!(next, 1);
+    }
 
     #[test]
     fn sandy_bridge_box_control_keeps_freeze_enable_bit() {
-        assert_eq!(
-            SnbPcuArchitecture::Snb.unit_freeze(),
-            UNIT_FREEZE_BIT | UNIT_FREEZE_ENABLE_BIT
-        );
-        assert_eq!(
-            SnbPcuArchitecture::Snb.unit_freeze_and_reset(),
-            UNIT_CONTROL_RESET_BIT
-                | UNIT_COUNTER_RESET_BIT
-                | UNIT_FREEZE_BIT
-                | UNIT_FREEZE_ENABLE_BIT
-        );
-        assert_eq!(
-            SnbPcuArchitecture::Snb.unit_unfreeze(),
-            UNIT_FREEZE_ENABLE_BIT
-        );
+        assert_eq!(SnbPcuArchitecture::Snb.unit_freeze(), 0x10100);
+        assert_eq!(SnbPcuArchitecture::Snb.unit_freeze_and_reset(), 0x10103);
+        assert_eq!(SnbPcuArchitecture::Snb.unit_unfreeze(), 0x10000);
     }
 
     #[test]
     fn ivy_bridge_box_control_drops_freeze_enable_bit() {
-        assert_eq!(SnbPcuArchitecture::Ivb.unit_freeze(), UNIT_FREEZE_BIT);
-        assert_eq!(
-            SnbPcuArchitecture::Ivb.unit_freeze_and_reset(),
-            UNIT_CONTROL_RESET_BIT | UNIT_COUNTER_RESET_BIT | UNIT_FREEZE_BIT
-        );
+        assert_eq!(SnbPcuArchitecture::Ivb.unit_freeze(), 0x100);
+        assert_eq!(SnbPcuArchitecture::Ivb.unit_freeze_and_reset(), 0x103);
         assert_eq!(SnbPcuArchitecture::Ivb.unit_unfreeze(), 0);
     }
 
@@ -917,23 +533,23 @@ mod tests {
 
     #[test]
     fn clock_estimate_scales_ticks_to_other_slices() {
-        let estimate = SnbPcuClockEstimate {
+        let estimate = Measurement {
             running: Duration::from_millis(20),
-            ticks: 16_000_000,
+            value: 16_000_000,
         };
 
-        assert_eq!(estimate.ticks_for(Duration::from_millis(10)), 8_000_000);
-        assert_eq!(estimate.ticks_for(Duration::from_millis(40)), 32_000_000);
+        assert_eq!(estimate.ticks_for(Duration::from_millis(10)), 8_000_000.0);
+        assert_eq!(estimate.ticks_for(Duration::from_millis(40)), 32_000_000.0);
     }
 
     #[test]
     fn zero_running_clock_estimate_returns_zero_ticks() {
-        let estimate = SnbPcuClockEstimate {
+        let estimate = Measurement {
             running: Duration::ZERO,
-            ticks: 1,
+            value: 1,
         };
 
-        assert_eq!(estimate.ticks_for(Duration::from_millis(10)), 0);
+        assert_eq!(estimate.ticks_for(Duration::from_millis(10)), 0.0);
     }
 
     #[test]
@@ -943,25 +559,22 @@ mod tests {
             BTreeMap::from([
                 (
                     SnbPcuEventKind::Clockticks,
-                    SnbPcuMeasurement {
+                    Measurement {
                         running: Duration::from_secs(1),
-                        ticks: 100,
                         value: 100,
                     },
                 ),
                 (
                     SnbPcuEventKind::CoreCState(PcuCoreCState::C0),
-                    SnbPcuMeasurement {
+                    Measurement {
                         running: Duration::from_secs(1),
-                        ticks: 100,
                         value: 250,
                     },
                 ),
                 (
                     SnbPcuEventKind::FrequencyLimit(PcuFrequencyLimitReason::Power),
-                    SnbPcuMeasurement {
+                    Measurement {
                         running: Duration::from_secs(1),
-                        ticks: 100,
                         value: 25,
                     },
                 ),

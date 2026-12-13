@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use tokio::fs::{File, OpenOptions};
@@ -8,9 +9,10 @@ use tokio::sync::oneshot;
 use tokio::time::MissedTickBehavior;
 
 use crate::metrics::MetricsState;
-use crate::runtime::sampler::SamplerReader;
+use crate::metrics::sample::unix_seconds;
+use crate::runtime::sampler::{SamplerReader, SamplerSnapshot};
 
-const SCHEMA_VERSION: u32 = 14;
+const SCHEMA_VERSION: u32 = 15;
 
 #[derive(Debug, Serialize)]
 struct LocalMetadata {
@@ -21,9 +23,20 @@ struct LocalMetadata {
     invariant_tsc_supported: bool,
 }
 
+/// Each entry describes the values in the same record. Configured counts
+/// under `uncore` use the box type as their collector key.
+#[derive(Debug, Serialize)]
+struct CollectorSample {
+    sequence: u64,
+    window_start_unix_seconds: f64,
+    window_end_unix_seconds: f64,
+    partial: bool,
+}
+
 #[derive(Debug, Serialize)]
 struct LocalSample {
     timestamp_unix_seconds: f64,
+    collector_samples: BTreeMap<&'static str, CollectorSample>,
     #[serde(flatten)]
     state: MetricsState,
 }
@@ -41,23 +54,33 @@ impl LocalRecord {
             schema_version: SCHEMA_VERSION,
             ocellus_version: env!("CARGO_PKG_VERSION"),
             measure_interval_ms: measure_interval.as_millis() as u64,
-            started_at_unix_seconds: unix_time_seconds(SystemTime::now()),
+            started_at_unix_seconds: unix_seconds(SystemTime::now()),
             invariant_tsc_supported,
         })
     }
 
-    fn sample(state: MetricsState) -> Self {
+    fn sample(snapshot: SamplerSnapshot) -> Self {
         Self::Sample(Box::new(LocalSample {
-            timestamp_unix_seconds: unix_time_seconds(SystemTime::now()),
-            state,
+            timestamp_unix_seconds: unix_seconds(SystemTime::now()),
+            state: snapshot.state(),
+            collector_samples: snapshot
+                .samples
+                .into_iter()
+                .map(|(name, sample)| {
+                    let metadata = sample.metadata;
+                    (
+                        name,
+                        CollectorSample {
+                            sequence: metadata.sequence,
+                            window_start_unix_seconds: unix_seconds(metadata.window.start),
+                            window_end_unix_seconds: unix_seconds(metadata.window.end),
+                            partial: metadata.partial,
+                        },
+                    )
+                })
+                .collect(),
         }))
     }
-}
-
-fn unix_time_seconds(time: SystemTime) -> f64 {
-    time.duration_since(UNIX_EPOCH)
-        .expect("system clock must be after Unix epoch")
-        .as_secs_f64()
 }
 
 pub async fn run(
@@ -97,7 +120,7 @@ pub async fn run(
             _ = interval.tick() => {
                 write_jsonl_record(
                     &mut output,
-                    &LocalRecord::sample(sampler.latest_state().await),
+                    &LocalRecord::sample(sampler.latest_snapshot()),
                 )
                 .await?;
             }
@@ -131,6 +154,11 @@ async fn write_jsonl_record(output: &mut File, record: &LocalRecord) -> Result<(
 }
 
 #[cfg(test)]
+pub(super) fn sample_json(snapshot: SamplerSnapshot) -> serde_json::Value {
+    serde_json::to_value(LocalRecord::sample(snapshot)).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -141,9 +169,88 @@ mod tests {
         let object = json.as_object().unwrap();
 
         assert_eq!(object["record_type"], "metadata");
-        assert_eq!(object["schema_version"], SCHEMA_VERSION);
+        assert_eq!(object["schema_version"], 15);
         assert_eq!(object["measure_interval_ms"], 250);
         assert_eq!(object["invariant_tsc_supported"], true);
+    }
+
+    #[tokio::test]
+    async fn snapshots_pair_repeated_skipped_and_mixed_age_values_with_their_windows() {
+        use crate::metrics::testing::{event, pmu_config, tsc_event, uncore_counts};
+        use crate::metrics::{MetricEvent, MetricUpdate};
+        use crate::pmu_config::types::BoxType;
+        use serde_json::json;
+
+        let (sampler, events) = SamplerReader::with_events();
+        let record = || sample_json(sampler.latest_snapshot());
+        assert_eq!(record()["collector_samples"], json!({}));
+        sampler.publish(&events, tsc_event(1)).await;
+        let first = record();
+        let repeated = record();
+        assert_eq!(first["tsc"], repeated["tsc"]);
+        assert_eq!(first["collector_samples"], repeated["collector_samples"]);
+        assert_eq!(first["collector_samples"]["tsc"]["sequence"], 1);
+
+        let counts = |id| {
+            MetricUpdate::Uncore(Box::new(uncore_counts(
+                pmu_config(BoxType::Irp, id, 2000),
+                42,
+            )))
+        };
+        sampler.publish(&events, event(counts(7), 2250, 3002)).await;
+        sampler.publish(&events, tsc_event(2)).await;
+        sampler.publish(&events, tsc_event(3)).await;
+        let mixed = record();
+        assert_eq!(mixed["tsc"]["frequency_hz"], 3.0);
+        assert_eq!(mixed["uncore"]["irp"]["config"]["config_id"], 7);
+        assert_eq!(
+            mixed["collector_samples"],
+            json!({
+                "tsc": {"sequence": 3, "window_start_unix_seconds": 3.0, "window_end_unix_seconds": 4.0, "partial": false},
+                "irp": {"sequence": 1, "window_start_unix_seconds": 2.25, "window_end_unix_seconds": 3.002, "partial": true}
+            })
+        );
+        sampler
+            .publish(&events, MetricEvent::ConfigChanged(BoxType::Irp))
+            .await;
+        let reset = record();
+        assert!(reset.get("uncore").is_none());
+        assert!(reset["collector_samples"].get("irp").is_none());
+        assert_eq!(
+            reset["collector_samples"]["tsc"],
+            mixed["collector_samples"]["tsc"]
+        );
+
+        sampler.publish(&events, event(counts(8), 3750, 5001)).await;
+        let next = record();
+        assert_eq!(next["uncore"]["irp"]["config"]["config_id"], 8);
+        assert_eq!(
+            next["collector_samples"]["irp"],
+            json!({
+                "sequence": 2, "window_start_unix_seconds": 3.75, "window_end_unix_seconds": 5.001, "partial": true
+            })
+        );
+        let rdt = MetricUpdate::Rdt(Box::new(crate::metrics::rdt::RdtMetrics {
+            scopes: Vec::new(),
+            unavailable_scopes: Vec::new(),
+        }));
+        sampler.publish(&events, event(rdt, 4000, 5000)).await;
+        let running = record();
+        assert!(running.get("rdt").is_some());
+        assert_eq!(running["collector_samples"]["rdt"]["sequence"], 1);
+        sampler
+            .publish(
+                &events,
+                MetricEvent::Stopped {
+                    collector: "rdt",
+                    error: "lost group".into(),
+                },
+            )
+            .await;
+        let stopped = record();
+        assert!(stopped.get("rdt").is_none());
+        assert!(stopped["collector_samples"].get("rdt").is_none());
+        assert_eq!(stopped["collector_samples"], next["collector_samples"]);
     }
 
     #[test]
@@ -162,7 +269,7 @@ mod tests {
             rdt: None,
             tsc: None,
         };
-        let record = LocalRecord::sample(state);
+        let record = LocalRecord::sample(state.into());
         let json = serde_json::to_value(&record).unwrap();
         let object = json.as_object().unwrap();
 
@@ -198,7 +305,7 @@ mod tests {
                 rdt: None,
                 tsc: None,
             };
-            let record = LocalRecord::sample(state);
+            let record = LocalRecord::sample(state.into());
             let json = serde_json::to_value(&record).unwrap();
 
             assert_eq!(json["cha"]["architecture"], expected);
@@ -231,7 +338,7 @@ mod tests {
                 rdt: None,
                 tsc: None,
             };
-            let record = LocalRecord::sample(state);
+            let record = LocalRecord::sample(state.into());
             let json = serde_json::to_value(&record).unwrap();
 
             assert_eq!(json["imc"]["architecture"], expected);
@@ -264,7 +371,7 @@ mod tests {
                 rdt: None,
                 tsc: None,
             };
-            let record = LocalRecord::sample(state);
+            let record = LocalRecord::sample(state.into());
             let json = serde_json::to_value(&record).unwrap();
 
             assert_eq!(json["irp"]["architecture"], expected);
@@ -325,7 +432,7 @@ mod tests {
                 rdt: None,
                 tsc: None,
             };
-            let record = LocalRecord::sample(state);
+            let record = LocalRecord::sample(state.into());
             let json = serde_json::to_value(&record).unwrap();
 
             assert_eq!(json["pcu"]["architecture"], expected);
@@ -398,7 +505,7 @@ mod tests {
                 rdt: None,
                 tsc: None,
             };
-            let record = LocalRecord::sample(state);
+            let record = LocalRecord::sample(state.into());
             let json = serde_json::to_value(&record).unwrap();
 
             assert_eq!(json["interconnect"]["architecture"], expected);
@@ -432,7 +539,7 @@ mod tests {
             rdt: None,
             tsc: None,
         };
-        let record = LocalRecord::sample(state);
+        let record = LocalRecord::sample(state.into());
         let json = serde_json::to_value(&record).unwrap();
 
         assert_eq!(json["rapl"]["domains"][0]["domain"], "dram");

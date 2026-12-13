@@ -1,28 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+use super::ScopeGauges;
+use super::control::config_writes;
+use super::scope::{self, COUNTER_COUNT, Channel, EventGroup as IcxImcEventGroup, ScopeLabels};
+pub use super::scope::{
+    EventKind as IcxImcEventKind, EventSpec as IcxImcEventSpec, ScopeMetrics as IcxImcScopeMetrics,
+};
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal;
-use crate::metal::topology::{CpuTopology, TopologyLevelKind};
+use crate::metal::arch::skx::pmon::{self, FREEZE_ENABLE_UNIT as UNIT};
 use crate::metal::ubox::UboxNodeMap;
-use crate::metrics::common::{BYTES_PER_CACHE_LINE, DEFAULT_MAX_SLICE, topology_label};
 use crate::metrics::uncore::config::{self, ConfigBox};
+use crate::metrics::uncore::default_counter_writes;
+pub use crate::metrics::uncore::skx::UncoreScope as IcxImcScope;
+use crate::metrics::uncore::skx::{mask_counter, uncore_leaders};
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
-const COUNTER_COUNT: usize = 4;
-const COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const COUNTER_OVERFLOW_ENABLE_BIT: u32 = 1 << 20;
-const COUNTER_RESET_BIT: u32 = 1 << 17;
+pub type IcxImcMetrics = scope::Metrics<IcxImcScopeMetrics>;
+
 const COUNTER_WIDTH: u32 = 48;
-const FIXED_COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const FIXED_COUNTER_RESET_BIT: u32 = 1 << 19;
 const SERVER_MEM_BAR_OFFSET: u64 = 0xd8;
 const SERVER_MC_CH_PMON_BASE_ADDR: u64 = 0x22800;
 const SERVER_MC_CH_PMON_BOX_CTL_OFFSET: u64 = 0x00;
@@ -36,18 +37,8 @@ const SERVER_MC_CH_PMON_STEP: u64 = 0x4000;
 // each die.
 const SERVER_UBOX0_DEVICE_ID: u16 = 0x3451;
 const SERVER_UBOX0_MMIO_BASE_OFFSET: u64 = 0xd0;
-const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-const UNIT_FREEZE_BIT: u32 = 1 << 8;
-const UNIT_FREEZE_ENABLE_BIT: u32 = 1 << 16;
 
-const FIXED_COUNTER_RESET_AND_ENABLE: u32 = FIXED_COUNTER_RESET_BIT | FIXED_COUNTER_ENABLE_BIT;
-const UNIT_FREEZE: u32 = UNIT_FREEZE_ENABLE_BIT | UNIT_FREEZE_BIT;
-const UNIT_FREEZE_AND_RESET: u32 =
-    UNIT_FREEZE_ENABLE_BIT | UNIT_FREEZE_BIT | UNIT_CONTROL_RESET_BIT | UNIT_COUNTER_RESET_BIT;
-const UNIT_UNFREEZE: u32 = UNIT_FREEZE_ENABLE_BIT;
-
-const ICX_IMC_EVENT_GROUPS: [IcxImcEventGroup; 3] = [
+pub(super) const ICX_IMC_EVENT_GROUPS: [IcxImcEventGroup; 3] = [
     IcxImcEventGroup {
         events: [
             IcxImcEventSpec::sum(IcxImcEventKind::ReadOccupancy, 0x80, 0x00),
@@ -73,104 +64,6 @@ const ICX_IMC_EVENT_GROUPS: [IcxImcEventGroup; 3] = [
         ],
     },
 ];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-pub struct IcxImcScope {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub die_group_id: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub die_id: Option<u32>,
-    pub package_id: u32,
-}
-
-impl IcxImcScope {
-    fn from_topology(topology: &CpuTopology) -> Result<Self, String> {
-        Ok(Self {
-            die_group_id: topology.level_id(TopologyLevelKind::DieGroup),
-            die_id: topology.level_id(TopologyLevelKind::Die),
-            package_id: topology
-                .level_id(TopologyLevelKind::Package)
-                .ok_or_else(|| "CPU topology is missing package level".to_string())?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-pub struct IcxImcScopeMetrics {
-    #[serde(flatten)]
-    pub scope: IcxImcScope,
-    pub activate_commands_per_second: f64,
-    pub frequency_hz: f64,
-    pub page_miss_precharge_commands_per_second: f64,
-    pub read_cas_commands_per_second: f64,
-    pub read_bytes_per_second: f64,
-    pub rpq_residency_seconds: f64,
-    pub rpq_occupancy_entries: f64,
-    pub write_cas_commands_per_second: f64,
-    pub write_bytes_per_second: f64,
-    pub wpq_residency_seconds: f64,
-    pub wpq_occupancy_entries: f64,
-}
-
-impl IcxImcScopeMetrics {
-    fn from_measurements(
-        scope: IcxImcScope,
-        measurements: &BTreeMap<IcxImcEventKind, IcxImcEventMeasurement>,
-    ) -> Result<Self, String> {
-        let read_insert = required_measurement(measurements, IcxImcEventKind::ReadInsert)?;
-        let write_insert = required_measurement(measurements, IcxImcEventKind::WriteInsert)?;
-        let read_occupancy = required_measurement(measurements, IcxImcEventKind::ReadOccupancy)?;
-        let write_occupancy = required_measurement(measurements, IcxImcEventKind::WriteOccupancy)?;
-        let activate = required_measurement(measurements, IcxImcEventKind::Activate)?;
-        let page_miss_precharge =
-            required_measurement(measurements, IcxImcEventKind::PageMissPrecharge)?;
-        let read_cas = required_measurement(measurements, IcxImcEventKind::ReadCas)?;
-        let write_cas = required_measurement(measurements, IcxImcEventKind::WriteCas)?;
-
-        Ok(Self {
-            scope,
-            activate_commands_per_second: command_rate(activate),
-            frequency_hz: frequency_hz(read_insert),
-            page_miss_precharge_commands_per_second: command_rate(page_miss_precharge),
-            read_cas_commands_per_second: command_rate(read_cas),
-            read_bytes_per_second: bytes_per_second(
-                scale_to_enabled(read_cas.value, read_cas.enabled, read_cas.running),
-                read_cas.enabled,
-            ),
-            rpq_residency_seconds: queue_residency_seconds(read_occupancy, read_insert),
-            rpq_occupancy_entries: ratio(read_occupancy.value, read_occupancy.ticks),
-            write_cas_commands_per_second: command_rate(write_cas),
-            write_bytes_per_second: bytes_per_second(
-                scale_to_enabled(write_cas.value, write_cas.enabled, write_cas.running),
-                write_cas.enabled,
-            ),
-            wpq_residency_seconds: queue_residency_seconds(write_occupancy, write_insert),
-            wpq_occupancy_entries: ratio(write_occupancy.value, write_occupancy.ticks),
-        })
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct IcxImcMetrics {
-    pub scopes: Vec<IcxImcScopeMetrics>,
-}
-
-impl IcxImcMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<IcxImcScope, BTreeMap<IcxImcEventKind, IcxImcEventMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut scopes = Vec::with_capacity(measurements.len());
-
-        for (scope, scope_measurements) in measurements {
-            scopes.push(IcxImcScopeMetrics::from_measurements(
-                scope,
-                &scope_measurements,
-            )?);
-        }
-
-        Ok(Self { scopes })
-    }
-}
 
 #[derive(Debug)]
 pub struct IcxImcCollector {
@@ -201,18 +94,7 @@ impl IcxImcCollector {
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
         if let Some(config) = &config {
-            config::check_config(
-                config,
-                BoxType::Imc,
-                &self.config_units(),
-                COUNTER_COUNT,
-                true,
-            )?;
-            for group in &config.program.groups {
-                for counter in &group.counters {
-                    imc_control(counter.control)?;
-                }
-            }
+            scope::check_config(config, &self.config_units())?;
         }
 
         self.config = config.map(CountAccumulator::new);
@@ -270,215 +152,29 @@ impl IcxImcCollector {
             ));
         }
 
-        let mut measurements = IcxImcMeasurementAccumulator::new();
-        let channels = &self.channels;
-
-        for slice in self.schedule(interval) {
-            program_channels(channels, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_channels(channels)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_channels(channels)?;
-
-            read_channels(
-                channels,
-                IcxImcMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
-        }
-
-        self.rotate_group();
-
-        IcxImcMetrics::from_measurements(measurements.into_measurements())
-    }
-
-    fn rotate_group(&mut self) {
-        self.next_group = (self.next_group + 1) % self.spec.event_groups.len();
-    }
-
-    fn schedule(&self, interval: Duration) -> Vec<IcxImcMeasurementSlice> {
-        let group_count = self.spec.event_groups.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(IcxImcMeasurementSlice {
-                    duration: slice_duration,
-                    group: self.spec.event_groups[rotated_index],
-                });
-            }
-        }
-
-        slices
+        scope::sample(
+            &self.channels,
+            self.spec.event_groups,
+            &mut self.next_group,
+            interval,
+        )
+        .await
     }
 }
 
 #[derive(Debug)]
-pub struct IcxImcPrometheusMetrics {
-    activate_commands_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    frequency_hz: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    page_miss_precharge_commands_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_cas_commands_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_bytes_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    rpq_residency_seconds: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    rpq_occupancy_entries: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_cas_commands_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_bytes_per_second: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_residency_seconds: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_occupancy_entries: Family<IcxImcScopeLabels, Gauge<f64, AtomicU64>>,
-}
+pub struct IcxImcPrometheusMetrics(ScopeGauges<ScopeLabels>);
 
 impl IcxImcPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            activate_commands_per_second:
-                Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            frequency_hz: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            page_miss_precharge_commands_per_second: Family::<
-                IcxImcScopeLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            read_cas_commands_per_second:
-                Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            read_bytes_per_second: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            rpq_residency_seconds: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            rpq_occupancy_entries: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            write_cas_commands_per_second:
-                Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            write_bytes_per_second: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_residency_seconds: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_occupancy_entries: Family::<IcxImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_imc_activate_commands_per_second",
-            "Interval-derived IMC activate commands per second",
-            metrics.activate_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_frequency_hz",
-            "Interval-derived IMC DCLK frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_imc_page_miss_precharge_commands_per_second",
-            "Interval-derived IMC page-miss precharge commands per second",
-            metrics.page_miss_precharge_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_cas_commands_per_second",
-            "Interval-derived IMC read CAS commands per second",
-            metrics.read_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_bytes_per_second",
-            "Interval-derived IMC read bandwidth in bytes per second",
-            metrics.read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_rpq_residency_seconds",
-            "Interval-derived IMC read pending queue residency in seconds",
-            metrics.rpq_residency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_imc_rpq_occupancy_entries",
-            "Average IMC read pending queue occupancy in entries",
-            metrics.rpq_occupancy_entries.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_cas_commands_per_second",
-            "Interval-derived IMC write CAS commands per second",
-            metrics.write_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_bytes_per_second",
-            "Interval-derived IMC write bandwidth in bytes per second",
-            metrics.write_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_residency_seconds",
-            "Interval-derived IMC write pending queue residency in seconds",
-            metrics.wpq_residency_seconds.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_occupancy_entries",
-            "Average IMC write pending queue occupancy in entries",
-            metrics.wpq_occupancy_entries.clone(),
-        );
-
-        metrics
+        Self(ScopeGauges::register(
+            registry,
+            "across all channels in this scope, including both occupancy counters per channel",
+        ))
     }
 
     pub fn update(&self, metrics: IcxImcMetrics) {
-        for scope in metrics.scopes {
-            let labels = IcxImcScopeLabels::from_scope(scope.scope);
-
-            self.activate_commands_per_second
-                .get_or_create(&labels)
-                .set(scope.activate_commands_per_second);
-            self.frequency_hz
-                .get_or_create(&labels)
-                .set(scope.frequency_hz);
-            self.page_miss_precharge_commands_per_second
-                .get_or_create(&labels)
-                .set(scope.page_miss_precharge_commands_per_second);
-            self.read_cas_commands_per_second
-                .get_or_create(&labels)
-                .set(scope.read_cas_commands_per_second);
-            self.read_bytes_per_second
-                .get_or_create(&labels)
-                .set(scope.read_bytes_per_second);
-            self.rpq_residency_seconds
-                .get_or_create(&labels)
-                .set(scope.rpq_residency_seconds);
-            self.rpq_occupancy_entries
-                .get_or_create(&labels)
-                .set(scope.rpq_occupancy_entries);
-            self.write_cas_commands_per_second
-                .get_or_create(&labels)
-                .set(scope.write_cas_commands_per_second);
-            self.write_bytes_per_second
-                .get_or_create(&labels)
-                .set(scope.write_bytes_per_second);
-            self.wpq_residency_seconds
-                .get_or_create(&labels)
-                .set(scope.wpq_residency_seconds);
-            self.wpq_occupancy_entries
-                .get_or_create(&labels)
-                .set(scope.wpq_occupancy_entries);
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IcxImcMeasurementSlice {
-    duration: Duration,
-    group: IcxImcEventGroup,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct IcxImcScopeLabels {
-    die: String,
-    die_group: String,
-    package: String,
-}
-
-impl IcxImcScopeLabels {
-    fn from_scope(scope: IcxImcScope) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            package: scope.package_id.to_string(),
-        }
+        self.0.update(metrics);
     }
 }
 
@@ -488,68 +184,60 @@ struct IcxImcChannel {
     scope: IcxImcScope,
 }
 
-impl IcxImcChannel {
-    fn freeze_and_reset(&self) -> Result<(), String> {
-        self.pmon.write_unit_control(UNIT_FREEZE_AND_RESET)
+impl Channel for IcxImcChannel {
+    fn scope(&self) -> IcxImcScope {
+        self.scope
     }
 
-    fn freeze(&self) -> Result<(), String> {
-        self.pmon.write_unit_control(UNIT_FREEZE)
+    fn freeze_and_reset(&self) -> Result<(), String> {
+        let (offset, value) = self.reset_write();
+        self.pmon.mmio.write_u32(offset, value)
     }
 
     fn program(&self, group: IcxImcEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            self.pmon
-                .write_counter_control(counter_index, counter_control(event))?;
+        for (offset, value) in self.program_writes(group) {
+            self.pmon.mmio.write_u32(offset, value)?;
         }
-
-        self.pmon
-            .write_fixed_control(FIXED_COUNTER_RESET_AND_ENABLE)
-    }
-
-    fn read(&self) -> Result<IcxImcChannelReading, String> {
-        Ok(IcxImcChannelReading {
-            counters: [
-                self.pmon.read_counter(0)?,
-                self.pmon.read_counter(1)?,
-                self.pmon.read_counter(2)?,
-                self.pmon.read_counter(3)?,
-            ],
-            ticks: self.pmon.read_fixed_counter()?,
-        })
-    }
-
-    fn unfreeze(&self) -> Result<(), String> {
-        self.pmon.write_unit_control(UNIT_UNFREEZE)
+        Ok(())
     }
 }
 
 impl IcxImcChannel {
+    fn reset_write(&self) -> (u64, u32) {
+        (self.pmon.unit_control, UNIT.freeze_and_reset)
+    }
+
+    fn program_writes(&self, group: IcxImcEventGroup) -> impl Iterator<Item = (u64, u32)> {
+        default_counter_writes(
+            self.pmon.controls,
+            group
+                .events
+                .map(|event| event.kind.map(|_| (event.event, event.umask))),
+            Some(0),
+            Some(self.pmon.fixed_control),
+        )
+    }
+
     /// The MMIO writes, as (offset, value), that program config `group`:
     /// freeze and reset the channel, then set each counter control with its
     /// reset bit, 0 for the counters the group leaves unused, the fixed
     /// counter's included.
     fn config_writes(&self, group: &ProgrammedGroup) -> Result<Vec<(u64, u32)>, String> {
         let pmon = &self.pmon;
-        let mut writes = vec![(pmon.unit_control, UNIT_FREEZE_AND_RESET)];
-        let controls = config::general_controls(group, COUNTER_COUNT, u64::from(COUNTER_RESET_BIT));
-        for (offset, control) in pmon.controls.into_iter().zip(controls) {
-            writes.push((offset, imc_control(control)?));
-        }
-        let fixed = group
-            .counters
-            .iter()
-            .find(|counter| counter.slot == CounterSlot::Fixed)
-            .map_or(0, |counter| {
-                counter.control | u64::from(FIXED_COUNTER_RESET_BIT)
-            });
-        writes.push((pmon.fixed_control, imc_control(fixed)?));
-
-        Ok(writes)
+        config_writes(
+            group,
+            vec![self.reset_write()],
+            pmon.controls,
+            pmon::COUNTER_RESET,
+            pmon.fixed_control,
+            pmon::FIXED_COUNTER_RESET,
+        )
     }
 }
 
 impl ConfigBox for IcxImcChannel {
+    const WIDTH: u32 = COUNTER_WIDTH;
+
     fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
         for (offset, value) in self.config_writes(group)? {
             self.pmon.mmio.write_u32(offset, value)?;
@@ -559,11 +247,11 @@ impl ConfigBox for IcxImcChannel {
     }
 
     fn freeze_box(&self) -> Result<(), String> {
-        self.freeze()
+        self.pmon.write_unit_control(UNIT.freeze)
     }
 
     fn unfreeze_box(&self) -> Result<(), String> {
-        self.unfreeze()
+        self.pmon.write_unit_control(UNIT.unfreeze)
     }
 
     fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
@@ -587,12 +275,6 @@ fn config_channels(channels: &[IcxImcChannel]) -> Vec<((u16, u16), &IcxImcChanne
             ((package, *id - 1), channel)
         })
         .collect()
-}
-
-/// A config counter control as the 32-bit MMIO control register takes it.
-fn imc_control(control: u64) -> Result<u32, String> {
-    u32::try_from(control)
-        .map_err(|_| format!("IMC counter control {control:#x} does not fit in 32 bits"))
 }
 
 #[derive(Debug)]
@@ -620,134 +302,17 @@ impl IcxImcPmon {
     fn read_counter(&self, counter_index: usize) -> Result<u64, String> {
         self.mmio
             .read_u64(self.counters[counter_index])
-            .map(mask_counter)
+            .map(|value| mask_counter(value, COUNTER_WIDTH))
     }
 
     fn read_fixed_counter(&self) -> Result<u64, String> {
-        self.mmio.read_u64(self.fixed_counter).map(mask_counter)
-    }
-
-    fn write_counter_control(&self, counter_index: usize, value: u32) -> Result<(), String> {
-        self.mmio.write_u32(self.controls[counter_index], value)
-    }
-
-    fn write_fixed_control(&self, value: u32) -> Result<(), String> {
-        self.mmio.write_u32(self.fixed_control, value)
+        self.mmio
+            .read_u64(self.fixed_counter)
+            .map(|value| mask_counter(value, COUNTER_WIDTH))
     }
 
     fn write_unit_control(&self, value: u32) -> Result<(), String> {
         self.mmio.write_u32(self.unit_control, value)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IcxImcChannelReading {
-    counters: [u64; COUNTER_COUNT],
-    ticks: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IcxImcEventGroup {
-    events: [IcxImcEventSpec; COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IcxImcEventSpec {
-    event: u8,
-    kind: Option<IcxImcEventKind>,
-    umask: u8,
-}
-
-impl IcxImcEventSpec {
-    pub const fn sum(kind: IcxImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            event,
-            kind: Some(kind),
-            umask,
-        }
-    }
-
-    pub const fn disabled() -> Self {
-        Self {
-            event: 0,
-            kind: None,
-            umask: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum IcxImcEventKind {
-    Activate,
-    PageMissPrecharge,
-    ReadCas,
-    ReadInsert,
-    ReadOccupancy,
-    WriteCas,
-    WriteInsert,
-    WriteOccupancy,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IcxImcEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    ticks: u64,
-    value: u64,
-}
-
-impl IcxImcEventMeasurement {
-    fn add(&mut self, value: u64, ticks: u64, running: Duration) {
-        self.running += running;
-        self.ticks += ticks;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IcxImcMeasurement {
-    enabled: Duration,
-    group: IcxImcEventGroup,
-    running: Duration,
-}
-
-#[derive(Debug, Default)]
-struct IcxImcMeasurementAccumulator {
-    measurements: BTreeMap<IcxImcScope, BTreeMap<IcxImcEventKind, IcxImcEventMeasurement>>,
-}
-
-impl IcxImcMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: IcxImcScope,
-        kind: IcxImcEventKind,
-        value: u64,
-        ticks: u64,
-        measurement: IcxImcMeasurement,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| {
-                event_measurement.add(value, ticks, measurement.running)
-            })
-            .or_insert(IcxImcEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                ticks,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<IcxImcScope, BTreeMap<IcxImcEventKind, IcxImcEventMeasurement>> {
-        self.measurements
     }
 }
 
@@ -766,26 +331,6 @@ enum IcxImcChannels {
     },
 }
 
-fn bytes_per_second(cache_lines: u64, duration: Duration) -> f64 {
-    events_per_second(cache_lines, duration) * BYTES_PER_CACHE_LINE
-}
-
-fn command_rate(measurement: &IcxImcEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    )
-}
-
-fn counter_control(event: IcxImcEventSpec) -> u32 {
-    if event.kind.is_none() {
-        return 0;
-    }
-
-    let event_select = u32::from(event.event) | (u32::from(event.umask) << 8);
-    event_select | COUNTER_RESET_BIT | COUNTER_OVERFLOW_ENABLE_BIT | COUNTER_ENABLE_BIT
-}
-
 fn discover_channels(spec: IcxImcSpec) -> Result<Vec<IcxImcChannel>, String> {
     match spec.channels {
         IcxImcChannels::UboxBars {
@@ -795,11 +340,21 @@ fn discover_channels(spec: IcxImcSpec) -> Result<Vec<IcxImcChannel>, String> {
     }
 }
 
+struct UboxBars {
+    scope: IcxImcScope,
+    ubox: metal::pci::PciLocation,
+    mmio_base: u32,
+    memory_offsets: Vec<u32>,
+}
+
 fn discover_channels_from_ubox_bars(
     bars_per_package: usize,
     channels_per_bar: usize,
 ) -> Result<Vec<IcxImcChannel>, String> {
-    let scopes = imc_scopes()?;
+    let scopes = uncore_leaders()?
+        .into_iter()
+        .map(|leader| leader.scope)
+        .collect::<Vec<_>>();
     let package_ids = scopes
         .iter()
         .map(|scope| scope.package_id)
@@ -807,18 +362,51 @@ fn discover_channels_from_ubox_bars(
     let node_map = UboxNodeMap::discover(metal::ubox::ICE_LAKE_UBOX, &package_ids)?;
     let uboxes = metal::pci::find_intel_devices_matching_device_id(SERVER_UBOX0_DEVICE_ID)?;
 
-    let mut channels = Vec::with_capacity(scopes.len() * bars_per_package * channels_per_bar);
+    let mut bars = Vec::with_capacity(scopes.len());
     for (scope, ubox) in scope_uboxes(&node_map, &uboxes, &scopes)? {
         let device = metal::pci::PciDevice::open_readonly(ubox)?;
         let mmio_base = device.read_u32(SERVER_UBOX0_MMIO_BASE_OFFSET)?;
-
+        let mut memory_offsets = Vec::with_capacity(bars_per_package);
         for bar_index in 0..bars_per_package {
-            let memory_offset =
-                device.read_u32(SERVER_MEM_BAR_OFFSET + u64::try_from(bar_index).unwrap() * 4)?;
-            let memory_bar = server_memory_bar(mmio_base, memory_offset);
+            memory_offsets.push(
+                device.read_u32(SERVER_MEM_BAR_OFFSET + u64::try_from(bar_index).unwrap() * 4)?,
+            );
+        }
+        bars.push(UboxBars {
+            scope,
+            ubox,
+            mmio_base,
+            memory_offsets,
+        });
+    }
+
+    channel_bases(&bars, channels_per_bar)?
+        .into_iter()
+        .map(|(scope, base)| {
+            Ok(IcxImcChannel {
+                pmon: IcxImcPmon::legacy(base)?,
+                scope,
+            })
+        })
+        .collect()
+}
+
+/// Physical addresses are global, but config unit ids follow BAR and channel
+/// order within each package, even when the BARs are out of address order.
+fn channel_bases(
+    bars: &[UboxBars],
+    channels_per_bar: usize,
+) -> Result<Vec<(IcxImcScope, u64)>, String> {
+    let mut channels = Vec::new();
+    let mut owners = BTreeMap::new();
+    for registers in bars {
+        let scope = registers.scope;
+        for (bar_index, &offset) in registers.memory_offsets.iter().enumerate() {
+            let memory_bar = server_memory_bar(registers.mmio_base, offset);
             if memory_bar == 0 {
                 return Err(format!(
-                    "server memory BAR {bar_index} for UBOX0 {ubox} is zero"
+                    "server memory BAR {bar_index} for UBOX0 {} is zero",
+                    registers.ubox
                 ));
             }
 
@@ -826,10 +414,13 @@ fn discover_channels_from_ubox_bars(
                 let base = memory_bar
                     + SERVER_MC_CH_PMON_BASE_ADDR
                     + u64::try_from(channel_index).unwrap() * SERVER_MC_CH_PMON_STEP;
-                channels.push(IcxImcChannel {
-                    pmon: IcxImcPmon::legacy(base)?,
-                    scope,
-                });
+                let unit = bar_index * channels_per_bar + channel_index;
+                if let Some((other_scope, other_unit)) = owners.insert(base, (scope, unit)) {
+                    return Err(format!(
+                        "duplicate Ice Lake-SP IMC physical channel base {base:#x} for unit {other_unit} in {other_scope:?} and unit {unit} in {scope:?}"
+                    ));
+                }
+                channels.push((scope, base));
             }
         }
     }
@@ -860,146 +451,6 @@ fn scope_uboxes(
         .collect()
 }
 
-fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-fn frequency_hz(measurement: &IcxImcEventMeasurement) -> f64 {
-    events_per_second(measurement.ticks, measurement.running)
-}
-
-fn freeze_channels(channels: &[IcxImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn imc_scopes() -> Result<Vec<IcxImcScope>, String> {
-    let mut scopes = BTreeMap::new();
-
-    for topology in metal::topology::cpu_topologies()? {
-        scopes
-            .entry(IcxImcScope::from_topology(&topology)?)
-            .or_insert(topology.cpu);
-    }
-
-    if scopes.is_empty() {
-        return Err("failed to discover any IMC scopes".to_string());
-    }
-
-    Ok(scopes.into_keys().collect())
-}
-
-fn mask_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << COUNTER_WIDTH) - 1)
-}
-
-fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos = DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-fn program_channels(channels: &[IcxImcChannel], group: IcxImcEventGroup) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze_and_reset()?;
-    }
-
-    for channel in channels {
-        channel.program(group)?;
-    }
-
-    Ok(())
-}
-
-fn queue_residency_seconds(
-    occupancy: &IcxImcEventMeasurement,
-    insert: &IcxImcEventMeasurement,
-) -> f64 {
-    if occupancy.ticks == 0 || insert.value == 0 || insert.running.is_zero() {
-        return 0.0;
-    }
-
-    let average_occupancy = ratio(occupancy.value, occupancy.ticks);
-    let insert_rate = insert.value as f64 / insert.running.as_secs_f64();
-    average_occupancy / insert_rate
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-fn read_channels(
-    channels: &[IcxImcChannel],
-    measurement: IcxImcMeasurement,
-    measurements: &mut IcxImcMeasurementAccumulator,
-) -> Result<(), String> {
-    let mut readings = BTreeMap::<IcxImcScope, Vec<IcxImcChannelReading>>::new();
-
-    for channel in channels {
-        readings
-            .entry(channel.scope)
-            .or_default()
-            .push(channel.read()?);
-    }
-
-    for (scope, channel_readings) in readings {
-        let ticks = average_u64(channel_readings.iter().map(|reading| reading.ticks));
-
-        let mut event_values = BTreeMap::<IcxImcEventKind, u64>::new();
-
-        for counter_index in 0..measurement.group.events.len() {
-            let event = measurement.group.events[counter_index];
-            let Some(kind) = event.kind else {
-                continue;
-            };
-            let value: u64 = channel_readings
-                .iter()
-                .map(|reading| reading.counters[counter_index])
-                .sum();
-
-            *event_values.entry(kind).or_default() += value;
-        }
-
-        for (kind, value) in event_values {
-            measurements.add(scope, kind, value, ticks, measurement);
-        }
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<IcxImcEventKind, IcxImcEventMeasurement>,
-    kind: IcxImcEventKind,
-) -> Result<&IcxImcEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("IMC measurement {kind:?} is missing"))
-}
-
-fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
-}
-
 fn icx_imc_spec() -> IcxImcSpec {
     IcxImcSpec {
         channels: IcxImcChannels::UboxBars {
@@ -1016,29 +467,27 @@ fn server_memory_bar(mmio_base: u32, memory_offset: u32) -> u64 {
         | (u64::from(memory_offset) & ((1_u64 << 11) - 1)) << 12
 }
 
-fn unfreeze_channels(channels: &[IcxImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.unfreeze()?;
-    }
-
-    Ok(())
-}
-
-fn average_u64(values: impl Iterator<Item = u64>) -> u64 {
-    let mut count = 0;
-    let mut sum = 0_u64;
-
-    for value in values {
-        count += 1;
-        sum += value;
-    }
-
-    sum.checked_div(count).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::imc::measurement::EventMeasurement;
+    use crate::pmu_config::types::BoxType;
+
+    #[test]
+    fn encodes_enabled_and_disabled_counter_controls() {
+        assert_eq!(
+            ICX_IMC_EVENT_GROUPS.map(|group| {
+                let channel = config_channel(1);
+                let mut writes = channel.program_writes(group);
+                std::array::from_fn(|_| writes.next().unwrap().1)
+            }),
+            [
+                [0x52_0080, 0x52_0081, 0x52_0082, 0x52_0083],
+                [0x52_0310, 0x52_0320, 0x52_0f04, 0x52_3004],
+                [0x52_0b01, 0x52_0c02, 0, 0],
+            ]
+        );
+    }
 
     #[test]
     fn uses_imc_event_encodings() {
@@ -1098,6 +547,75 @@ mod tests {
         assert_eq!(server_memory_bar(0, 0), 0);
     }
 
+    fn fake_bars(package: u8, mmio_base: u32, offsets: [u32; 4]) -> UboxBars {
+        UboxBars {
+            scope: IcxImcScope {
+                die_group_id: None,
+                die_id: Some(0),
+                package_id: u32::from(package),
+            },
+            ubox: metal::pci::PciLocation {
+                bus: package,
+                device: 1,
+                function: 1,
+                group: 0,
+            },
+            mmio_base,
+            memory_offsets: offsets.into(),
+        }
+    }
+
+    #[test]
+    fn rejects_repeated_memory_bars() {
+        let bars = fake_bars(2, 1, [0x10, 0x10, 0x20, 0x30]);
+        let error = channel_bases(&[bars], 3).unwrap_err();
+        assert!(error.contains("0x832800"), "{error}");
+        assert!(error.contains("unit 0"), "{error}");
+        assert!(error.contains("unit 3"), "{error}");
+        assert!(error.contains("package_id: 2"), "{error}");
+    }
+
+    #[test]
+    fn rejects_overlapping_channels_from_distinct_memory_bars() {
+        let bars = fake_bars(2, 1, [0x10, 0x14, 0x20, 0x30]);
+        let error = channel_bases(&[bars], 3).unwrap_err();
+        assert!(error.contains("0x836800"), "{error}");
+        assert!(error.contains("unit 1"), "{error}");
+        assert!(error.contains("unit 3"), "{error}");
+    }
+
+    #[test]
+    fn rejects_channel_aliases_across_packages_and_mmio_bases() {
+        // The last channel of package 2 crosses into the next MMIO window.
+        let bars = [
+            fake_bars(2, 1, [0x10, 0x20, 0x30, 0x7fc]),
+            fake_bars(5, 2, [0x04, 0x20, 0x30, 0x40]),
+        ];
+        let error = channel_bases(&bars, 3).unwrap_err();
+        assert!(error.contains("0x1026800"), "{error}");
+        assert!(error.contains("unit 11"), "{error}");
+        assert!(error.contains("package_id: 2"), "{error}");
+        assert!(error.contains("unit 0"), "{error}");
+        assert!(error.contains("package_id: 5"), "{error}");
+    }
+
+    #[test]
+    fn preserves_channel_order_for_sparse_packages_and_unordered_bars() {
+        let offsets = [0x30, 0x10, 0x50, 0x20];
+        let bars = [fake_bars(2, 2, offsets), fake_bars(5, 1, offsets)];
+        let channels = channel_bases(&bars, 3).unwrap();
+        let bases = [
+            0x852800, 0x856800, 0x85a800, 0x832800, 0x836800, 0x83a800, 0x872800, 0x876800,
+            0x87a800, 0x842800, 0x846800, 0x84a800,
+        ];
+        assert_eq!(channels.len(), 24);
+        assert_eq!(
+            channels[..12],
+            bases.map(|base| (bars[0].scope, base + 0x800000))
+        );
+        assert_eq!(channels[12..], bases.map(|base| (bars[1].scope, base)));
+    }
+
     #[test]
     fn pairs_ubox0_devices_with_packages_by_node_id() {
         // The UBOX on bus 0x7e is node 1, package 1; UBOX0 need not be D0:F1.
@@ -1128,6 +646,20 @@ mod tests {
                 &[scope(0), scope(1)]
             ),
             Ok(vec![(scope(0), ubox0(0xfe)), (scope(1), ubox0(0x7e))])
+        );
+        let second_die = IcxImcScope {
+            die_id: Some(1),
+            ..scope(1)
+        };
+        let error = scope_uboxes(
+            &node_map,
+            &[ubox0(0x7e), ubox0(0xfe)],
+            &[scope(0), scope(1), second_die],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("package 1 has more than one CPU scope"),
+            "{error}"
         );
         assert_eq!(
             scope_uboxes(&node_map, &[ubox0(0x7e)], &[scope(0), scope(1)]),
@@ -1192,20 +724,10 @@ mod tests {
 
     #[test]
     fn computes_residency_from_occupancy_dclk_and_insert_rate() {
-        let occupancy = IcxImcEventMeasurement {
-            enabled: Duration::from_secs(1),
-            running: Duration::from_millis(400),
-            ticks: 400,
-            value: 800,
-        };
-        let insert = IcxImcEventMeasurement {
-            enabled: Duration::from_secs(1),
-            running: Duration::from_millis(200),
-            ticks: 200,
-            value: 2_000_000,
-        };
+        let occupancy = EventMeasurement::single(800, 400, Duration::from_millis(400));
+        let insert = EventMeasurement::single(2_000_000, 200, Duration::from_millis(200));
 
-        assert_close(queue_residency_seconds(&occupancy, &insert), 0.0000002);
+        assert_close(occupancy.residency_seconds(&insert), 0.0000002);
     }
 
     fn assert_event(groups: &[IcxImcEventGroup], kind: IcxImcEventKind, event: u8, umask: u8) {
@@ -1228,15 +750,10 @@ mod tests {
         value: u64,
         ticks: u64,
         milliseconds: u64,
-    ) -> (IcxImcEventKind, IcxImcEventMeasurement) {
+    ) -> (IcxImcEventKind, EventMeasurement) {
         (
             kind,
-            IcxImcEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
-                running: Duration::from_millis(milliseconds),
-                ticks,
-                value,
-            },
+            EventMeasurement::single(value, ticks, Duration::from_millis(milliseconds)),
         )
     }
 
@@ -1278,6 +795,26 @@ mod tests {
             next_group: 0,
             spec: icx_imc_spec(),
         }
+    }
+
+    #[test]
+    fn programs_default_group_with_disabled_slots_before_fixed_control() {
+        let channel = config_channel(1);
+        assert_eq!(UNIT.freeze, 0x10100);
+        assert_eq!(UNIT.unfreeze, 0x10000);
+        assert_eq!(channel.reset_write(), (0x00, 0x10103));
+        assert_eq!(
+            channel
+                .program_writes(ICX_IMC_EVENT_GROUPS[2])
+                .collect::<Vec<_>>(),
+            [
+                (0x40, 0x52_0b01),
+                (0x44, 0x52_0c02),
+                (0x48, 0),
+                (0x4c, 0),
+                (0x54, 0x48_0000),
+            ]
+        );
     }
 
     #[test]

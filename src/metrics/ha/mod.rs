@@ -8,11 +8,35 @@ use prometheus_client::registry::Registry;
 use tokio::sync::mpsc;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
+use crate::metrics::uncore::hsx::HsxUncoreScope;
 use crate::metrics::{
     ConfigurableCollector, InfoMetadata, MetricEvent, MetricUpdate, run_configurable_collector,
 };
 use crate::pmu_config::types::{PmuConfig, UncoreCounts};
 use crate::runtime::pmu_control::ConfigRequests;
+
+/// UNC_H_REQUESTS in counter order on IVB ([IVB] Table 2-57) and HSX.
+/// Local reads, remote reads, local writes, remote writes.
+const REQUESTS_EVENT: u8 = 0x01;
+const REQUEST_UMASKS: [u8; 4] = [0x01, 0x02, 0x04, 0x08];
+
+/// Keep each home agent's totals across rounds until its rate is known.
+type RequestMeasurements = BTreeMap<(HsxUncoreScope, u16), RequestCounts>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RequestCounts {
+    values: [u64; 4],
+    running: Duration,
+}
+
+impl RequestCounts {
+    fn add(&mut self, values: [u64; 4], running: Duration) {
+        for (total, value) in self.values.iter_mut().zip(values) {
+            *total += value;
+        }
+        self.running += running;
+    }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "snake_case", tag = "architecture")]

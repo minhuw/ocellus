@@ -9,6 +9,7 @@
 
 mod counters;
 
+use crate::metal::arch::skx::pmon;
 use crate::metrics::cha::ChaCacheState;
 use crate::metrics::cha::snb::snb_llc_lookup_state_bits;
 use crate::pmu_config::spec::{
@@ -16,17 +17,6 @@ use crate::pmu_config::spec::{
     GroupRequest, Number, Param, Token, check_counter, check_event_count, event_encoding, join,
 };
 use crate::pmu_config::types::{BoxType, ChaFilters, CounterSlot, EventLabels, ProgrammedCounter};
-
-/// Cn_MSR_PMON_CTL ([SNB] Table 2-10, [IVB] Table 2-14): ev_sel [7:0],
-/// umask [15:8], tid_en 19, en 22, and bits 21:20 "Reserved; SW must write
-/// to 0", which configs leave 0. MC_CHy_PCI_PMON_CTL ([SNB] Table 2-61,
-/// [IVB] Table 2-75) and HA_PCI_PMON_CTL ([SNB] Table 2-35, [IVB] Table
-/// 2-40) have no tid_en and the same enable bit; configs leave their
-/// overflow enable (bit 20 on Ivy Bridge-EP, reserved on Sandy Bridge-EP) 0.
-const COUNTER_TID_ENABLE: u64 = 1 << 19;
-const COUNTER_ENABLE: u64 = 1 << 22;
-/// MC_CHy_PCI_PMON_FIXED_CTL.en ([SNB] Table 2-62, [IVB] Table 2-76).
-const FIXED_COUNTER_ENABLE: u64 = 1 << 22;
 
 const OPCODE_MAX: u64 = 0x1ff;
 
@@ -636,7 +626,10 @@ fn program_group(
         }
         counters.push(ProgrammedCounter {
             slot: CounterSlot::General(slot as u8),
-            control: control(&encoding, event.tid_en),
+            // IMC and HA have no tid_en. Keep bit 20 clear (reserved on
+            // SNB, overflow on IVB). See [SNB] Tables 2-61 and 2-35,
+            // [IVB] Tables 2-75 and 2-40.
+            control: encoding.snb_hsx_control(event.tid_en),
             labels: labels(model, &encoding, event.tid_en, filters),
         });
     }
@@ -655,10 +648,10 @@ fn program_group(
         }
     }
     if group.fixed {
-        // The default IMC collector's DCLK control without the reset bit.
+        // MC_CHy_PCI_PMON_FIXED_CTL.en ([SNB] Table 2-62, [IVB] Table 2-76).
         counters.push(ProgrammedCounter {
             slot: CounterSlot::Fixed,
-            control: FIXED_COUNTER_ENABLE,
+            control: u64::from(pmon::FIXED_COUNTER_ENABLE),
             labels: EventLabels::from([("alias".to_string(), "dclk".to_string())]),
         });
     }
@@ -907,12 +900,6 @@ fn masked_filter(value: &Number, mask: u64, path: &str) -> Result<u64, String> {
     Ok(value.0)
 }
 
-fn control(encoding: &Encoding, tid_en: bool) -> u64 {
-    let tid_enable = if tid_en { COUNTER_TID_ENABLE } else { 0 };
-
-    u64::from(encoding.event) | (u64::from(encoding.umask) << 8) | tid_enable | COUNTER_ENABLE
-}
-
 /// The event's labels, with the CBo filter registers the model has: filter0
 /// only on Sandy Bridge-EP.
 fn labels(
@@ -951,6 +938,7 @@ mod tests {
     use crate::pmu_config::spec::{ID_LIMIT, PmuConfigRequest, ProgrammedConfig, validate};
     use crate::pmu_config::types::{PmuTopology, ProgrammedGroup};
 
+    const COUNTER_ENABLE: u64 = 1 << 22;
     const SNB: IntelServerCpuModel = IntelServerCpuModel::SandyBridgeEp;
     const IVB: IntelServerCpuModel = IntelServerCpuModel::IvyTown;
 

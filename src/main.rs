@@ -13,6 +13,8 @@ mod runtime;
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080));
 const DEFAULT_LOCAL_OUTPUT: &str = "ocellus-metrics.jsonl";
 const DEFAULT_MEASURE_INTERVAL: Duration = Duration::from_secs(1);
+// The boundary delay can approach 1.5 intervals and must fit in u64 nanoseconds.
+const MAX_MEASURE_INTERVAL_MS: u64 = u64::MAX / 1_500_000;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum ChaMultiplexModeConfig {
@@ -88,7 +90,7 @@ struct Config {
     #[arg(
         long,
         default_value_t = DEFAULT_MEASURE_INTERVAL.as_millis() as u64,
-        value_parser = clap::value_parser!(u64).range(1..),
+        value_parser = clap::value_parser!(u64).range(1..=MAX_MEASURE_INTERVAL_MS),
         help = "Measurement interval in milliseconds"
     )]
     measure_interval_ms: u64,
@@ -190,6 +192,21 @@ async fn run(config: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_intervals_to_representable_boundary_delays() {
+        let parse =
+            |ms: u64| Config::try_parse_from(["ocellus", "--measure-interval-ms", &ms.to_string()]);
+        for ms in [0, MAX_MEASURE_INTERVAL_MS + 1, u64::MAX] {
+            assert!(parse(ms).is_err());
+        }
+        let interval = parse(MAX_MEASURE_INTERVAL_MS).unwrap().measure_interval();
+        let now = std::time::UNIX_EPOCH + interval / 2 + Duration::from_nanos(1);
+        assert_eq!(
+            metrics::sample::until_next_boundary(now, interval),
+            interval + interval / 2 - Duration::from_nanos(1)
+        );
+    }
 
     #[test]
     fn defaults_to_spatial_cha_multiplexing() {

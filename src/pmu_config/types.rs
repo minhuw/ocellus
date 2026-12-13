@@ -219,11 +219,24 @@ pub struct UnitCount {
     pub value: u64,
 }
 
-/// How long a group has counted since its config started.
+/// Sum of the per-slice mean enabled seconds of participating units in
+/// this package and group. A raw sum divided by this time approximates
+/// the sum of rates when units have unequal windows.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct GroupRunning {
     pub package: u16,
     pub group: u8,
+    pub seconds: f64,
+}
+
+/// Cumulative enabled seconds of one physical unit in a group. For precise
+/// rates in box mode, divide each raw counter delta by its matching unit time
+/// delta before summing rates. Both samples must share config id and start.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct UnitRunning {
+    pub package: u16,
+    pub group: u8,
+    pub unit: u16,
     pub seconds: f64,
 }
 
@@ -233,6 +246,9 @@ pub struct UncoreCounts {
     pub config: PmuConfig,
     pub counts: Vec<UnitCount>,
     pub running: Vec<GroupRunning>,
+    /// Only exported for per-box counts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unit_running: Vec<UnitRunning>,
     /// The `group` that counted first in this sample, for temporal groups;
     /// the collector loop sets it from the sample's cycle.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -240,13 +256,15 @@ pub struct UncoreCounts {
 }
 
 /// Accumulates the per-slice counts and running time of one config.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CountAccumulator {
     config: PmuConfig,
     /// Keyed by package, unit, group and slot.
     counts: BTreeMap<(u16, u16, u8, CounterSlot), u64>,
-    /// Keyed by package and group.
-    running: BTreeMap<(u16, u8), Duration>,
+    /// Accumulated mean seconds by package and group.
+    running: BTreeMap<(u16, u8), f64>,
+    /// Keyed by package, group and unit, independent of counter slots.
+    unit_running: BTreeMap<(u16, u8, u16), Duration>,
 }
 
 impl CountAccumulator {
@@ -254,10 +272,12 @@ impl CountAccumulator {
     pub fn new(config: PmuConfig) -> Self {
         let mut counts = BTreeMap::new();
         let mut running = BTreeMap::new();
+        let mut unit_running = BTreeMap::new();
         for group in &config.program.groups {
             for (&package, units) in &group.units {
-                running.insert((package, group.index), Duration::ZERO);
+                running.insert((package, group.index), 0.0);
                 for &unit in units {
+                    unit_running.insert((package, group.index, unit), Duration::ZERO);
                     for counter in &group.counters {
                         counts.insert((package, unit, group.index, counter.slot), 0);
                     }
@@ -269,6 +289,7 @@ impl CountAccumulator {
             config,
             counts,
             running,
+            unit_running,
         }
     }
 
@@ -301,22 +322,35 @@ impl CountAccumulator {
         Ok(())
     }
 
-    /// Adds one slice's running time of a group. Errs for a group the config
-    /// does not run in `package`.
-    pub fn add_running(
+    /// Record one slice as (package, group, unit, duration), once per unit
+    /// regardless of slot count. Validate the whole slice before committing.
+    pub fn add_unit_running(
         &mut self,
-        package: u16,
-        group: u8,
-        running: Duration,
+        timings: impl IntoIterator<Item = (u16, u8, u16, Duration)>,
     ) -> Result<(), String> {
-        let total = self.running.get_mut(&(package, group)).ok_or_else(|| {
-            format!(
-                "{} config {} does not run group {group} in package {package}",
-                self.config.program.box_type.label(),
-                self.config.config_id
-            )
-        })?;
-        *total += running;
+        let mut groups = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (package, group, unit, duration) in timings {
+            if !self.unit_running.contains_key(&(package, group, unit)) {
+                return Err(format!(
+                    "{} config {} does not run group {group} on unit {unit} in package {package}",
+                    self.config.program.box_type.label(),
+                    self.config.config_id
+                ));
+            }
+            let units = groups.entry((package, group)).or_default();
+            if units.insert(unit, duration).is_some() {
+                return Err(format!(
+                    "duplicate timing for package {package} group {group} unit {unit}"
+                ));
+            }
+        }
+        for ((package, group), units) in groups {
+            let mean = crate::metrics::uncore::timing::mean_seconds(units.values().copied());
+            *self.running.get_mut(&(package, group)).unwrap() += mean;
+            for (unit, duration) in units {
+                *self.unit_running.get_mut(&(package, group, unit)).unwrap() += duration;
+            }
+        }
         Ok(())
     }
 
@@ -347,12 +381,25 @@ impl CountAccumulator {
             running: self
                 .running
                 .iter()
-                .map(|(&(package, group), running)| GroupRunning {
+                .map(|(&(package, group), &seconds)| GroupRunning {
                     package,
                     group,
-                    seconds: running.as_secs_f64(),
+                    seconds,
                 })
                 .collect(),
+            unit_running: match self.config.program.aggregate {
+                Aggregate::Sum => Vec::new(),
+                Aggregate::Box => self
+                    .unit_running
+                    .iter()
+                    .map(|(&(package, group, unit), time)| UnitRunning {
+                        package,
+                        group,
+                        unit,
+                        seconds: time.as_secs_f64(),
+                    })
+                    .collect(),
+            },
             first_group: None,
         }
     }
@@ -410,7 +457,10 @@ mod tests {
                     .add_count(0, 5, 0, CounterSlot::General(0), 1)
                     .unwrap();
                 accumulator
-                    .add_running(0, 0, Duration::from_millis(500))
+                    .add_unit_running([
+                        (0, 0, 3, Duration::from_millis(400)),
+                        (0, 0, 5, Duration::from_millis(600)),
+                    ])
                     .unwrap();
             }
             let counts = accumulator.counts();
@@ -442,6 +492,74 @@ mod tests {
             assert_eq!(counts.running.len(), 2);
             assert_eq!(counts.running[0].seconds, 1.0);
             assert_eq!(counts.running[1].seconds, 0.0);
+        }
+    }
+
+    #[test]
+    fn accumulates_slice_means_over_participants_and_preserves_exact_counts() {
+        let ms = Duration::from_millis;
+        for aggregate in [Aggregate::Box, Aggregate::Sum] {
+            let mut accumulator = CountAccumulator::new(config(aggregate));
+            let raw = (1_u64 << 53) + 1;
+            accumulator
+                .add_count(0, 3, 0, CounterSlot::General(0), raw)
+                .unwrap();
+            accumulator
+                .add_count(0, 5, 0, CounterSlot::General(0), 2)
+                .unwrap();
+            accumulator
+                .add_unit_running([(0, 0, 5, ms(250)), (1, 0, 3, ms(125)), (0, 0, 3, ms(750))])
+                .unwrap();
+            // Only unit 3 participates in the next slice. Its contribution
+            // to group time is the entire interval.
+            accumulator.add_unit_running([(0, 0, 3, ms(250))]).unwrap();
+            let counts = accumulator.counts();
+            assert_eq!(counts.running[0].seconds, 0.75);
+            assert_eq!(counts.running[1].seconds, 0.125);
+            match aggregate {
+                Aggregate::Box => {
+                    assert_eq!(
+                        value(&counts, 0, CountUnit::Box(3), CounterSlot::General(0)),
+                        raw
+                    );
+                    assert_eq!(
+                        counts
+                            .unit_running
+                            .iter()
+                            .map(|time| (time.package, time.group, time.unit, time.seconds))
+                            .collect::<Vec<_>>(),
+                        [(0, 0, 3, 1.0), (0, 0, 5, 0.25), (1, 0, 3, 0.125)]
+                    );
+                }
+                Aggregate::Sum => {
+                    assert_eq!(
+                        value(&counts, 0, CountUnit::Sum, CounterSlot::General(0)),
+                        raw + 2
+                    );
+                    assert!(counts.unit_running.is_empty());
+                    assert!(
+                        serde_json::to_value(&counts)
+                            .unwrap()
+                            .get("unit_running")
+                            .is_none()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_duplicate_unit_times_without_partial_updates() {
+        let mut accumulator = CountAccumulator::new(config(Aggregate::Box));
+        let before = accumulator.counts();
+        let duration = Duration::from_secs(1);
+        for (package, group, unit) in [(2, 0, 3), (0, 1, 3), (0, 0, 4), (0, 0, 3)] {
+            assert!(
+                accumulator
+                    .add_unit_running([(0, 0, 3, duration), (package, group, unit, duration)])
+                    .is_err()
+            );
+            assert_eq!(accumulator.counts(), before);
         }
     }
 
@@ -538,7 +656,7 @@ mod tests {
         );
         assert!(
             accumulator
-                .add_running(2, 0, Duration::from_secs(1))
+                .add_unit_running([(2, 0, 3, Duration::from_secs(1))])
                 .is_err()
         );
     }

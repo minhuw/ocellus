@@ -38,9 +38,9 @@ pub async fn run(mode: RuntimeMode, sampler: Sampler) -> Result<(), String> {
     }
 }
 
-/// Waits for SIGINT or SIGTERM. Returning from `run` drops the collectors,
-/// which releases what they hold, such as Ocellus resctrl monitor groups;
-/// systemd stops services with SIGTERM.
+/// Waits for SIGINT or SIGTERM. `run` requests exporter shutdown and waits
+/// for it. Collector tasks remain detached until Tokio shuts down and drops
+/// them, at which point RDT can attempt to remove its own monitor groups.
 async fn shutdown_signal() -> Result<&'static str, String> {
     let mut terminate = signal(SignalKind::terminate())
         .map_err(|error| format!("failed to listen for SIGTERM: {error}"))?;

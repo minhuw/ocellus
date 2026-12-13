@@ -6,11 +6,8 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-/// Wall-clock bounds of one collector sample.
-///
-/// Collectors that count over the sample interval (CHA, IMC, IIO, IRP, PCU,
-/// interconnect) report the interval they counted over. Collectors that read
-/// instantaneous values or deltas on a timer (RAPL, RDT, TSC) report the read.
+/// Actual wall-clock bounds reported by the collector. Scheduling targets
+/// can differ from these times due to startup, a config switch or jitter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleWindow {
     pub start: SystemTime,
@@ -26,10 +23,30 @@ impl SampleWindow {
     }
 }
 
-/// How long from `now` to the next whole multiple of `interval` since the
-/// Unix epoch that is at least `interval / 2` away. Collectors sample or read
-/// until then, so their samples start and end together on whole multiples of
-/// the interval.
+/// The first window at startup or after a config request can be shorter or longer
+/// than a full interval. Subsequent samples target consecutive boundaries,
+/// with ordinary scheduling jitter visible in the actual timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleMetadata {
+    pub sequence: u64,
+    pub window: SampleWindow,
+    pub partial: bool,
+}
+
+impl SampleMetadata {
+    pub fn new(sequence: u64, window: SampleWindow, first: bool, interval: Duration) -> Self {
+        let partial = first && until_next_boundary(window.start, interval) != interval;
+        Self {
+            sequence,
+            window,
+            partial,
+        }
+    }
+}
+
+/// Time until the next whole multiple of `interval` since the Unix epoch
+/// that is at least half an interval away. This is a target for the end of
+/// the sample. An off-grid start is never rounded to a boundary.
 pub fn until_next_boundary(now: SystemTime, interval: Duration) -> Duration {
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -62,6 +79,7 @@ struct SampleLabels {
 pub struct SamplePrometheusMetrics {
     samples: Family<SampleLabels, Counter>,
     stopped: Family<SampleLabels, Gauge>,
+    window_partial: Family<SampleLabels, Gauge>,
     window_end_timestamp_seconds: Family<SampleLabels, Gauge<f64, AtomicU64>>,
     window_start_timestamp_seconds: Family<SampleLabels, Gauge<f64, AtomicU64>>,
 }
@@ -71,6 +89,7 @@ impl SamplePrometheusMetrics {
         let metrics = Self {
             samples: Family::<SampleLabels, Counter>::default(),
             stopped: Family::<SampleLabels, Gauge>::default(),
+            window_partial: Family::default(),
             window_end_timestamp_seconds: Family::<SampleLabels, Gauge<f64, AtomicU64>>::default(),
             window_start_timestamp_seconds: Family::<SampleLabels, Gauge<f64, AtomicU64>>::default(
             ),
@@ -78,13 +97,18 @@ impl SamplePrometheusMetrics {
 
         registry.register(
             "ocellus_samples",
-            "Samples each collector has taken; a step of more than one between scrapes means a sample was not exported",
+            "Completed samples per collector since startup. Faster scrapes can repeat a sequence and slower scrapes can see jumps",
             metrics.samples.clone(),
         );
         registry.register(
             "ocellus_collector_stopped",
-            "1 if the collector stopped after a runtime error and its metrics are no longer exported",
+            "1 when an RDT runtime error has stopped the collector and removed its measurements. Individual scopes can recover while RDT runs. Other collector runtime failures stop the sampler",
             metrics.stopped.clone(),
+        );
+        registry.register(
+            "ocellus_sample_window_partial",
+            "1 for an off-grid first sample at startup or after a config request, including a rejected one. It can be shorter or longer than one interval. See actual window timestamps for jitter",
+            metrics.window_partial.clone(),
         );
         registry.register(
             "ocellus_sample_window_end_timestamp_seconds",
@@ -100,28 +124,56 @@ impl SamplePrometheusMetrics {
         metrics
     }
 
-    pub fn update(&self, collector: &str, sequence: u64, window: SampleWindow) {
+    pub fn advance(&self, collector: &str, sequence: u64) -> bool {
+        let samples = self.samples.get_or_create(&SampleLabels {
+            collector: collector.to_string(),
+        });
+        let exported = samples.get();
+        if sequence <= exported {
+            return false;
+        }
+        samples.inc_by(sequence - exported);
+        true
+    }
+
+    pub fn update(&self, collector: &str, sample: SampleMetadata) -> bool {
+        let SampleMetadata {
+            sequence,
+            window,
+            partial,
+        } = sample;
+        if !self.advance(collector, sequence) {
+            return false;
+        }
         let labels = SampleLabels {
             collector: collector.to_string(),
         };
-        let samples = self.samples.get_or_create(&labels);
-        let exported = samples.get();
-        if sequence > exported {
-            samples.inc_by(sequence - exported);
-        }
+        self.window_partial
+            .get_or_create(&labels)
+            .set(i64::from(partial));
         self.window_start_timestamp_seconds
             .get_or_create(&labels)
             .set(unix_seconds(window.start));
         self.window_end_timestamp_seconds
             .get_or_create(&labels)
             .set(unix_seconds(window.end));
+        true
     }
 
     pub fn stop(&self, collector: &str) {
+        self.stopped
+            .get_or_create(&SampleLabels {
+                collector: collector.to_string(),
+            })
+            .set(1);
+        self.clear_window(collector);
+    }
+
+    pub fn clear_window(&self, collector: &str) {
         let labels = SampleLabels {
             collector: collector.to_string(),
         };
-        self.stopped.get_or_create(&labels).set(1);
+        self.window_partial.remove(&labels);
         self.window_start_timestamp_seconds.remove(&labels);
         self.window_end_timestamp_seconds.remove(&labels);
     }
@@ -136,9 +188,9 @@ impl SamplePrometheusMetrics {
     }
 }
 
-fn unix_seconds(time: SystemTime) -> f64 {
+pub fn unix_seconds(time: SystemTime) -> f64 {
     time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .expect("system clock must be after Unix epoch")
         .as_secs_f64()
 }
 
@@ -153,14 +205,23 @@ mod tests {
         }
     }
 
+    fn sample(sequence: u64, start: u64) -> SampleMetadata {
+        SampleMetadata::new(
+            sequence,
+            window(start),
+            sequence == 1,
+            Duration::from_secs(1),
+        )
+    }
+
     #[test]
     fn exports_sequence_and_window() {
         let mut registry = Registry::default();
         let metrics = SamplePrometheusMetrics::register(&mut registry);
 
-        metrics.update("cha", 1, window(100));
-        // A skipped sample shows as a step of two.
-        metrics.update("cha", 3, window(102));
+        metrics.update("cha", sample(1, 100));
+        // A slower scrape can see a step of two.
+        metrics.update("cha", sample(3, 102));
         let mut text = String::new();
         prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
 
@@ -214,6 +275,28 @@ mod tests {
     }
 
     #[test]
+    fn marks_off_grid_transitions_without_changing_their_bounds_or_cycle() {
+        let interval = Duration::from_secs(1);
+        for (ms, first, partial, cycle) in [
+            (10_000, true, false, 11),
+            (10_500, true, true, 11),
+            (10_501, true, true, 12),
+            (11_003, false, false, 12),
+        ] {
+            let start = UNIX_EPOCH + Duration::from_millis(ms);
+            let target = start + until_next_boundary(start, interval);
+            let window = SampleWindow {
+                start,
+                end: target + Duration::from_millis(2),
+            };
+            let sample = SampleMetadata::new(7, window, first, interval);
+            assert_eq!(sample.window, window);
+            assert_eq!(sample.partial, partial);
+            assert_eq!(cycle_index(target, interval), cycle);
+        }
+    }
+
+    #[test]
     fn indexes_samples_by_the_boundary_they_end_on() {
         let at = |milliseconds: u64| UNIX_EPOCH + Duration::from_millis(milliseconds);
         let cases = [
@@ -257,9 +340,16 @@ mod tests {
         let mut registry = Registry::default();
         let metrics = SamplePrometheusMetrics::register(&mut registry);
 
-        metrics.update("imc", 5, window(100));
-        metrics.update("imc", 4, window(99));
+        metrics.update("imc", sample(5, 100));
+        metrics.update("imc", sample(4, 99));
 
         assert_eq!(metrics.sequence("imc"), 5);
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        assert!(
+            text.contains(
+                r#"ocellus_sample_window_start_timestamp_seconds{collector="imc"} 100.0"#
+            )
+        );
     }
 }

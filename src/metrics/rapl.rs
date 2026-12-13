@@ -13,12 +13,17 @@ use crate::metal;
 use crate::metal::msr::Msr;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
 use crate::metrics::common::topology_label;
-use crate::metrics::{InfoMetadata, MetricEvent, MetricUpdate};
+use crate::metrics::sample::until_next_boundary;
+use crate::metrics::{InfoMetadata, MetricEvent, MetricUpdate, SampleWindow};
 
 const ENERGY_STATUS_WIDTH: u32 = 32;
-const MSR_DRAM_ENERGY_STATUS: u64 = 0x619;
-const MSR_PKG_ENERGY_STATUS: u64 = 0x611;
-const MSR_RAPL_POWER_UNIT: u64 = 0x606;
+// Budget 2^15 W per domain, rounding up the full 15-bit RAPL power-limit
+// field at its coarsest (1 W) unit. This assumes a conservative upper bound
+// on average power between reads, independent of configured limits.
+const POLLING_POWER_WATTS: f64 = 32_768.0;
+pub(super) const MSR_DRAM_ENERGY_STATUS: u64 = 0x619;
+pub(super) const MSR_PKG_ENERGY_STATUS: u64 = 0x611;
+pub(super) const MSR_RAPL_POWER_UNIT: u64 = 0x606;
 // 2^-16 J, as Linux arch/x86/events/rapl.c RAPL_UNIT_QUIRK_INTEL_HSW sets
 // for the DRAM domain of the models in has_fixed_dram_energy_unit.
 const SERVER_DRAM_ENERGY_UNIT_JOULES: f64 = 1.0 / 65536.0;
@@ -53,10 +58,20 @@ struct RaplDomain {
     status_msr: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RaplReading {
+    read_start: Instant,
     at: Instant,
+    wall_time: SystemTime,
     energy_raw: Vec<u64>,
+}
+
+#[derive(Debug)]
+struct RaplInterval {
+    start: Instant,
+    previous: RaplReading,
+    consumed_raw: Vec<u64>,
+    window: SampleWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -96,14 +111,12 @@ pub struct RaplDomainMetrics {
 }
 
 impl RaplDomainMetrics {
-    fn from_readings(
+    fn from_delta(
         domain: RaplDomain,
-        previous_energy_raw: u64,
-        current_energy_raw: u64,
+        consumed_raw: u64,
         elapsed: f64,
         totals: &mut BTreeMap<RaplDomainKey, f64>,
     ) -> Self {
-        let consumed_raw = wrapping_delta(previous_energy_raw, current_energy_raw);
         let consumed_joules = consumed_raw as f64 * domain.energy_unit_joules;
         let key = domain.key;
         let energy_joules_total = update_total_energy(totals, key, consumed_joules);
@@ -122,65 +135,113 @@ pub struct RaplMetrics {
     pub domains: Vec<RaplDomainMetrics>,
 }
 
-impl RaplMetrics {
-    fn from_readings(
-        domain_specs: &[RaplDomain],
-        previous: RaplReading,
-        current: RaplReading,
-        totals: &mut BTreeMap<RaplDomainKey, f64>,
-    ) -> Result<Self, String> {
+impl RaplInterval {
+    fn new(first: RaplReading) -> Self {
+        Self {
+            start: first.at,
+            consumed_raw: vec![0; first.energy_raw.len()],
+            window: SampleWindow {
+                start: first.wall_time,
+                end: first.wall_time,
+            },
+            previous: first,
+        }
+    }
+
+    fn accumulate(&mut self, current: RaplReading, wrap_time: Duration) -> Result<(), String> {
         let elapsed = current
             .at
-            .checked_duration_since(previous.at)
-            .ok_or_else(|| "RAPL sample timestamp moved backwards".to_string())?
-            .as_secs_f64();
-
-        if elapsed == 0.0 {
+            .checked_duration_since(self.previous.at)
+            .ok_or_else(|| "RAPL sample timestamp moved backwards".to_string())?;
+        if elapsed.is_zero() {
             return Err("RAPL sample elapsed time is zero".to_string());
         }
 
-        if previous.energy_raw.len() != domain_specs.len()
-            || current.energy_raw.len() != domain_specs.len()
-        {
-            return Err("RAPL reading length does not match discovered domain count".to_string());
-        }
-
-        let mut domains = Vec::with_capacity(domain_specs.len());
-        for ((domain, previous_energy_raw), current_energy_raw) in domain_specs
-            .iter()
-            .zip(previous.energy_raw)
-            .zip(current.energy_raw)
-        {
-            domains.push(RaplDomainMetrics::from_readings(
-                *domain,
-                previous_energy_raw,
-                current_energy_raw,
-                elapsed,
-                totals,
+        // Bound every domain's gap even if a sweep stalled between MSR reads.
+        let gap = current.at.duration_since(self.previous.read_start);
+        if gap >= wrap_time {
+            return Err(format!(
+                "unsafe RAPL read gap {gap:?} reached the {wrap_time:?} wrap bound; energy may be lost"
             ));
         }
+        for ((sum, &previous), &raw) in self
+            .consumed_raw
+            .iter_mut()
+            .zip(&self.previous.energy_raw)
+            .zip(&current.energy_raw)
+        {
+            *sum = sum
+                .checked_add(wrapping_delta(previous, raw))
+                .ok_or_else(|| "RAPL interval energy overflow".to_string())?;
+        }
+        self.previous = current;
+        Ok(())
+    }
 
-        Ok(Self { domains })
+    fn finish(
+        &mut self,
+        specs: &[RaplDomain],
+        totals: &mut BTreeMap<RaplDomainKey, f64>,
+    ) -> RaplMetrics {
+        let elapsed = self.previous.at.duration_since(self.start).as_secs_f64();
+        self.start = self.previous.at;
+        self.window = SampleWindow {
+            start: self.window.end,
+            end: self.previous.wall_time,
+        };
+        let domains = specs
+            .iter()
+            .zip(&mut self.consumed_raw)
+            .map(|(&domain, raw)| {
+                RaplDomainMetrics::from_delta(domain, std::mem::take(raw), elapsed, totals)
+            })
+            .collect();
+        RaplMetrics { domains }
     }
 }
 
 #[derive(Debug)]
 pub struct RaplCollector {
     domains: Vec<RaplDomain>,
-    previous: Option<RaplReading>,
+    interval: Option<RaplInterval>,
     totals: BTreeMap<RaplDomainKey, f64>,
+    wrap_time: Duration,
 }
 
 impl RaplCollector {
     pub fn new(architecture: &Architecture) -> Result<Self, String> {
-        Ok(Self {
+        Ok(Self::from_domains(discover_domains(
+            architecture.intel_server_model(),
+        )?))
+    }
+
+    fn from_domains(domains: Vec<RaplDomain>) -> Self {
+        let wrap_time = domains
+            .iter()
+            .map(|domain| {
+                let joules = (1_u64 << ENERGY_STATUS_WIDTH) as f64 * domain.energy_unit_joules;
+                Duration::from_secs_f64(joules / POLLING_POWER_WATTS)
+            })
+            .min()
+            .expect("RAPL discovery requires a readable domain");
+        Self {
             totals: BTreeMap::new(),
-            domains: discover_domains(architecture.intel_server_model())?,
-            previous: None,
-        })
+            domains,
+            interval: None,
+            wrap_time,
+        }
+    }
+
+    fn next_read(&self, boundary: Instant) -> Instant {
+        // Leave half a revolution for scheduling delays and MSR read time.
+        match &self.interval {
+            Some(interval) => boundary.min(interval.previous.read_start + self.wrap_time / 2),
+            None => boundary,
+        }
     }
 
     fn read(&self) -> Result<RaplReading, String> {
+        let read_start = Instant::now();
         let mut energy_raw = Vec::with_capacity(self.domains.len());
         for domain in &self.domains {
             let msr = Msr::open_readonly(domain.cpu)?;
@@ -188,22 +249,39 @@ impl RaplCollector {
         }
 
         Ok(RaplReading {
+            read_start,
             at: Instant::now(),
+            wall_time: SystemTime::now(),
             energy_raw,
         })
     }
 
     pub fn sample(&mut self) -> Result<Option<RaplMetrics>, String> {
-        let current = self.read()?;
-        let previous = match self.previous.replace(current.clone()) {
-            Some(previous) => previous,
-            None => return Ok(None),
+        self.observe(self.read()?, true)
+    }
+
+    fn observe(
+        &mut self,
+        current: RaplReading,
+        publish: bool,
+    ) -> Result<Option<RaplMetrics>, String> {
+        if current.energy_raw.len() != self.domains.len() {
+            return Err("RAPL reading length does not match discovered domain count".to_string());
+        }
+        let Some(interval) = &mut self.interval else {
+            self.interval = Some(RaplInterval::new(current));
+            return Ok(None);
         };
+        interval.accumulate(current, self.wrap_time)?;
+        Ok(publish.then(|| interval.finish(&self.domains, &mut self.totals)))
+    }
 
-        let metrics =
-            RaplMetrics::from_readings(&self.domains, previous, current, &mut self.totals)?;
-
-        Ok(Some(metrics))
+    fn event(&self, metrics: RaplMetrics) -> MetricEvent {
+        let interval = self.interval.as_ref().expect("RAPL sample has a baseline");
+        MetricEvent::Update(
+            Box::new(MetricUpdate::Rapl(Box::new(metrics))),
+            interval.window,
+        )
     }
 }
 
@@ -227,25 +305,22 @@ impl RaplTask {
         }
     }
 
+    async fn sample_until(&mut self, boundary: Instant) -> Result<Option<RaplMetrics>, String> {
+        loop {
+            tokio::time::sleep_until(self.collector.next_read(boundary).into()).await;
+            if Instant::now() >= boundary {
+                return self.collector.sample();
+            }
+            self.collector.observe(self.collector.read()?, false)?;
+        }
+    }
+
     pub async fn run(mut self) {
         loop {
-            tokio::time::sleep(crate::metrics::sample::until_next_boundary(
-                SystemTime::now(),
-                self.interval,
-            ))
-            .await;
-            let started_at = SystemTime::now();
-            match self.collector.sample() {
+            let boundary = Instant::now() + until_next_boundary(SystemTime::now(), self.interval);
+            match self.sample_until(boundary).await {
                 Ok(Some(rapl)) => {
-                    if self
-                        .events
-                        .send(MetricEvent::update(
-                            MetricUpdate::Rapl(Box::new(rapl)),
-                            started_at,
-                        ))
-                        .await
-                        .is_err()
-                    {
+                    if self.events.send(self.collector.event(rapl)).await.is_err() {
                         return;
                     }
                 }
@@ -561,6 +636,130 @@ mod tests {
         .expect_err("no RAPL domain is readable");
 
         assert_eq!(error, "no readable RAPL domain on any CPU package");
+    }
+
+    fn test_collector() -> RaplCollector {
+        let domains = discover_domains_with(
+            IntelServerCpuModel::SkylakeXeon,
+            vec![rapl_leader(0, 0)],
+            |_, address| match address {
+                MSR_RAPL_POWER_UNIT => Ok(14 << 8),
+                MSR_PKG_ENERGY_STATUS | MSR_DRAM_ENERGY_STATUS => Ok(0),
+                _ => panic!("unexpected MSR {address:#x}"),
+            },
+        )
+        .unwrap();
+        RaplCollector::from_domains(domains)
+    }
+
+    fn reading(at: Instant, elapsed: Duration, package: u64, dram: u64) -> RaplReading {
+        RaplReading {
+            read_start: at + elapsed,
+            at: at + elapsed,
+            wall_time: SystemTime::UNIX_EPOCH + elapsed,
+            energy_raw: vec![package & u64::from(u32::MAX), dram & u64::from(u32::MAX)],
+        }
+    }
+
+    #[test]
+    fn polls_through_full_revolutions_without_publishing_early() {
+        let mut collector = test_collector();
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let boundary = start + hour;
+        assert_eq!(collector.next_read(start), start);
+        assert!(
+            collector
+                .observe(reading(start, Duration::ZERO, 0, 0), true)
+                .unwrap()
+                .is_none()
+        );
+        // The fixed DRAM unit gives the shorter bound (2 s vs 8 s for PKG).
+        assert_eq!(
+            collector.next_read(boundary),
+            start + Duration::from_secs(1)
+        );
+        let metrics = loop {
+            let next = collector.next_read(boundary);
+            let elapsed = next.duration_since(start);
+            let package = elapsed.as_secs() * 100 * (1 << 14);
+            let dram = elapsed.as_secs() * 40 * (1 << 16);
+            let sample = collector
+                .observe(reading(start, elapsed, package, dram), next == boundary)
+                .unwrap();
+            if next == boundary {
+                break sample.unwrap();
+            }
+            assert!(sample.is_none());
+        };
+        assert_eq!(metrics.domains[0].energy_joules_total, 360_000.0);
+        assert_eq!(metrics.domains[0].power_watts, 100.0);
+        assert_eq!(metrics.domains[1].energy_joules_total, 144_000.0);
+        assert_eq!(metrics.domains[1].power_watts, 40.0);
+        let MetricEvent::Update(_, window) = collector.event(metrics) else {
+            panic!("expected a RAPL update");
+        };
+        assert_eq!(window.start, SystemTime::UNIX_EPOCH);
+        assert_eq!(window.end, window.start + hour);
+    }
+
+    #[test]
+    fn accounts_for_a_single_wrap_and_a_late_but_safe_wake() {
+        let mut collector = test_collector();
+        let start = Instant::now();
+        let baseline = reading(start, Duration::ZERO, (1 << 32) - (1 << 14), 42);
+        assert!(collector.observe(baseline, true).unwrap().is_none());
+        let elapsed = Duration::from_millis(1250);
+        let mut late = reading(start, elapsed, 4 << 14, 42);
+        // Wall-clock adjustments affect the event timestamps, not the rate.
+        late.wall_time += Duration::from_millis(5);
+        let wall_time = late.wall_time;
+        let sample = collector.observe(late, true).unwrap().unwrap();
+        assert_eq!(sample.domains[0].energy_joules_total, 5.0);
+        assert_eq!(sample.domains[0].power_watts, 4.0);
+
+        let end = elapsed + Duration::from_millis(500);
+        assert_eq!(collector.next_read(start + end), start + end);
+        let sample = collector
+            .observe(reading(start, end, 5 << 14, 42), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.domains[0].energy_joules_total, 6.0);
+        assert_eq!(sample.domains[0].power_watts, 2.0);
+        assert_eq!(sample.domains[1].energy_joules_total, 0.0);
+        let MetricEvent::Update(_, window) = collector.event(sample) else {
+            panic!("expected a RAPL update");
+        };
+        assert_eq!(window.start, wall_time);
+        assert_eq!(window.end, SystemTime::UNIX_EPOCH + end);
+    }
+
+    #[test]
+    fn rejects_unsafe_gaps_on_internal_and_output_reads() {
+        let start = Instant::now();
+        for publish in [false, true] {
+            let mut collector = test_collector();
+            let baseline = reading(start, Duration::ZERO, 0, 0);
+            assert!(collector.observe(baseline, true).unwrap().is_none());
+            let late = reading(start, Duration::from_secs(2), 1, 0);
+            let error = collector.observe(late, publish).unwrap_err();
+            assert!(error.contains("unsafe RAPL read gap 2s"), "{error}");
+            assert!(collector.totals.is_empty());
+        }
+    }
+
+    #[test]
+    fn includes_time_spent_reading_earlier_domains_in_the_gap_bound() {
+        let mut collector = test_collector();
+        let start = Instant::now();
+        let mut baseline = reading(start, Duration::from_millis(750), 0, 0);
+        baseline.read_start = start;
+        assert!(collector.observe(baseline, true).unwrap().is_none());
+        // Only 1.5 s between completions, but the first domain may have
+        // gone 2.25 s between reads.
+        let next = reading(start, Duration::from_millis(2250), 1, 0);
+        let error = collector.observe(next, true).unwrap_err();
+        assert!(error.contains("unsafe RAPL read gap"), "{error}");
     }
 
     #[test]

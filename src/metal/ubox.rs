@@ -112,20 +112,85 @@ impl UboxNodeMap {
         package_ids: &[u32],
         mut read_dword: impl FnMut(PciLocation, u64) -> Result<u32, String>,
     ) -> Result<Self, String> {
+        let cpu_packages = package_ids.iter().copied().collect::<BTreeSet<_>>();
+        let mut active_mask = 0;
+        for &package_id in &cpu_packages {
+            if package_id >= NODE_MAP_ENTRIES {
+                return Err(format!(
+                    "{} CPU package {package_id} is outside the {NODE_MAP_ENTRIES}-entry UBOX node id map",
+                    spec.name
+                ));
+            }
+            active_mask |= NODE_ID_MASK << (package_id * 3);
+        }
+
         let mut uboxes = Vec::with_capacity(locations.len());
+        let mut locations_by_bus = BTreeMap::new();
         let mut locations_by_package = BTreeMap::new();
+        let mut inactive_packages = BTreeSet::new();
+        let mut first_map = None;
+        let mut packages_by_node = BTreeMap::new();
 
         for location in locations.iter().copied() {
+            let bus = PciBus {
+                group: location.group,
+                bus: location.bus,
+            };
+            if let Some(other) = locations_by_bus.insert((bus.group, bus.bus), location) {
+                return Err(format!(
+                    "{} UBOXes {other} and {location} share PCI bus {bus}",
+                    spec.name
+                ));
+            }
             let node_id = read_dword(location, spec.node_id_offset)? & NODE_ID_MASK;
             let node_map = read_dword(location, spec.node_map_offset)?;
-            let package_id = (0..NODE_MAP_ENTRIES)
-                .find(|package_id| (node_map >> (package_id * 3)) & NODE_ID_MASK == node_id)
-                .ok_or_else(|| {
-                    format!(
-                        "{} UBOX {location} node id {node_id} is not in its node id map 0x{node_map:06x}",
+
+            // Inactive slots can repeat real node ids. Invert only the active
+            // slots, and require every UBOX to agree on all of them.
+            if let Some((other, expected)) = first_map {
+                if (expected ^ node_map) & active_mask != 0 {
+                    return Err(format!(
+                        "{} UBOXes {other} and {location} have conflicting node id maps 0x{expected:06x} and 0x{node_map:06x} for CPU packages {cpu_packages:?}",
                         spec.name
-                    )
-                })?;
+                    ));
+                }
+            } else {
+                for &package_id in &cpu_packages {
+                    let node = (node_map >> (package_id * 3)) & NODE_ID_MASK;
+                    if let Some(other) = packages_by_node.insert(node, package_id) {
+                        return Err(format!(
+                            "{} UBOX {location} node id map 0x{node_map:06x} assigns node id {node} to both packages {other} and {package_id}",
+                            spec.name
+                        ));
+                    }
+                }
+                first_map = Some((location, node_map));
+            }
+
+            let Some(&package_id) = packages_by_node.get(&node_id) else {
+                // Retain inactive matches for the package-set diagnostic only.
+                let inactive = (0..NODE_MAP_ENTRIES)
+                    .filter(|package| (node_map >> (package * 3)) & NODE_ID_MASK == node_id)
+                    .collect::<Vec<_>>();
+                match inactive.as_slice() {
+                    [] => {
+                        return Err(format!(
+                            "{} UBOX {location} node id {node_id} is not in its node id map 0x{node_map:06x}",
+                            spec.name
+                        ));
+                    }
+                    [package_id] => {
+                        inactive_packages.insert(*package_id);
+                        continue;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{} UBOX {location} node id {node_id} matches only inactive packages {inactive:?} in its node id map 0x{node_map:06x}",
+                            spec.name
+                        ));
+                    }
+                }
+            };
 
             if let Some(other) = locations_by_package.insert(package_id, location) {
                 return Err(format!(
@@ -139,8 +204,10 @@ impl UboxNodeMap {
             });
         }
 
-        let ubox_packages = locations_by_package.into_keys().collect::<BTreeSet<_>>();
-        let cpu_packages = package_ids.iter().copied().collect::<BTreeSet<_>>();
+        let ubox_packages = locations_by_package
+            .into_keys()
+            .chain(inactive_packages)
+            .collect::<BTreeSet<_>>();
         if ubox_packages != cpu_packages {
             return Err(format!(
                 "{} UBOX node ids map to packages {ubox_packages:?}, but the CPUs are on packages {cpu_packages:?}",
@@ -261,31 +328,13 @@ pub fn package_scope<S: Copy>(
 pub(crate) mod tests {
     use super::*;
 
-    /// The config space, by bus and offset, of UBOXes on `buses` of segment
-    /// 0 with `node_ids` and the node id map `node_map`.
-    fn fake_config_space(
-        spec: UboxSpec,
-        buses: &[u8],
-        node_ids: &[u32],
-        node_map: u32,
-    ) -> (Vec<PciLocation>, BTreeMap<(u8, u64), u32>) {
-        let locations = buses
-            .iter()
-            .map(|&bus| PciLocation {
-                bus,
-                device: 8,
-                function: 2,
-                group: 0,
-            })
-            .collect::<Vec<_>>();
-        let mut config_space = BTreeMap::new();
-        for (location, node_id) in locations.iter().zip(node_ids) {
-            // Bits above the node id are not part of it.
-            config_space.insert((location.bus, spec.node_id_offset), 0xabc0 | node_id);
-            config_space.insert((location.bus, spec.node_map_offset), node_map);
+    fn ubox(bus: u8) -> PciLocation {
+        PciLocation {
+            bus,
+            device: 8,
+            function: 2,
+            group: 0,
         }
-
-        (locations, config_space)
     }
 
     pub(crate) fn fake_node_map(
@@ -295,11 +344,30 @@ pub(crate) mod tests {
         node_map: u32,
         package_ids: &[u32],
     ) -> Result<UboxNodeMap, String> {
-        let (locations, config_space) = fake_config_space(spec, buses, node_ids, node_map);
+        let locations = buses.iter().copied().map(ubox).collect::<Vec<_>>();
+        let registers = node_ids
+            .iter()
+            .map(|&id| (id, node_map))
+            .collect::<Vec<_>>();
+        read_node_maps(spec, &locations, &registers, package_ids)
+    }
 
-        UboxNodeMap::from_config_space(spec, &locations, package_ids, |location, offset| {
+    fn read_node_maps(
+        spec: UboxSpec,
+        locations: &[PciLocation],
+        registers: &[(u32, u32)],
+        package_ids: &[u32],
+    ) -> Result<UboxNodeMap, String> {
+        let mut config_space = BTreeMap::new();
+        for (&location, &(node_id, node_map)) in locations.iter().zip(registers) {
+            // Bits above the node id are not part of it.
+            config_space.insert((location, spec.node_id_offset), 0xabc0 | node_id);
+            config_space.insert((location, spec.node_map_offset), node_map);
+        }
+
+        UboxNodeMap::from_config_space(spec, locations, package_ids, |location, offset| {
             config_space
-                .get(&(location.bus, offset))
+                .get(&(location, offset))
                 .copied()
                 .ok_or_else(|| format!("no fake dword at {location} offset 0x{offset:x}"))
         })
@@ -342,6 +410,96 @@ pub(crate) mod tests {
 
         assert_eq!(map.package_id(bus(0x7f)), Ok(1));
         assert_eq!(map.package_id(bus(0xff)), Ok(0));
+    }
+
+    #[test]
+    fn rejects_conflicting_node_maps() {
+        let error = read_node_maps(
+            SANDY_BRIDGE_UBOX,
+            &[ubox(0x7f), ubox(0xff)],
+            &[(1, 0x9), (1, 0x8)],
+            &[0, 1],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("0000:7f:08.2") && error.contains("node id 1"),
+            "{error}"
+        );
+
+        // Both maps are permutations and agree on each UBOX's own package,
+        // but the middle UBOX swaps the other two packages' nodes.
+        let error = read_node_maps(
+            IVY_BRIDGE_UBOX,
+            &[ubox(0x3f), ubox(0x7f), ubox(0xff)],
+            &[(0, 0b010_001_000), (1, 0b000_001_010), (2, 0b010_001_000)],
+            &[0, 1, 2],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("0000:3f:08.2") && error.contains("0000:7f:08.2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn requires_one_ubox_per_segment_and_bus() {
+        let first = ubox(0x7f);
+        let registers = [(0, 0x8), (1, 0x8)];
+        for second in [
+            first,
+            PciLocation {
+                function: 3,
+                ..first
+            },
+        ] {
+            let error =
+                read_node_maps(HASWELL_UBOX, &[first, second], &registers, &[0, 1]).unwrap_err();
+            assert!(error.contains("bus 0000:7f"), "{error}");
+        }
+        let second = PciLocation { group: 1, ..first };
+        let map = read_node_maps(HASWELL_UBOX, &[first, second], &registers, &[0, 1]).unwrap();
+        assert_eq!(map.package_id(bus(0x7f)), Ok(0));
+        assert_eq!(
+            map.package_id(PciBus {
+                group: 1,
+                bus: 0x7f
+            }),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn ignores_inactive_slots_even_when_they_repeat_active_nodes() {
+        let single = fake_node_map(BROADWELL_UBOX, &[0xff], &[0], 0, &[2]).unwrap();
+        assert_eq!(single.package_id(bus(0xff)), Ok(2));
+
+        // Only packages 2 and 7 are active. Package 7's node is zero.
+        let map = read_node_maps(
+            BROADWELL_UBOX,
+            &[ubox(0xff), ubox(0x7f)],
+            &[(3, 3 << 6), (0, (3 << 6) | 3)],
+            &[7, 2],
+        )
+        .unwrap();
+        assert_eq!(map.package_id(bus(0x7f)), Ok(7));
+        assert_eq!(map.package_id(bus(0xff)), Ok(2));
+    }
+
+    #[test]
+    fn rejects_extra_uboxes_matching_only_inactive_slots() {
+        for (node, reason) in [(2, "map to packages {0, 1}"), (0, "only inactive packages")] {
+            let error = fake_node_map(HASWELL_UBOX, &[0x7f, 0xff], &[node, 1], 0b010_001, &[0])
+                .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_package_ids_outside_the_node_map() {
+        for package in [NODE_MAP_ENTRIES, u32::MAX] {
+            let error = fake_node_map(SKYLAKE_UBOX, &[0], &[0], 0, &[package]).unwrap_err();
+            assert!(error.contains(&format!("package {package}")), "{error}");
+        }
     }
 
     #[test]
@@ -401,9 +559,16 @@ pub(crate) mod tests {
                 "Skylake-SP UBOXes 0000:00:08.2 and 0000:80:08.2 both map to package 1".to_string()
             )
         );
-        // Node 2 is package 2, but the CPUs are on packages 0 and 1.
         assert_eq!(
             fake_node_map(SKYLAKE_UBOX, &[0x00, 0x80], &[0, 2], 0b010_000_000, &[0, 1]),
+            Err(
+                "Skylake-SP UBOX 0000:00:08.2 node id map 0x000080 assigns node id 0 to both packages 0 and 1"
+                    .to_string()
+            )
+        );
+        // Node 2 is package 2, but the CPUs are on packages 0 and 1.
+        assert_eq!(
+            fake_node_map(SKYLAKE_UBOX, &[0x00, 0x80], &[0, 2], 0b010_001_000, &[0, 1]),
             Err(
                 "Skylake-SP UBOX node ids map to packages {0, 2}, but the CPUs are on packages {0, 1}"
                     .to_string()

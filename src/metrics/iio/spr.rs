@@ -1,38 +1,47 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
+use super::events::{
+    self, IioEventGroup, IioEventKind, InboundRates, UNUSED, record_group, required_measurement,
+};
+use super::pcie::{IioFreeRunningCounters, PcieCounters};
+use super::registration::{InboundGauges, PcieHelp, PortGauge, ScopeGauge, ScopeLabels, frequency};
+
+use super::{IIO_COUNTER_COUNT, IioEventMeasurement, sample_groups, schedule};
 use crate::metal::msr::Msr;
-use crate::metrics::common::topology_label;
+use crate::metrics::uncore;
 use crate::metrics::uncore::config::{self, ConfigBox};
-use crate::metrics::uncore::skx::{
-    SKX_UNCORE_COUNTER_WIDTH, UncoreScope, events_per_second, frequency_hz, mask_counter,
-    measurement_round_count, scale_to_enabled, uncore_leaders, wrapping_delta,
+use crate::metrics::uncore::skx::{UncoreLeader, UncoreScope, uncore_leaders};
+use crate::metrics::uncore::spr::{
+    IIO_BOX_TYPE, UncoreBoxDiscovery, UncoreDiscoverySocketBoxes, discover_uncore_boxes,
+    msr_boxes_by_leader,
+};
+use crate::metrics::uncore::spr_pmon::{
+    self, FREEZE_AND_RESET_SEQUENCE, UNIT_FREEZE, UNIT_UNFREEZE,
 };
 use crate::pmu_config::types::{
     BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
-const IIO_CHANNEL_MASK_SHIFT: u32 = 36;
-const IIO_FUNCTION_CLASS_MASK_SHIFT: u32 = 48;
-const IIO_COUNTER_COUNT: usize = 4;
 const IIO_PCIE_PORT_COUNT: usize = 8;
 const IIO_UNIT_COUNT: usize = 12;
-const IIO_FREE_RUNNING_COUNTER_WIDTH: u32 = 48;
-const SPR_IIO_DISCOVERY_BOX_TYPE: u16 = 1;
-const PCIE_COUNTER_BYTES: f64 = 32.0;
-const UNIT_COUNTER_RESET_BIT: u32 = 1 << 9;
-const UNIT_CONTROL_RESET_BIT: u32 = 1 << 8;
-const UNIT_FREEZE_BIT: u32 = 1 << 0;
-
-const UNIT_FREEZE: u32 = UNIT_FREEZE_BIT;
-const UNIT_FREEZE_AND_COUNTER_RESET: u32 = UNIT_FREEZE_BIT | UNIT_COUNTER_RESET_BIT;
-const UNIT_FREEZE_AND_CONTROL_RESET: u32 = UNIT_FREEZE_BIT | UNIT_CONTROL_RESET_BIT;
-const UNIT_UNFREEZE: u32 = 0;
+const PCIE: PcieCounters<SprIioStack, SprIioPciePortMetrics, 2> = PcieCounters {
+    ports_per_stack: IIO_PCIE_PORT_COUNT,
+    width: 48,
+    bytes_per_count: 32.0,
+    offsets: [iio_pcie_read_counter_offset, iio_pcie_write_counter_offset],
+    port: |scope, stack, port_id, [read_bytes_per_second, write_bytes_per_second]| {
+        SprIioPciePortMetrics {
+            port_id,
+            read_bytes_per_second,
+            scope,
+            stack,
+            write_bytes_per_second,
+        }
+    },
+};
 
 pub const SPR_IIO_STACKS: [SprIioStack; IIO_UNIT_COUNT] = [
     SprIioStack::new(0, "m2iosf0", 0x3000, 0x3008, 0x3002, 0x340e, 0x3800, 0x3808),
@@ -53,87 +62,9 @@ pub const SPR_IIO_STACKS: [SprIioStack; IIO_UNIT_COUNT] = [
     ),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum IioEventKind {
-    Clockticks,
-    InboundReadDwords,
-    InboundReadTransactions,
-    InboundWriteDwords,
-    InboundWriteTransactions,
-    Unused,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IioEventSpec {
-    channel_mask: u16,
-    event: u8,
-    function_class_mask: u8,
-    kind: IioEventKind,
-    umask: u8,
-}
-
-impl IioEventSpec {
-    const fn unused() -> Self {
-        Self {
-            channel_mask: 0,
-            event: 0,
-            function_class_mask: 0,
-            kind: IioEventKind::Unused,
-            umask: 0,
-        }
-    }
-
-    const fn sum(
-        kind: IioEventKind,
-        event: u8,
-        umask: u8,
-        channel_mask: u16,
-        function_class_mask: u8,
-    ) -> Self {
-        Self {
-            channel_mask,
-            event,
-            function_class_mask,
-            kind,
-            umask,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IioEventGroup {
-    events: [IioEventSpec; IIO_COUNTER_COUNT],
-}
-
 const SPR_IIO_EVENT_GROUPS: [IioEventGroup; 2] = [
-    IioEventGroup {
-        events: [
-            IioEventSpec::sum(IioEventKind::InboundWriteDwords, 0x83, 0x01, 0x00ff, 0x07),
-            IioEventSpec::sum(IioEventKind::InboundReadDwords, 0x83, 0x04, 0x00ff, 0x07),
-            IioEventSpec::unused(),
-            IioEventSpec::sum(IioEventKind::Clockticks, 0x01, 0x00, 0x0000, 0x00),
-        ],
-    },
-    IioEventGroup {
-        events: [
-            IioEventSpec::sum(
-                IioEventKind::InboundWriteTransactions,
-                0x84,
-                0x01,
-                0x00ff,
-                0x07,
-            ),
-            IioEventSpec::sum(
-                IioEventKind::InboundReadTransactions,
-                0x84,
-                0x04,
-                0x00ff,
-                0x07,
-            ),
-            IioEventSpec::unused(),
-            IioEventSpec::sum(IioEventKind::Clockticks, 0x01, 0x00, 0x0000, 0x00),
-        ],
-    },
+    IioEventGroup::inbound_dwords(UNUSED),
+    IioEventGroup::inbound_transactions(UNUSED),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -176,12 +107,98 @@ impl SprIioStack {
         self.label
     }
 
-    fn from_box_id(box_id: u16) -> Option<Self> {
+    pub(crate) fn from_box_id(box_id: u16) -> Option<Self> {
         SPR_IIO_STACKS
             .iter()
             .copied()
             .find(|stack| stack.id == usize::from(box_id))
     }
+
+    pub(crate) fn from_discovery(
+        unit: UncoreBoxDiscovery,
+        scope: UncoreScope,
+    ) -> Result<Option<Self>, String> {
+        if unit.box_type != IIO_BOX_TYPE || unit.access_type != 0 {
+            return Ok(None);
+        }
+        let Some(stack) = Self::from_box_id(unit.box_id) else {
+            return Ok(None);
+        };
+        let context = || format!("SPR/EMR IIO stack ID {} in {scope:?}", unit.box_id);
+        // Check the full MSR number before adding any offsets to it. Both
+        // sampling paths address consecutive slots from the same two bases.
+        let base = iio_unit_control_offset(stack);
+        if unit.box_control != base {
+            return Err(format!(
+                "{}: unit control 0x{:x}, expected 0x{base:x}",
+                context(),
+                unit.box_control
+            ));
+        }
+        for (name, offset, expected) in [
+            ("control", unit.control_offset, iio_control_offset(stack, 0)),
+            ("counter", unit.counter_offset, iio_counter_offset(stack, 0)),
+        ] {
+            let actual = base + u64::from(offset);
+            if actual != expected {
+                return Err(format!(
+                    "{}: {name} MSR 0x{actual:x} (offset 0x{offset:x}), expected 0x{expected:x}",
+                    context()
+                ));
+            }
+        }
+        if u32::from(unit.bit_width) != IioUnit::WIDTH {
+            return Err(format!(
+                "{}: counter width {}, expected {}",
+                context(),
+                unit.bit_width,
+                IioUnit::WIDTH
+            ));
+        }
+        if usize::from(unit.num_registers) < IIO_COUNTER_COUNT {
+            return Err(format!(
+                "{}: {} counters, expected at least {IIO_COUNTER_COUNT}",
+                context(),
+                unit.num_registers
+            ));
+        }
+        Ok(Some(stack))
+    }
+
+    pub(crate) fn validate_registers(
+        self,
+        mut claim: impl FnMut(&'static str, u64, u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let base = iio_unit_control_offset(self);
+        claim("unit control", 0, 1)?;
+        for index in 0..IIO_COUNTER_COUNT {
+            claim("control", iio_control_offset(self, index) - base, 1)?;
+            claim("counter", iio_counter_offset(self, index) - base, 1)?;
+        }
+        // Clockticks use a programmable slot. Only the PCIe counters are
+        // sampled from the free-running MSRs.
+        for offset in PCIE.offsets {
+            for port in 0..PCIE.ports_per_stack {
+                claim("PCIe counter", offset(self, port) - base, 1)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_fixed_msrs(
+    mut check: impl FnMut(u64, std::fmt::Arguments<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    for stack in SPR_IIO_STACKS {
+        let base = iio_unit_control_offset(stack);
+        stack.validate_registers(|role, offset, _| {
+            check(
+                base + offset,
+                format_args!("IIO box ID {} {role}", stack.id),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 impl serde::Serialize for SprIioStack {
@@ -221,22 +238,15 @@ impl SprIioScopeMetrics {
         measurements: &BTreeMap<IioEventKind, IioEventMeasurement>,
     ) -> Result<Self, String> {
         let clockticks = required_measurement(measurements, IioEventKind::Clockticks)?;
-        let inbound_read_dwords =
-            required_measurement(measurements, IioEventKind::InboundReadDwords)?;
-        let inbound_read_transactions =
-            required_measurement(measurements, IioEventKind::InboundReadTransactions)?;
-        let inbound_write_dwords =
-            required_measurement(measurements, IioEventKind::InboundWriteDwords)?;
-        let inbound_write_transactions =
-            required_measurement(measurements, IioEventKind::InboundWriteTransactions)?;
+        let inbound = InboundRates::from_measurements(measurements)?;
 
         Ok(Self {
             scope: stack_scope.scope,
-            frequency_hz: frequency_hz(clockticks.value, clockticks.running),
-            inbound_read_bytes_per_second: dwords_per_second(inbound_read_dwords),
-            inbound_reads_per_second: event_rate(inbound_read_transactions),
-            inbound_write_bytes_per_second: dwords_per_second(inbound_write_dwords),
-            inbound_writes_per_second: event_rate(inbound_write_transactions),
+            frequency_hz: clockticks.rate(),
+            inbound_read_bytes_per_second: inbound.read_bytes_per_second,
+            inbound_reads_per_second: inbound.reads_per_second,
+            inbound_write_bytes_per_second: inbound.write_bytes_per_second,
+            inbound_writes_per_second: inbound.writes_per_second,
             stack: stack_scope.stack,
         })
     }
@@ -250,17 +260,10 @@ pub struct SprIioMetrics {
 
 impl SprIioMetrics {
     fn from_measurements(
-        measurements: BTreeMap<IioStackScope, BTreeMap<IioEventKind, IioEventMeasurement>>,
+        measurements: IioMeasurements,
         ports: Vec<SprIioPciePortMetrics>,
     ) -> Result<Self, String> {
-        let mut scopes = Vec::with_capacity(measurements.len());
-
-        for (stack_scope, scope_measurements) in measurements {
-            scopes.push(SprIioScopeMetrics::from_measurements(
-                stack_scope,
-                &scope_measurements,
-            )?);
-        }
+        let scopes = super::collect_scopes(measurements, SprIioScopeMetrics::from_measurements)?;
 
         Ok(Self { ports, scopes })
     }
@@ -273,24 +276,13 @@ pub struct SprIioCollector {
     config: Option<CountAccumulator>,
     next_group: usize,
     packages: Vec<IioPackage>,
+    topology: config::ConfigTopology<IioUnit>,
 }
 
 impl SprIioCollector {
     /// The IIO stacks of each package that PMU configs can program.
     pub fn config_units(&self) -> BTreeMap<u16, BTreeSet<u16>> {
-        self.packages
-            .iter()
-            .map(|package| {
-                (
-                    package.scope.package_id as u16,
-                    package
-                        .units
-                        .iter()
-                        .map(|unit| unit.stack.id as u16)
-                        .collect(),
-                )
-            })
-            .collect()
+        self.topology.units()
     }
 
     pub fn has_config(&self) -> bool {
@@ -300,17 +292,9 @@ impl SprIioCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        if let Some(config) = &config {
-            config::check_config(
-                config,
-                BoxType::Iio,
-                &self.config_units(),
-                IIO_COUNTER_COUNT,
-                false,
-            )?;
-        }
-
-        self.config = config.map(CountAccumulator::new);
+        self.config =
+            self.topology
+                .prepare_config(config, BoxType::Iio, IIO_COUNTER_COUNT, "stack")?;
         // The free-running PCIe counters count on: no delta may span a config.
         for package in &mut self.packages {
             package.free_running.previous = None;
@@ -332,28 +316,42 @@ impl SprIioCollector {
             .config
             .as_mut()
             .ok_or_else(|| "IIO has no PMU config to sample".to_string())?;
-        let packages = &self.packages;
-
-        config::sample_config(accumulator, interval, cycle, |package, unit| {
-            packages
-                .iter()
-                .filter(|candidate| candidate.scope.package_id as u16 == package)
-                .flat_map(|candidate| &candidate.units)
-                .find(|candidate| candidate.stack.id as u16 == unit)
-                .copied()
-                .ok_or_else(|| format!("IIO stack {unit} of package {package} does not exist"))
-        })
-        .await
+        self.topology.sample(accumulator, interval, cycle).await
     }
 
     pub fn new() -> Result<Self, String> {
-        let packages = discover_packages()?;
-        probe_writable_msrs(&packages)?;
+        let sockets = discover_uncore_boxes(IIO_BOX_TYPE)?;
+        let collector = Self::from_discovery(uncore_leaders()?, sockets)?;
+        probe_writable_msrs(&collector.packages)?;
+        Ok(collector)
+    }
 
+    fn from_discovery(
+        leaders: Vec<UncoreLeader>,
+        sockets: Vec<UncoreDiscoverySocketBoxes>,
+    ) -> Result<Self, String> {
+        let mut packages = Vec::new();
+        for (UncoreLeader { cpu, scope }, boxes) in msr_boxes_by_leader("IIO", leaders, sockets)? {
+            let mut stacks = boxes
+                .into_iter()
+                .filter_map(|unit| SprIioStack::from_discovery(unit, scope).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            if stacks.is_empty() {
+                return Err(format!("no supported SPR/EMR IIO stacks for {scope:?}"));
+            }
+            stacks.sort_by_key(|stack| stack.id);
+            packages.push(IioPackage::new(cpu, scope, stacks));
+        }
+        let topology = config::ConfigTopology::from_units(
+            "SPR/EMR IIO stack",
+            packages.iter().map(|p| (p.scope, p.units.as_slice())),
+            |unit| unit.stack.id,
+        )?;
         Ok(Self {
             config: None,
             next_group: 0,
             packages,
+            topology,
         })
     }
 
@@ -362,195 +360,70 @@ impl SprIioCollector {
             return Err("IIO measure interval must be non-zero".to_string());
         }
 
-        let mut measurements = IioMeasurementAccumulator::new();
-        let schedule = self.schedule(interval);
-        let packages = &mut self.packages;
-
-        for slice in schedule {
-            program_packages(packages, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_packages(packages)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_packages(packages)?;
-
-            read_packages(
-                packages,
-                IioMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
-        }
-
-        let ports = read_pcie_ports(packages)?;
-        self.rotate_group();
-
-        SprIioMetrics::from_measurements(measurements.into_measurements(), ports)
-    }
-
-    fn rotate_group(&mut self) {
+        let units = self
+            .packages
+            .iter()
+            .flat_map(|package| package.units.iter().map(|&unit| (package.scope, unit)))
+            .collect::<Vec<_>>();
+        let measurements = sample_groups(
+            &units,
+            schedule(&SPR_IIO_EVENT_GROUPS, self.next_group, interval),
+            IioUnit::freeze_and_reset,
+            IioUnit::program,
+            IioUnit::stack,
+            |events, group, counters, running| {
+                record_group(events, group, counters, running);
+                Ok(())
+            },
+        )
+        .await?;
+        let ports = read_pcie_ports(&mut self.packages)?;
+        let metrics = SprIioMetrics::from_measurements(measurements, ports)?;
         self.next_group = (self.next_group + 1) % SPR_IIO_EVENT_GROUPS.len();
-    }
-
-    fn schedule(&self, interval: Duration) -> Vec<IioMeasurementSlice> {
-        let group_count = SPR_IIO_EVENT_GROUPS.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(IioMeasurementSlice {
-                    duration: slice_duration,
-                    group: SPR_IIO_EVENT_GROUPS[rotated_index],
-                });
-            }
-        }
-
-        slices
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct IioMeasurementSlice {
-    duration: Duration,
-    group: IioEventGroup,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct IioPciePortLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    port: String,
-    stack: String,
-}
-
-impl IioPciePortLabels {
-    fn from_port(port: SprIioPciePortMetrics) -> Self {
-        Self {
-            die: topology_label(port.scope.die_id),
-            die_group: topology_label(port.scope.die_group_id),
-            package: port.scope.package_id.to_string(),
-            port: port.port_id.to_string(),
-            stack: port.stack.label().to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct IioScopeLabels {
-    die: String,
-    die_group: String,
-    package: String,
-    stack: String,
-}
-
-impl IioScopeLabels {
-    fn from_scope(scope: UncoreScope, stack: SprIioStack) -> Self {
-        Self {
-            die: topology_label(scope.die_id),
-            die_group: topology_label(scope.die_group_id),
-            package: scope.package_id.to_string(),
-            stack: stack.label().to_string(),
-        }
+        Ok(metrics)
     }
 }
 
 #[derive(Debug)]
 pub struct SprIioPrometheusMetrics {
-    frequency_hz: Family<IioScopeLabels, Gauge<f64, AtomicU64>>,
-    inbound_read_bytes_per_second: Family<IioScopeLabels, Gauge<f64, AtomicU64>>,
-    inbound_reads_per_second: Family<IioScopeLabels, Gauge<f64, AtomicU64>>,
-    inbound_write_bytes_per_second: Family<IioScopeLabels, Gauge<f64, AtomicU64>>,
-    inbound_writes_per_second: Family<IioScopeLabels, Gauge<f64, AtomicU64>>,
-    pcie_read_bytes_per_second: Family<IioPciePortLabels, Gauge<f64, AtomicU64>>,
-    pcie_write_bytes_per_second: Family<IioPciePortLabels, Gauge<f64, AtomicU64>>,
+    frequency_hz: ScopeGauge,
+    inbound: InboundGauges,
+    pcie_read_bytes_per_second: PortGauge,
+    pcie_write_bytes_per_second: PortGauge,
 }
 
 impl SprIioPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            frequency_hz: Family::<IioScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            inbound_read_bytes_per_second: Family::<IioScopeLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            inbound_reads_per_second: Family::<IioScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            inbound_write_bytes_per_second:
-                Family::<IioScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            inbound_writes_per_second: Family::<IioScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            pcie_read_bytes_per_second: Family::<IioPciePortLabels, Gauge<f64, AtomicU64>>::default(
-            ),
-            pcie_write_bytes_per_second:
-                Family::<IioPciePortLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_iio_frequency_hz",
-            "Interval-derived IIO clock frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_iio_inbound_read_bytes_per_second",
-            "Interval-derived IIO PCIe inbound read payload bandwidth in bytes per second",
-            metrics.inbound_read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_iio_inbound_reads_per_second",
-            "Interval-derived IIO PCIe inbound read transactions per second",
-            metrics.inbound_reads_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_iio_inbound_write_bytes_per_second",
-            "Interval-derived IIO PCIe inbound write payload bandwidth in bytes per second",
-            metrics.inbound_write_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_iio_inbound_writes_per_second",
-            "Interval-derived IIO PCIe inbound write transactions per second",
-            metrics.inbound_writes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_iio_pcie_read_bytes_per_second",
-            "IIO free-running PCIe inbound bandwidth in bytes per second",
-            metrics.pcie_read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_iio_pcie_write_bytes_per_second",
-            "IIO free-running PCIe outbound bandwidth in bytes per second",
-            metrics.pcie_write_bytes_per_second.clone(),
-        );
-
-        metrics
+        Self {
+            frequency_hz: frequency(registry),
+            inbound: InboundGauges::register(registry),
+            pcie_read_bytes_per_second: PcieHelp::InboundOutbound.register_read(registry),
+            pcie_write_bytes_per_second: PcieHelp::InboundOutbound.register_write(registry),
+        }
     }
 
     pub fn update(&self, metrics: SprIioMetrics) {
         for scope in metrics.scopes {
-            let labels = IioScopeLabels::from_scope(scope.scope, scope.stack);
+            let labels = ScopeLabels::new(scope.scope, scope.stack.label());
 
             self.frequency_hz
                 .get_or_create(&labels)
                 .set(scope.frequency_hz);
-            self.inbound_read_bytes_per_second
-                .get_or_create(&labels)
-                .set(scope.inbound_read_bytes_per_second);
-            self.inbound_reads_per_second
-                .get_or_create(&labels)
-                .set(scope.inbound_reads_per_second);
-            self.inbound_write_bytes_per_second
-                .get_or_create(&labels)
-                .set(scope.inbound_write_bytes_per_second);
-            self.inbound_writes_per_second
-                .get_or_create(&labels)
-                .set(scope.inbound_writes_per_second);
+            self.inbound.update(
+                &labels,
+                scope.inbound_read_bytes_per_second,
+                scope.inbound_reads_per_second,
+                scope.inbound_write_bytes_per_second,
+                scope.inbound_writes_per_second,
+            );
         }
 
+        if metrics.ports.is_empty() {
+            self.pcie_read_bytes_per_second.clear();
+            self.pcie_write_bytes_per_second.clear();
+        }
         for port in metrics.ports {
-            let labels = IioPciePortLabels::from_port(port);
+            let labels = ScopeLabels::new(port.scope, port.stack.label()).port(port.port_id);
 
             self.pcie_read_bytes_per_second
                 .get_or_create(&labels)
@@ -586,57 +459,6 @@ impl IioPackage {
     }
 }
 
-#[derive(Debug)]
-struct IioFreeRunningCounters {
-    cpu: u32,
-    previous: Option<(Instant, Vec<u64>)>,
-}
-
-impl IioFreeRunningCounters {
-    fn new(cpu: u32) -> Self {
-        Self {
-            cpu,
-            previous: None,
-        }
-    }
-
-    fn sample(
-        &mut self,
-        scope: UncoreScope,
-        stacks: &[SprIioStack],
-    ) -> Result<Vec<SprIioPciePortMetrics>, String> {
-        let current = (Instant::now(), self.read(stacks)?);
-        let previous = match self.previous.replace(current.clone()) {
-            Some(previous) => previous,
-            None => return Ok(Vec::new()),
-        };
-
-        pcie_metrics_from_readings(scope, stacks, previous, current)
-    }
-
-    fn read(&self, stacks: &[SprIioStack]) -> Result<Vec<u64>, String> {
-        let mut values = Vec::with_capacity(stacks.len() * IIO_PCIE_PORT_COUNT * 2);
-
-        for stack in stacks.iter().copied() {
-            for port_index in 0..IIO_PCIE_PORT_COUNT {
-                values.push(read_pcie_counter(
-                    self.cpu,
-                    iio_pcie_read_counter_offset(stack, port_index),
-                )?);
-            }
-        }
-        for stack in stacks.iter().copied() {
-            for port_index in 0..IIO_PCIE_PORT_COUNT {
-                values.push(read_pcie_counter(
-                    self.cpu,
-                    iio_pcie_write_counter_offset(stack, port_index),
-                )?);
-            }
-        }
-        Ok(values)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct IioUnit {
     cpu: u32,
@@ -645,45 +467,24 @@ struct IioUnit {
 
 impl IioUnit {
     fn freeze_and_reset(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(UNIT_FREEZE))?;
-        self.write_unit_control(u64::from(UNIT_FREEZE_AND_CONTROL_RESET))?;
-        self.write_unit_control(u64::from(UNIT_FREEZE_AND_COUNTER_RESET))
+        spr_pmon::write_sequence(&FREEZE_AND_RESET_SEQUENCE, |word| {
+            self.write_unit_control(word)
+        })
     }
 
     fn freeze(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(UNIT_FREEZE))
+        self.write_unit_control(UNIT_FREEZE)
     }
 
     fn program(self, group: IioEventGroup) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            let control = if event.kind == IioEventKind::Unused {
-                0
-            } else {
-                iio_counter_control(
-                    event.event,
-                    event.umask,
-                    event.channel_mask,
-                    event.function_class_mask,
-                    true,
-                )
-            };
-
-            msr.write(iio_control_offset(self.stack, counter_index), control)?;
-        }
-
-        Ok(())
+        uncore::write_msrs(self.cpu, self.event_writes(group))
     }
 
-    fn read(self) -> Result<IioUnitReading, String> {
-        Ok(IioUnitReading {
-            counters: [
-                self.read_counter(0).map(mask_iio_counter)?,
-                self.read_counter(1).map(mask_iio_counter)?,
-                self.read_counter(2).map(mask_iio_counter)?,
-                self.read_counter(3).map(mask_iio_counter)?,
-            ],
-        })
+    fn event_writes(self, group: IioEventGroup) -> impl Iterator<Item = (u64, u64)> {
+        uncore::counter_writes(
+            iio_control_offset(self.stack, 0),
+            group.controls(iio_counter_control),
+        )
     }
 
     fn stack(self) -> SprIioStack {
@@ -691,15 +492,15 @@ impl IioUnit {
     }
 
     fn unfreeze(self) -> Result<(), String> {
-        self.write_unit_control(u64::from(UNIT_UNFREEZE))
+        self.write_unit_control(UNIT_UNFREEZE)
     }
 
     fn read_counter(self, counter_index: usize) -> Result<u64, String> {
         Msr::open_readonly(self.cpu)?.read(iio_counter_offset(self.stack, counter_index))
     }
 
-    fn write_unit_control(self, value: u64) -> Result<(), String> {
-        Msr::open(self.cpu)?.write(iio_unit_control_offset(self.stack), value)
+    fn write_unit_control(self, value: u32) -> Result<(), String> {
+        Msr::open(self.cpu)?.write(iio_unit_control_offset(self.stack), u64::from(value))
     }
 }
 
@@ -709,31 +510,19 @@ impl IioUnit {
     /// each counter control, 0 for unused counters. The controls take no
     /// reset bit: the unit resets the counters.
     fn config_writes(self, group: &ProgrammedGroup) -> Vec<(u64, u64)> {
-        let unit_control = iio_unit_control_offset(self.stack);
-        let mut writes = vec![
-            (unit_control, u64::from(UNIT_FREEZE)),
-            (unit_control, u64::from(UNIT_FREEZE_AND_CONTROL_RESET)),
-            (unit_control, u64::from(UNIT_FREEZE_AND_COUNTER_RESET)),
-        ];
-        writes.extend(
-            config::general_controls(group, IIO_COUNTER_COUNT, 0)
-                .into_iter()
-                .enumerate()
-                .map(|(index, control)| (iio_control_offset(self.stack, index), control)),
-        );
-
-        writes
+        events::config_writes(
+            group,
+            iio_unit_control_offset(self.stack),
+            iio_control_offset(self.stack, 0),
+            &FREEZE_AND_RESET_SEQUENCE,
+            0,
+        )
     }
 }
 
 impl ConfigBox for IioUnit {
     fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
-        let msr = Msr::open(self.cpu)?;
-        for (address, value) in self.config_writes(group) {
-            msr.write(address, value)?;
-        }
-
-        Ok(())
+        uncore::write_msrs(self.cpu, self.config_writes(group))
     }
 
     fn freeze_box(&self) -> Result<(), String> {
@@ -751,78 +540,8 @@ impl ConfigBox for IioUnit {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct IioUnitReading {
-    counters: [u64; IIO_COUNTER_COUNT],
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IioEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    value: u64,
-}
-
-impl IioEventMeasurement {
-    fn add(&mut self, value: u64, running: Duration) {
-        self.running += running;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct IioMeasurement {
-    enabled: Duration,
-    group: IioEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct IioStackScope {
-    scope: UncoreScope,
-    stack: SprIioStack,
-}
-
-#[derive(Debug, Default)]
-struct IioMeasurementAccumulator {
-    measurements: BTreeMap<IioStackScope, BTreeMap<IioEventKind, IioEventMeasurement>>,
-}
-
-impl IioMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: UncoreScope,
-        stack: SprIioStack,
-        kind: IioEventKind,
-        value: u64,
-        measurement: IioMeasurement,
-    ) {
-        self.measurements
-            .entry(IioStackScope { scope, stack })
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| event_measurement.add(value, measurement.running))
-            .or_insert(IioEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<IioStackScope, BTreeMap<IioEventKind, IioEventMeasurement>> {
-        self.measurements
-    }
-}
-
-fn dwords_per_second(measurement: &IioEventMeasurement) -> f64 {
-    event_rate(measurement) * 4.0
-}
+type IioStackScope = super::StackScope<SprIioStack>;
+type IioMeasurements = super::StackMeasurements<SprIioStack>;
 
 fn iio_counter_control(
     event: u8,
@@ -831,76 +550,8 @@ fn iio_counter_control(
     function_class_mask: u8,
     _overflow_enabled: bool,
 ) -> u64 {
-    u64::from(event)
-        | (u64::from(umask) << 8)
-        | (u64::from(channel_mask) << IIO_CHANNEL_MASK_SHIFT)
-        | (u64::from(function_class_mask) << IIO_FUNCTION_CLASS_MASK_SHIFT)
-}
-
-fn discover_packages() -> Result<Vec<IioPackage>, String> {
-    let stacks_by_scope = discover_iio_stacks()?;
-    let leaders = uncore_leaders()?;
-    let packages = leaders
-        .into_iter()
-        .filter_map(|leader| {
-            stacks_by_scope
-                .iter()
-                .find(|(scope, _)| *scope == leader.scope)
-                .map(|(_, stacks)| IioPackage::new(leader.cpu, leader.scope, stacks.clone()))
-        })
-        .collect::<Vec<_>>();
-
-    if packages.is_empty() {
-        return Err("failed to discover any IIO packages".to_string());
-    }
-
-    Ok(packages)
-}
-
-fn discover_iio_stacks() -> Result<Vec<(UncoreScope, Vec<SprIioStack>)>, String> {
-    let socket_boxes =
-        crate::metrics::uncore::spr::discover_uncore_boxes(SPR_IIO_DISCOVERY_BOX_TYPE)?;
-    let mut stacks_by_scope = Vec::new();
-
-    for socket_boxes in socket_boxes {
-        let mut stacks = socket_boxes
-            .boxes
-            .into_iter()
-            .filter(|box_pmu| box_pmu.access_type == 0)
-            .filter_map(|box_pmu| SprIioStack::from_box_id(box_pmu.box_id))
-            .collect::<Vec<_>>();
-        stacks.sort_by_key(|stack| stack.id);
-        stacks.dedup();
-
-        if !stacks.is_empty() {
-            stacks_by_scope.push((socket_boxes.scope, stacks));
-        }
-    }
-
-    if stacks_by_scope.is_empty() {
-        return Err(
-            "failed to discover any Sapphire Rapids IIO stacks from PMU discovery".to_string(),
-        );
-    }
-
-    Ok(stacks_by_scope)
-}
-
-fn event_rate(measurement: &IioEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    )
-}
-
-fn freeze_packages(packages: &[IioPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze()?;
-        }
-    }
-
-    Ok(())
+    let select = spr_pmon::counter_control(event, umask);
+    spr_pmon::iio_counter_control(select, channel_mask, function_class_mask)
 }
 
 fn iio_control_offset(stack: SprIioStack, counter_index: usize) -> u64 {
@@ -923,109 +574,6 @@ fn iio_unit_control_offset(stack: SprIioStack) -> u64 {
     stack.unit_control
 }
 
-fn mask_iio_counter(counter: u64) -> u64 {
-    mask_counter(counter, SKX_UNCORE_COUNTER_WIDTH)
-}
-
-fn pcie_metrics_from_readings(
-    scope: UncoreScope,
-    stacks: &[SprIioStack],
-    previous: (Instant, Vec<u64>),
-    current: (Instant, Vec<u64>),
-) -> Result<Vec<SprIioPciePortMetrics>, String> {
-    let expected_count = stacks.len() * IIO_PCIE_PORT_COUNT * 2;
-    if previous.1.len() != expected_count || current.1.len() != expected_count {
-        return Err("IIO PCIe reading length does not match counter count".to_string());
-    }
-
-    let elapsed = current
-        .0
-        .checked_duration_since(previous.0)
-        .ok_or_else(|| "IIO PCIe sample timestamp moved backwards".to_string())?;
-    let elapsed_seconds = elapsed.as_secs_f64();
-    if elapsed_seconds == 0.0 {
-        return Err("IIO PCIe sample elapsed time is zero".to_string());
-    }
-
-    let mut ports = Vec::with_capacity(stacks.len() * IIO_PCIE_PORT_COUNT);
-    let write_offset = stacks.len() * IIO_PCIE_PORT_COUNT;
-
-    for (stack_index, stack) in stacks.iter().copied().enumerate() {
-        for port_index in 0..IIO_PCIE_PORT_COUNT {
-            let index = stack_index * IIO_PCIE_PORT_COUNT + port_index;
-            let read_delta = wrapping_delta(
-                previous.1[index],
-                current.1[index],
-                IIO_FREE_RUNNING_COUNTER_WIDTH,
-            );
-            let write_delta = wrapping_delta(
-                previous.1[write_offset + index],
-                current.1[write_offset + index],
-                IIO_FREE_RUNNING_COUNTER_WIDTH,
-            );
-            ports.push(SprIioPciePortMetrics {
-                port_id: port_index as u32,
-                read_bytes_per_second: read_delta as f64 * PCIE_COUNTER_BYTES / elapsed_seconds,
-                scope,
-                stack,
-                write_bytes_per_second: write_delta as f64 * PCIE_COUNTER_BYTES / elapsed_seconds,
-            });
-        }
-    }
-
-    Ok(ports)
-}
-
-fn program_packages(packages: &[IioPackage], group: IioEventGroup) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.freeze_and_reset()?;
-        }
-    }
-
-    for package in packages {
-        for unit in &package.units {
-            unit.program(group)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn read_packages(
-    packages: &[IioPackage],
-    measurement: IioMeasurement,
-    measurements: &mut IioMeasurementAccumulator,
-) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            let reading = unit.read()?;
-
-            for counter_index in 0..IIO_COUNTER_COUNT {
-                let event = measurement.group.events[counter_index];
-
-                if event.kind != IioEventKind::Unused {
-                    measurements.add(
-                        package.scope,
-                        unit.stack(),
-                        event.kind,
-                        reading.counters[counter_index],
-                        measurement,
-                    );
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn read_pcie_counter(cpu: u32, address: u64) -> Result<u64, String> {
-    Msr::open_readonly(cpu)?
-        .read(address)
-        .map(|counter| mask_counter(counter, IIO_FREE_RUNNING_COUNTER_WIDTH))
-}
-
 fn read_pcie_ports(packages: &mut [IioPackage]) -> Result<Vec<SprIioPciePortMetrics>, String> {
     let mut ports = Vec::new();
 
@@ -1035,7 +583,7 @@ fn read_pcie_ports(packages: &mut [IioPackage]) -> Result<Vec<SprIioPciePortMetr
             .iter()
             .map(|unit| unit.stack())
             .collect::<Vec<_>>();
-        ports.extend(package.free_running.sample(package.scope, &stacks)?);
+        ports.extend(PCIE.sample(&mut package.free_running, package.scope, &stacks)?);
     }
 
     Ok(ports)
@@ -1049,33 +597,15 @@ fn probe_writable_msrs(packages: &[IioPackage]) -> Result<(), String> {
     Ok(())
 }
 
-fn required_measurement(
-    measurements: &BTreeMap<IioEventKind, IioEventMeasurement>,
-    kind: IioEventKind,
-) -> Result<&IioEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("IIO measurement {kind:?} is missing"))
-}
-
-fn unfreeze_packages(packages: &[IioPackage]) -> Result<(), String> {
-    for package in packages {
-        for unit in &package.units {
-            unit.unfreeze()?;
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
-    #[test]
-    fn computes_spr_iio_scope_metrics() {
+    fn scope_sample() -> SprIioMetrics {
         let scope = test_scope();
-        let metrics = SprIioMetrics::from_measurements(
+        SprIioMetrics::from_measurements(
             BTreeMap::from([(
                 test_stack_scope(scope, SPR_IIO_STACKS[0]),
                 BTreeMap::from([
@@ -1088,8 +618,12 @@ mod tests {
             )]),
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn computes_spr_iio_scope_metrics() {
+        let metrics = scope_sample();
         let scope_metrics = metrics.scopes[0];
         assert_eq!(scope_metrics.frequency_hz, 10_000.0);
         assert_eq!(scope_metrics.inbound_read_bytes_per_second, 12_000.0);
@@ -1097,6 +631,85 @@ mod tests {
         assert_eq!(scope_metrics.inbound_write_bytes_per_second, 20_000.0);
         assert_eq!(scope_metrics.inbound_writes_per_second, 500.0);
         assert_eq!(scope_metrics.stack, SPR_IIO_STACKS[0]);
+    }
+
+    #[test]
+    fn exports_spr_and_emr_iio_gauges() {
+        use crate::metrics::iio::{IioMetrics, tests};
+
+        let mut metrics = scope_sample();
+        metrics.ports.push(SprIioPciePortMetrics {
+            scope: tests::PORT_SCOPE,
+            stack: SPR_IIO_STACKS[0],
+            port_id: 2,
+            read_bytes_per_second: 101.0,
+            write_bytes_per_second: 202.0,
+        });
+        tests::assert_registry_output(0x8f, IioMetrics::Spr(metrics.clone()), "m2iosf0");
+        tests::assert_registry_output(0xcf, IioMetrics::Emr(metrics), "m2iosf0");
+    }
+
+    #[test]
+    fn unequal_stack_windows_and_repeated_groups_keep_their_own_rates() {
+        let mut measurements = IioMeasurements::new();
+        for (stack, ms) in [(SPR_IIO_STACKS[3], 125), (SPR_IIO_STACKS[11], 250)] {
+            let key = test_stack_scope(test_scope(), stack);
+            let events = measurements.entry(key).or_default();
+            for (group, duration) in schedule(&SPR_IIO_EVENT_GROUPS, 1, Duration::from_millis(400))
+            {
+                assert_eq!(duration, Duration::from_millis(100));
+                record_group(events, group, [3, 1, 99, 2], Duration::from_millis(ms));
+            }
+            assert!(!events.contains_key(&IioEventKind::Unused));
+            assert_eq!(events[&IioEventKind::Clockticks].value, 8);
+        }
+        let metrics = SprIioMetrics::from_measurements(measurements, Vec::new()).unwrap();
+        assert_eq!(metrics.scopes.len(), 2);
+        for (scope, rate) in metrics.scopes.iter().zip([8.0, 4.0]) {
+            assert_eq!(scope.frequency_hz, 2.0 * rate);
+            assert_eq!(scope.inbound_read_bytes_per_second, 4.0 * rate);
+            assert_eq!(scope.inbound_reads_per_second, rate);
+            assert_eq!(scope.inbound_write_bytes_per_second, 12.0 * rate);
+            assert_eq!(scope.inbound_writes_per_second, 3.0 * rate);
+        }
+    }
+
+    #[test]
+    fn restores_only_fresh_spr_and_emr_pcie_deltas() {
+        use crate::metrics::iio::{IioMetrics, tests::assert_pcie_restore};
+
+        let scope = test_scope();
+        let stacks = [SPR_IIO_STACKS[3]];
+        let start = Instant::now();
+        let sample = |ticks, delta| {
+            let mut events = BTreeMap::new();
+            for group in SPR_IIO_EVENT_GROUPS {
+                record_group(
+                    &mut events,
+                    group,
+                    [1, 1, 1, ticks],
+                    Duration::from_millis(1),
+                );
+            }
+            let ports = if delta == 0 {
+                Vec::new()
+            } else {
+                let mut values = vec![delta; 2 * IIO_PCIE_PORT_COUNT];
+                values[IIO_PCIE_PORT_COUNT..].fill(2 * delta);
+                PCIE.metrics(
+                    scope,
+                    &stacks,
+                    &(start, vec![0; values.len()]),
+                    &(start + Duration::from_secs(1), values),
+                )
+                .unwrap()
+            };
+            let key = test_stack_scope(scope, stacks[0]);
+            SprIioMetrics::from_measurements(BTreeMap::from([(key, events)]), ports).unwrap()
+        };
+        let samples = [sample(1, 32), sample(2, 0), sample(3, 96)];
+        assert_pcie_restore(0x8f, samples.clone().map(IioMetrics::Spr));
+        assert_pcie_restore(0xcf, samples.map(IioMetrics::Emr));
     }
 
     #[test]
@@ -1108,13 +721,73 @@ mod tests {
         );
         let mut current_values = vec![0; SPR_IIO_STACKS.len() * IIO_PCIE_PORT_COUNT * 2];
         current_values[0] = 100;
+        current_values[1] = 1 << 47;
         current_values[SPR_IIO_STACKS.len() * IIO_PCIE_PORT_COUNT] = 200;
         let current = (previous.0 + Duration::from_millis(100), current_values);
-        let ports = pcie_metrics_from_readings(scope, &SPR_IIO_STACKS, previous, current).unwrap();
+        let ports = PCIE
+            .metrics(scope, &SPR_IIO_STACKS, &previous, &current)
+            .unwrap();
 
         assert_eq!(ports[0].read_bytes_per_second, 32_000.0);
         assert_eq!(ports[0].stack, SPR_IIO_STACKS[0]);
+        assert_eq!(ports[1].read_bytes_per_second, (1_u64 << 47) as f64 * 320.0);
         assert_eq!(ports[0].write_bytes_per_second, 64_000.0);
+    }
+
+    #[test]
+    fn wraps_sparse_spr_pcie_reads_and_writes_in_stack_order() {
+        let stacks = [SPR_IIO_STACKS[3], SPR_IIO_STACKS[11]];
+        let start = Instant::now();
+        let mut addresses = Vec::new();
+        let before = PCIE
+            .read(&stacks, |address| {
+                addresses.push(address);
+                Ok(u64::MAX)
+            })
+            .unwrap();
+        let expected = [0x3830, 0x38b0, 0x3838, 0x38b8]
+            .into_iter()
+            .flat_map(|base| base..base + 8)
+            .collect::<Vec<_>>();
+        assert_eq!(addresses, expected);
+        assert_eq!(before, [(1 << 48) - 1; 32]);
+        let after = PCIE
+            .read(&stacks, |address| Ok((1 << 48) | (address & 0xff)))
+            .unwrap();
+        let ports = PCIE
+            .metrics(
+                test_scope(),
+                &stacks,
+                &(start, before),
+                &(start + Duration::from_secs(1), after),
+            )
+            .unwrap();
+        assert_eq!(ports.len(), 16);
+        assert_eq!(ports[9].stack, stacks[1]);
+        assert_eq!(ports[9].port_id, 1);
+        assert_eq!(ports[9].read_bytes_per_second, 178.0 * 32.0);
+        assert_eq!(ports[9].write_bytes_per_second, 186.0 * 32.0);
+    }
+
+    #[test]
+    fn rejects_invalid_pcie_windows() {
+        let stacks = [SPR_IIO_STACKS[3]];
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        let baseline = (start, vec![0; 16]);
+        let current = (end, vec![0; 16]);
+        let short = (end, vec![0; 15]);
+        for (before, after, reason) in [
+            (&short, &current, "length"),
+            (&baseline, &short, "length"),
+            (&baseline, &baseline, "zero"),
+            (&current, &baseline, "backwards"),
+        ] {
+            let error = PCIE
+                .metrics(test_scope(), &stacks, before, after)
+                .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -1129,7 +802,7 @@ mod tests {
         current_values[0] = 100;
         current_values[stacks.len() * IIO_PCIE_PORT_COUNT] = 200;
         let current = (previous.0 + Duration::from_millis(100), current_values);
-        let ports = pcie_metrics_from_readings(scope, &stacks, previous, current).unwrap();
+        let ports = PCIE.metrics(scope, &stacks, &previous, &current).unwrap();
 
         assert_eq!(ports.len(), IIO_PCIE_PORT_COUNT);
         assert_eq!(ports[0].read_bytes_per_second, 32_000.0);
@@ -1142,6 +815,165 @@ mod tests {
         assert_eq!(SprIioStack::from_box_id(0), Some(SPR_IIO_STACKS[0]));
         assert_eq!(SprIioStack::from_box_id(10), Some(SPR_IIO_STACKS[10]));
         assert_eq!(SprIioStack::from_box_id(12), None);
+    }
+
+    fn iio_socket(scope: UncoreScope, ids: &[u16]) -> UncoreDiscoverySocketBoxes {
+        UncoreDiscoverySocketBoxes {
+            scope,
+            boxes: ids
+                .iter()
+                .map(|&id| {
+                    UncoreBoxDiscovery::from_words([
+                        4 | (2 << 8) | (48 << 16) | (8 << 24),
+                        0x3000 + u64::from(id) * 0x10,
+                        1 | (u64::from(id) << 16),
+                    ])
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn assigns_all_supported_stacks_by_scope_and_preserves_package_config_ids() {
+        let a = UncoreScope {
+            die_id: Some(0),
+            ..test_scope()
+        };
+        let b = UncoreScope {
+            die_id: Some(1),
+            ..a
+        };
+        let c = UncoreScope { package_id: 3, ..a };
+        let leaders = [(4, a), (8, b), (12, c)].map(|(cpu, scope)| UncoreLeader { cpu, scope });
+        let mut sockets = vec![
+            iio_socket(a, &[11, 1, 12, 2]),
+            iio_socket(b, &[4]),
+            iio_socket(c, &[1]),
+        ];
+        sockets[0].boxes[3].access_type = 1;
+        for _ in 0..2 {
+            sockets.reverse();
+            let collector =
+                SprIioCollector::from_discovery(leaders.to_vec(), sockets.clone()).unwrap();
+            assert_eq!(
+                collector
+                    .packages
+                    .iter()
+                    .flat_map(|p| p.units.iter().map(|unit| (unit.cpu, unit.stack.id)))
+                    .collect::<Vec<_>>(),
+                [(4, 1), (4, 11), (8, 4), (12, 1)]
+            );
+            assert_eq!(collector.topology.get(0, 11).unwrap().cpu, 4);
+            assert_eq!(collector.topology.get(0, 4).unwrap().cpu, 8);
+            assert_eq!(collector.topology.get(3, 1).unwrap().cpu, 12);
+            for (package, id, base) in [(0, 1, 0x3010), (0, 11, 0x30b0), (3, 1, 0x3010)] {
+                let unit = collector.topology.get(package, id).unwrap();
+                let group =
+                    config::fixtures::group(0, package, &[id], &[(CounterSlot::General(0), 1)]);
+                let addresses = unit
+                    .config_writes(&group)
+                    .into_iter()
+                    .map(|(address, _)| address)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    addresses,
+                    [base, base, base, base + 2, base + 3, base + 4, base + 5]
+                );
+                assert_eq!(iio_counter_offset(unit.stack, 0), base + 8);
+                assert_eq!(iio_counter_offset(unit.stack, 3), base + 11);
+            }
+            assert_eq!(
+                collector.config_units(),
+                BTreeMap::from([(0, BTreeSet::from([1, 4, 11])), (3, BTreeSet::from([1]))])
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_iio_registers_before_building_config_targets() {
+        let scope = UncoreScope {
+            package_id: 3,
+            ..test_scope()
+        };
+        let leader = UncoreLeader { cpu: 8, scope };
+        let check = |change: fn(&mut UncoreBoxDiscovery), actual: &str, expected: &str| {
+            let mut socket = iio_socket(scope, &[11, 0]);
+            change(&mut socket.boxes[1]);
+            let error = SprIioCollector::from_discovery(vec![leader], vec![socket]).unwrap_err();
+            for detail in ["IIO", "ID 0", "package_id: 3", actual, expected] {
+                assert!(error.contains(detail), "{error}");
+            }
+        };
+        check(|u| u.box_control = 0x3010, "0x3010", "expected 0x3000");
+        check(
+            |u| u.box_control = u64::MAX,
+            "0xffffffffffffffff",
+            "expected 0x3000",
+        );
+        check(|u| u.control_offset = 3, "0x3003", "expected 0x3002");
+        check(|u| u.counter_offset = 7, "0x3007", "expected 0x3008");
+        check(|u| u.bit_width = 44, "width 44", "expected 48");
+        check(|u| u.num_registers = 3, "3 counters", "expected at least 4");
+    }
+
+    #[test]
+    fn rejects_missing_ambiguous_and_unaddressable_iio_stacks() {
+        let a = UncoreLeader {
+            cpu: 0,
+            scope: test_scope(),
+        };
+        let b = UncoreLeader {
+            cpu: 8,
+            scope: UncoreScope {
+                die_group_id: Some(1),
+                ..test_scope()
+            },
+        };
+        let first = iio_socket(a.scope, &[0]);
+        let second = iio_socket(b.scope, &[1]);
+        let mut mmio = second.clone();
+        mmio.boxes[0].access_type = 1;
+        for (other, reason) in [
+            (first.clone(), "duplicate"),
+            (iio_socket(b.scope, &[0]), "duplicate SPR/EMR IIO stack 0"),
+            (
+                iio_socket(b.scope, &[1, 1]),
+                "duplicate SPR/EMR IIO stack 1",
+            ),
+            (iio_socket(b.scope, &[12]), "no supported"),
+            (iio_socket(b.scope, &[]), "no SPR/EMR IIO MSR boxes"),
+            (mmio, "no SPR/EMR IIO MSR boxes"),
+        ] {
+            let error = SprIioCollector::from_discovery(vec![a, b], vec![first.clone(), other])
+                .unwrap_err();
+            assert!(
+                error.contains(reason) && error.contains("UncoreScope"),
+                "{error}"
+            );
+        }
+        assert!(
+            SprIioCollector::from_discovery(vec![a, b], vec![first.clone()])
+                .unwrap_err()
+                .contains("CPU 8")
+        );
+        assert!(
+            SprIioCollector::from_discovery(vec![a], vec![first.clone(), second])
+                .unwrap_err()
+                .contains("no CPU leader")
+        );
+        assert!(SprIioCollector::from_discovery(vec![a, a], vec![first]).is_err());
+        let large = UncoreScope {
+            package_id: 65536,
+            ..test_scope()
+        };
+        assert!(
+            SprIioCollector::from_discovery(
+                vec![UncoreLeader { scope: large, ..a }],
+                vec![iio_socket(large, &[1])]
+            )
+            .unwrap_err()
+            .contains("65536")
+        );
     }
 
     #[test]
@@ -1186,8 +1018,7 @@ mod tests {
     #[test]
     fn encodes_spr_unit_control() {
         assert_eq!(UNIT_FREEZE, 0x001);
-        assert_eq!(UNIT_FREEZE_AND_CONTROL_RESET, 0x101);
-        assert_eq!(UNIT_FREEZE_AND_COUNTER_RESET, 0x201);
+        assert_eq!(FREEZE_AND_RESET_SEQUENCE, [0x001, 0x101, 0x201]);
         assert_eq!(UNIT_UNFREEZE, 0x000);
     }
 
@@ -1195,8 +1026,29 @@ mod tests {
     fn encodes_spr_iio_counter_control() {
         assert_eq!(
             iio_counter_control(0x83, 0x01, 0x00ff, 0x07, true),
-            0x83 | (0x01 << 8) | (0x00ff_u64 << 36) | (0x07_u64 << 48)
+            0x0007_0ff0_0000_0183
         );
+        assert_eq!(
+            iio_counter_control(0xc0, 0x84, 0x0800, 0x02, false),
+            0x0002_8000_0000_84c0
+        );
+        assert_eq!(
+            SPR_IIO_EVENT_GROUPS[1].controls(iio_counter_control),
+            [0x0007_0ff0_0000_0184, 0x0007_0ff0_0000_0484, 0, 1]
+        );
+    }
+
+    #[test]
+    fn configured_and_default_iio_controls_match_on_spr_and_emr() {
+        use crate::arch::IntelServerCpuModel::{EmeraldRapids, SapphireRapids};
+
+        let mut group = SPR_IIO_EVENT_GROUPS[0];
+        group.events[0].channel_mask = 0xfff;
+        let expected = [0x0007_fff0_0000_0183, 0x0007_0ff0_0000_0483, 0, 1];
+        assert_eq!(group.controls(iio_counter_control), expected);
+        for model in [SapphireRapids, EmeraldRapids] {
+            assert_eq!(spr_pmon::fixtures::iio_controls(model), expected);
+        }
     }
 
     fn measurement(
@@ -1207,7 +1059,6 @@ mod tests {
         (
             kind,
             IioEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
                 running: Duration::from_millis(milliseconds),
                 value,
             },
@@ -1227,22 +1078,16 @@ mod tests {
     }
 
     fn config_collector() -> SprIioCollector {
-        let stacks = || vec![SPR_IIO_STACKS[0], SPR_IIO_STACKS[3], SPR_IIO_STACKS[11]];
-        SprIioCollector {
-            config: None,
-            next_group: 0,
-            packages: vec![
-                IioPackage::new(0, test_scope(), stacks()),
-                IioPackage::new(
-                    56,
-                    UncoreScope {
-                        package_id: 1,
-                        ..test_scope()
-                    },
-                    stacks(),
-                ),
+        let a = test_scope();
+        let b = UncoreScope { package_id: 1, ..a };
+        SprIioCollector::from_discovery(
+            vec![
+                UncoreLeader { cpu: 0, scope: a },
+                UncoreLeader { cpu: 56, scope: b },
             ],
-        }
+            vec![iio_socket(a, &[0, 3, 11]), iio_socket(b, &[0, 3, 11])],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1259,6 +1104,16 @@ mod tests {
             stack: SPR_IIO_STACKS[3],
         };
 
+        assert_eq!(
+            unit.event_writes(SPR_IIO_EVENT_GROUPS[1])
+                .collect::<Vec<_>>(),
+            [
+                (0x3032, 0x0007_0ff0_0000_0184),
+                (0x3033, 0x0007_0ff0_0000_0484),
+                (0x3034, 0),
+                (0x3035, 1),
+            ]
+        );
         assert_eq!(
             unit.config_writes(&group),
             [

@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use super::config::{self, ConfigBox};
 use crate::arch::IntelServerCpuModel;
 use crate::metal;
 use crate::metal::arch::skx::pmon;
 use crate::metal::pci::PciDevice;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
-use crate::metrics::common::DEFAULT_MAX_SLICE;
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, Grouping, ProgrammedBoxType, ProgrammedGroup,
-    UncoreCounts, temporal_first_group,
+    BoxType, CountAccumulator, CounterSlot, ProgrammedBoxType, ProgrammedGroup, UncoreCounts,
 };
 
 pub const COUNTER_COUNT: usize = 4;
@@ -62,7 +61,7 @@ impl HsxUncoreSpec {
 
 #[derive(Debug)]
 pub struct HsxUncoreUnit {
-    device: PciDevice,
+    pub(crate) device: PciDevice,
 }
 
 impl HsxUncoreUnit {
@@ -74,23 +73,6 @@ impl HsxUncoreUnit {
 
     pub fn freeze(&self) -> Result<(), String> {
         self.device.write_u32(UNIT_CTL_OFFSET, pmon::UNIT_FREEZE)
-    }
-
-    pub fn freeze_and_reset(&self) -> Result<(), String> {
-        self.device
-            .write_u32(UNIT_CTL_OFFSET, pmon::UNIT_FREEZE_AND_RESET)
-    }
-
-    pub fn program_counter(
-        &self,
-        counter_index: usize,
-        event: u8,
-        umask: u8,
-    ) -> Result<(), String> {
-        self.device.write_u32(
-            CTL_OFFSETS[counter_index],
-            pmon::counter_control(event, umask, true),
-        )
     }
 
     pub fn read_dword(&self, offset: u64) -> Result<u32, String> {
@@ -107,17 +89,8 @@ impl HsxUncoreUnit {
         self.device.read_u64(DCLK_CTR_OFFSET).map(mask_counter)
     }
 
-    pub fn reset_and_enable_fixed_counter(&self) -> Result<(), String> {
-        self.device
-            .write_u32(DCLK_CTL_OFFSET, pmon::FIXED_COUNTER_RESET_AND_ENABLE)
-    }
-
     pub fn unfreeze(&self) -> Result<(), String> {
         self.device.write_u32(UNIT_CTL_OFFSET, pmon::UNIT_UNFREEZE)
-    }
-
-    pub fn write(&self, offset: u64, value: u32) -> Result<(), String> {
-        self.device.write_u32(offset, value)
     }
 
     /// A unit whose config space is a temporary file holding `config_space`.
@@ -159,18 +132,6 @@ pub struct HsxSocketBusScope {
     pub scope: HsxUncoreScope,
 }
 
-pub fn average_u64(values: impl Iterator<Item = u64>) -> u64 {
-    let mut count = 0;
-    let mut sum = 0_u64;
-
-    for value in values {
-        count += 1;
-        sum += value;
-    }
-
-    sum.checked_div(count).unwrap_or(0)
-}
-
 pub fn bus_scopes(spec: HsxUncoreSpec) -> Result<Vec<HsxSocketBusScope>, String> {
     let scopes = package_scopes()?;
     let package_ids = scopes
@@ -208,48 +169,8 @@ pub fn package_scopes() -> Result<Vec<HsxUncoreScope>, String> {
     Ok(scopes.into_keys().collect())
 }
 
-pub fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-pub fn frequency_hz(ticks: u64, duration: Duration) -> f64 {
-    events_per_second(ticks, duration)
-}
-
 pub fn mask_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << COUNTER_WIDTH) - 1)
-}
-
-/// The rounds that split `interval` into slices of at most
-/// `DEFAULT_MAX_SLICE`, each round one slice per group.
-pub fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos = DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-pub fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-pub fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
+    super::mask_counter(counter, COUNTER_WIDTH)
 }
 
 /// The units of `table` that `find` locates, each with its index in `table`
@@ -265,7 +186,7 @@ pub fn present_units<T: Copy>(
         .collect()
 }
 
-// PMU config helpers shared by the HSX IMC and HA collectors.
+const HSX_FAMILY: &str = "Haswell-EP/Broadwell-EP";
 
 /// A box type of `HsxUncoreUnit`s that PMU configs program.
 #[derive(Clone, Copy, Debug)]
@@ -286,10 +207,22 @@ impl HsxConfigBox {
         program: &ProgrammedBoxType,
         units: &BTreeMap<u16, BTreeSet<u16>>,
     ) -> Result<(), String> {
+        self.check_pci_config(HSX_FAMILY, HSX_FAMILY, program, units)
+    }
+
+    /// The model names the collector, while slot errors name the family
+    /// sharing the register layout (e.g. Sandy/Ivy Bridge-EP).
+    pub(crate) fn check_pci_config(
+        self,
+        model: &str,
+        family: &str,
+        program: &ProgrammedBoxType,
+        units: &BTreeMap<u16, BTreeSet<u16>>,
+    ) -> Result<(), String> {
         let (name, unit_name) = (self.name, self.unit);
         if program.box_type != self.box_type {
             return Err(format!(
-                "Haswell-EP/Broadwell-EP {name} cannot count a {} config",
+                "{model} {name} cannot count a {} config",
                 program.box_type.label()
             ));
         }
@@ -315,7 +248,7 @@ impl HsxConfigBox {
                     ));
                 }
             }
-            self.unit_writes(group)?;
+            config::check_pci_slots(name, group, |slot| self.counter_offset(family, slot))?;
         }
 
         Ok(())
@@ -325,36 +258,28 @@ impl HsxConfigBox {
     /// and reset the unit, then reset and enable each counter of the group,
     /// and write 0 to the controls of the others, DCLK included.
     pub fn unit_writes(self, group: &ProgrammedGroup) -> Result<Vec<(u64, u32)>, String> {
-        let mut controls = CTL_OFFSETS
-            .into_iter()
-            .chain(self.fixed.then_some(DCLK_CTL_OFFSET))
-            .map(|offset| (offset, 0))
-            .collect::<BTreeMap<u64, u32>>();
+        config::check_pci_slots(self.name, group, |slot| {
+            self.counter_offset(HSX_FAMILY, slot)
+        })?;
+        self.pci_writes(group, pmon::UNIT_FREEZE_AND_RESET)
+    }
 
-        for counter in &group.counters {
-            let (offset, _) = self
-                .slot_offsets(counter.slot)
-                .map_err(|error| format!("{} config group {}: {error}", self.name, group.index))?;
-            let control = u32::try_from(counter.control).map_err(|_| {
-                format!(
-                    "{} config group {} slot {} control 0x{:x} does not fit in 32 bits",
-                    self.name,
-                    group.index,
-                    counter.slot.label(),
-                    counter.control
-                )
-            })?;
-            let reset = match counter.slot {
-                CounterSlot::General(_) => pmon::COUNTER_RESET,
-                CounterSlot::Fixed => pmon::FIXED_COUNTER_RESET,
-            };
-            controls.insert(offset, control | reset);
-        }
-
-        Ok([(UNIT_CTL_OFFSET, pmon::UNIT_FREEZE_AND_RESET)]
-            .into_iter()
-            .chain(controls)
-            .collect())
+    pub(crate) fn pci_writes(
+        self,
+        group: &ProgrammedGroup,
+        freeze_and_reset: u32,
+    ) -> Result<Vec<(u64, u32)>, String> {
+        let mut writes = vec![(UNIT_CTL_OFFSET, freeze_and_reset)];
+        config::dword_writes(
+            self.name,
+            Some(group),
+            &mut writes,
+            &CTL_OFFSETS,
+            pmon::COUNTER_RESET,
+            self.fixed
+                .then_some((DCLK_CTL_OFFSET, pmon::FIXED_COUNTER_RESET)),
+        )?;
+        Ok(writes)
     }
 
     /// Samples the config of `accumulator` for `interval` on `units`, each
@@ -375,74 +300,30 @@ impl HsxConfigBox {
             ));
         }
 
-        let ids = units.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-        let program = accumulator.config().program.clone();
-
-        for slice in config_schedule(&program, interval, cycle) {
-            let targets = slice_units(&ids, &program, &slice)?;
-            for &(unit, group) in &targets {
-                for (offset, value) in self.unit_writes(&program.groups[group])? {
-                    units[unit].1.write(offset, value)?;
-                }
-            }
-
-            let started_at = Instant::now();
-            for &(unit, _) in &targets {
-                units[unit].1.unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for &(unit, _) in &targets {
-                units[unit].1.freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut readings = Vec::with_capacity(targets.len());
-            for &(unit, group) in &targets {
-                let group = &program.groups[group];
-                let (package, id) = ids[unit];
-                readings.push(ConfigReading {
-                    package,
-                    unit: id,
-                    group: group.index,
-                    counters: self.read_counters(units[unit].1, group)?,
-                });
-            }
-            fold_readings(accumulator, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        config::sample_config(accumulator, interval, cycle, |package, unit| {
+            units
+                .iter()
+                .find(|(id, _)| *id == (package, unit))
+                .map(|&(_, device)| HsxConfigUnit { spec: self, device })
+                .ok_or_else(|| {
+                    format!(
+                        "this host has no {} unit {unit} in package {package}",
+                        self.box_type.label()
+                    )
+                })
+        })
+        .await
     }
 
-    /// The raw values of `group`'s counters on `unit`.
-    fn read_counters(
-        self,
-        unit: &HsxUncoreUnit,
-        group: &ProgrammedGroup,
-    ) -> Result<Vec<(CounterSlot, u64)>, String> {
-        group
-            .counters
-            .iter()
-            .map(|counter| {
-                let (_, offset) = self.slot_offsets(counter.slot)?;
-                let value = read_counter_dwords(offset, |offset| unit.read_dword(offset))?;
-                Ok((counter.slot, value))
-            })
-            .collect()
-    }
-
-    /// The control and counter offsets of a counter slot.
-    fn slot_offsets(self, slot: CounterSlot) -> Result<(u64, u64), String> {
-        let offsets = match slot {
-            CounterSlot::General(index) => CTL_OFFSETS
-                .get(usize::from(index))
-                .zip(CTR_OFFSETS.get(usize::from(index)))
-                .map(|(&control, &counter)| (control, counter)),
-            CounterSlot::Fixed => self.fixed.then_some((DCLK_CTL_OFFSET, DCLK_CTR_OFFSET)),
+    pub(crate) fn counter_offset(self, family: &str, slot: CounterSlot) -> Result<u64, String> {
+        let offset = match slot {
+            CounterSlot::General(index) => CTR_OFFSETS.get(usize::from(index)).copied(),
+            CounterSlot::Fixed => self.fixed.then_some(DCLK_CTR_OFFSET),
         };
 
-        offsets.ok_or_else(|| {
+        offset.ok_or_else(|| {
             format!(
-                "Haswell-EP/Broadwell-EP {} {}s have no counter slot {}",
+                "{family} {} {}s have no counter slot {}",
                 self.name,
                 self.unit,
                 slot.label()
@@ -451,21 +332,30 @@ impl HsxConfigBox {
     }
 }
 
-/// One slice of a config sample: its groups count together.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ConfigSlice {
-    pub duration: Duration,
-    /// Positions in the config's groups.
-    pub groups: Vec<usize>,
+struct HsxConfigUnit<'a> {
+    spec: HsxConfigBox,
+    device: &'a HsxUncoreUnit,
 }
 
-/// The raw counter values of one unit and group in a slice.
-#[derive(Debug)]
-pub struct ConfigReading {
-    pub package: u16,
-    pub unit: u16,
-    pub group: u8,
-    pub counters: Vec<(CounterSlot, u64)>,
+impl ConfigBox for HsxConfigUnit<'_> {
+    const WIDTH: u32 = COUNTER_WIDTH;
+
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        super::write_pci(&self.device.device, self.spec.unit_writes(group)?)
+    }
+
+    fn freeze_box(&self) -> Result<(), String> {
+        self.device.freeze()
+    }
+
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.device.unfreeze()
+    }
+
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        let offset = self.spec.counter_offset(HSX_FAMILY, slot)?;
+        read_counter_dwords(offset, |offset| self.device.read_dword(offset))
+    }
 }
 
 /// The unit ids of each package, from the package and unit id of each unit.
@@ -476,66 +366,6 @@ pub fn unit_map(ids: impl IntoIterator<Item = (u16, u16)>) -> BTreeMap<u16, BTre
     }
 
     units
-}
-
-/// Fixed and spatial groups count for the whole interval in one slice;
-/// temporal groups take turns in equal slices, every round in group order
-/// from the group `temporal_first_group` gives for `cycle`, wrapping around.
-pub fn config_schedule(
-    program: &ProgrammedBoxType,
-    interval: Duration,
-    cycle: u64,
-) -> Vec<ConfigSlice> {
-    let group_count = program.groups.len();
-
-    match program.grouping {
-        Grouping::Fixed | Grouping::Spatial => vec![ConfigSlice {
-            duration: interval,
-            groups: (0..group_count).collect(),
-        }],
-        Grouping::Temporal => {
-            let round_count = measurement_round_count(interval, group_count);
-            let duration = interval.div_f64((group_count * round_count) as f64);
-            let start = temporal_first_group(program.temporal_start, cycle, group_count);
-
-            (0..round_count)
-                .flat_map(|_| 0..group_count)
-                .map(|position| ConfigSlice {
-                    duration,
-                    groups: vec![(start + position) % group_count],
-                })
-                .collect()
-        }
-    }
-}
-
-/// The units `slice` programs, as (position in `ids`, position in the
-/// config's groups). `ids` holds each unit's package and unit id.
-pub fn slice_units(
-    ids: &[(u16, u16)],
-    program: &ProgrammedBoxType,
-    slice: &ConfigSlice,
-) -> Result<Vec<(usize, usize)>, String> {
-    let mut units = Vec::new();
-
-    for &group in &slice.groups {
-        for (&package, group_units) in &program.groups[group].units {
-            for &unit in group_units {
-                let position = ids
-                    .iter()
-                    .position(|&id| id == (package, unit))
-                    .ok_or_else(|| {
-                        format!(
-                            "this host has no {} unit {unit} in package {package}",
-                            program.box_type.label()
-                        )
-                    })?;
-                units.push((position, group));
-            }
-        }
-    }
-
-    Ok(units)
 }
 
 /// Reads the counter at `offset` from its two dwords: high, low, high, and
@@ -556,40 +386,14 @@ pub fn read_counter_dwords(
     }
 }
 
-/// Adds one slice's readings, masked to the counter width, and its running
-/// time to each package and group it read.
-pub fn fold_readings(
-    accumulator: &mut CountAccumulator,
-    readings: &[ConfigReading],
-    running: Duration,
-) -> Result<(), String> {
-    let mut groups = BTreeSet::new();
-
-    for reading in readings {
-        for &(slot, value) in &reading.counters {
-            accumulator.add_count(
-                reading.package,
-                reading.unit,
-                reading.group,
-                slot,
-                mask_counter(value),
-            )?;
-        }
-        groups.insert((reading.package, reading.group));
-    }
-
-    for (package, group) in groups {
-        accumulator.add_running(package, group, running)?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::config_fixtures::*;
     use super::*;
-    use crate::pmu_config::types::{Aggregate, CountUnit};
+    use crate::metrics::uncore::config::{
+        ConfigSlice, UnitReading, config_schedule, config_targets, fold_timed_readings,
+    };
+    use crate::pmu_config::types::{Aggregate, CountUnit, Grouping};
 
     #[test]
     fn selects_model_specific_imc_device_ids() {
@@ -611,7 +415,12 @@ mod tests {
     fn schedules_config_slices() {
         let units = |units: &[u16]| BTreeMap::from([(1, units.iter().copied().collect())]);
         let general = || vec![config_counter(CounterSlot::General(0), 0x40_0304)];
-        let ids = two_package_ids();
+        let targets = |program: &ProgrammedBoxType, slice: &ConfigSlice| {
+            config_targets(program, slice)
+                .into_iter()
+                .map(|target| (target.package, target.unit, target.group.index))
+                .collect::<Vec<_>>()
+        };
 
         let fixed = config_program(
             BoxType::Imc,
@@ -626,10 +435,7 @@ mod tests {
                 groups: vec![0],
             }]
         );
-        assert_eq!(
-            slice_units(&ids, &fixed, &slices[0]).unwrap(),
-            vec![(8, 0), (15, 0)]
-        );
+        assert_eq!(targets(&fixed, &slices[0]), vec![(1, 0, 0), (1, 7, 0)]);
 
         let spatial = config_program(
             BoxType::Imc,
@@ -648,8 +454,8 @@ mod tests {
             }]
         );
         assert_eq!(
-            slice_units(&ids, &spatial, &slices[0]).unwrap(),
-            vec![(8, 0), (9, 0), (10, 1)]
+            targets(&spatial, &slices[0]),
+            vec![(1, 0, 0), (1, 1, 0), (1, 2, 1)]
         );
 
         let temporal = config_program(
@@ -671,10 +477,7 @@ mod tests {
                 }
             );
         }
-        assert_eq!(
-            slice_units(&ids, &temporal, &slices[1]).unwrap(),
-            vec![(13, 1)]
-        );
+        assert_eq!(targets(&temporal, &slices[1]), vec![(1, 5, 1)]);
         assert_eq!(
             config_schedule(&temporal, Duration::from_millis(100), 0),
             vec![
@@ -690,26 +493,10 @@ mod tests {
         );
     }
 
-    fn scheduled_slices(
-        program: &ProgrammedBoxType,
-        interval: Duration,
-        cycle: u64,
-    ) -> Vec<crate::metrics::testing::ScheduledSlice> {
-        config_schedule(program, interval, cycle)
-            .into_iter()
-            .map(|slice| (slice.duration, slice.groups))
-            .collect()
-    }
-
-    // The HSX IMC and HA collectors share this schedule.
     #[test]
-    fn starts_temporal_config_groups_by_their_start_rule() {
-        crate::metrics::testing::assert_temporal_schedule(BoxType::Imc, scheduled_slices);
-    }
-
-    #[test]
-    fn reads_phase_locked_sources_without_bias_over_balanced_windows() {
-        crate::metrics::testing::assert_unbiased_over_windows(BoxType::Imc, scheduled_slices);
+    fn temporal_schedules_balance_the_groups_over_windows() {
+        config::fixtures::assert_config_schedule(BoxType::Imc);
+        config::fixtures::assert_config_schedule(BoxType::Ha);
     }
 
     #[test]
@@ -764,8 +551,9 @@ mod tests {
                 config_reading(1, 1, 0, [30, 2_000]),
             ];
 
+            let times = [250, 750, 500].map(Duration::from_millis);
             for _ in 0..2 {
-                fold_readings(&mut accumulator, &readings, Duration::from_millis(500)).unwrap();
+                fold_timed_readings(&mut accumulator, &readings, &times, mask_counter).unwrap();
             }
             let counts = accumulator.counts();
 
@@ -817,16 +605,17 @@ mod tests {
 
         for _ in 0..2 {
             for (group, value, milliseconds) in [(0, 1, 250), (1, 2, 125)] {
-                let reading = ConfigReading {
+                let reading = UnitReading {
                     package: 0,
                     unit: 0,
                     group,
                     counters: vec![(CounterSlot::General(0), value)],
                 };
-                fold_readings(
+                fold_timed_readings(
                     &mut accumulator,
                     &[reading],
-                    Duration::from_millis(milliseconds),
+                    &[Duration::from_millis(milliseconds)],
+                    mask_counter,
                 )
                 .unwrap();
             }
@@ -880,8 +669,8 @@ mod tests {
         unit: u16,
         group: u8,
         [general, fixed]: [u64; 2],
-    ) -> ConfigReading {
-        ConfigReading {
+    ) -> UnitReading {
+        UnitReading {
             package,
             unit,
             group,
@@ -890,13 +679,6 @@ mod tests {
                 (CounterSlot::Fixed, fixed),
             ],
         }
-    }
-
-    /// Two packages of eight channels each.
-    fn two_package_ids() -> Vec<(u16, u16)> {
-        (0..2)
-            .flat_map(|package| (0..8).map(move |unit| (package, unit)))
-            .collect()
     }
 }
 

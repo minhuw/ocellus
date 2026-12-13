@@ -4,6 +4,7 @@ pub mod skx;
 pub mod snb;
 pub mod spr;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 use prometheus_client::metrics::family::Family;
@@ -12,9 +13,14 @@ use prometheus_client::registry::Registry;
 use tokio::sync::mpsc;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
-use crate::metrics::common::topology_label;
+use crate::metal::arch::skx::pmon;
+use crate::metal::pci::{PciBus, PciDevice, PciLocation};
+use crate::metal::ubox::{self, UboxNodeMap, UboxSpec};
+use crate::metrics::common::{events_per_second_f64, rotated_positions, topology_label};
 use crate::metrics::sample::until_next_boundary;
-use crate::metrics::uncore::skx::UncoreScope;
+use crate::metrics::uncore::read_pci_counters;
+use crate::metrics::uncore::skx::{UncoreLeader, UncoreScope};
+use crate::metrics::uncore::timing::measure_units;
 use crate::metrics::{InfoMetadata, MetricEvent, MetricUpdate};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -631,25 +637,234 @@ impl InterconnectTrafficLabels {
     }
 }
 
-pub(crate) fn data_bytes_per_second(flits: u64, bytes_per_flit: f64, duration: Duration) -> f64 {
-    events_per_second(flits, duration) * bytes_per_flit
+fn link_packages(
+    spec: UboxSpec,
+    leaders: &[UncoreLeader],
+    discover: impl FnOnce(UboxSpec, &[u32]) -> Result<UboxNodeMap, String>,
+) -> Result<(Vec<UncoreScope>, UboxNodeMap), String> {
+    let scopes = leaders
+        .iter()
+        .map(|leader| leader.scope)
+        .collect::<Vec<_>>();
+    let packages = scopes
+        .iter()
+        .map(|scope| scope.package_id)
+        .collect::<Vec<_>>();
+    let map = discover(spec, &packages)?;
+    Ok((scopes, map))
 }
 
-pub(crate) fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
+fn pci_bus(location: PciLocation) -> PciBus {
+    PciBus {
+        group: location.group,
+        bus: location.bus,
     }
 }
 
-pub(crate) fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
+// QPI and SPR/EMR UPI share the UBOX bus. Only SKX/ICX UPI use the
+// platform's bus-fill rule to resolve separately enumerated link buses.
+fn link_buses(
+    scopes: &[UncoreScope],
+    map: &UboxNodeMap,
+    separate_links: Option<&[PciLocation]>,
+) -> Result<Vec<(PciBus, UncoreScope)>, String> {
+    let mut buses = BTreeMap::new();
+    for ubox in map.uboxes() {
+        let bus = pci_bus(ubox.location);
+        if let Some(other) = buses.insert((bus.group, bus.bus), ubox.package_id) {
+            return Err(format!(
+                "ambiguous UBOX bus {bus} for packages {other} and {}",
+                ubox.package_id
+            ));
+        }
+    }
+    let packages = match separate_links {
+        Some(locations) => map.bus_packages(locations.iter().copied().map(pci_bus))?,
+        None => map
+            .uboxes()
+            .iter()
+            .map(|ubox| (ubox.package_id, pci_bus(ubox.location)))
+            .collect(),
+    };
+    packages
+        .into_iter()
+        .map(|(package, bus)| {
+            let scope = ubox::package_scope(scopes, package, |scope| scope.package_id)?;
+            Ok((bus, scope))
+        })
+        .collect()
+}
+
+// Individual functions can be absent, but a partial package map must not
+// publish plausible-looking metrics for only part of the machine.
+fn check_links(
+    name: &str,
+    scopes: &[UncoreScope],
+    links: impl Iterator<Item = InterconnectScope>,
+) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for link in links {
+        if !seen.insert(link) {
+            return Err(format!(
+                "duplicate {name} link {} on package {}",
+                link.link_id, link.package_id
+            ));
+        }
+    }
+    if seen.is_empty() {
+        return Err(format!("failed to discover any {name} links"));
+    }
+    for scope in scopes {
+        if !seen.iter().any(|link| link.package_id == scope.package_id) {
+            return Err(format!(
+                "no usable {name} links for package {}",
+                scope.package_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+const COUNTER_COUNT: usize = 4;
+const COUNTER_WIDTH: u32 = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventGroup<E> {
+    events: [E; COUNTER_COUNT],
+}
+
+#[derive(Debug)]
+struct Link {
+    scope: InterconnectScope,
+    device: PciDevice,
+}
+
+fn open_links(locations: Vec<(InterconnectScope, PciLocation)>) -> Result<Vec<Link>, String> {
+    locations
+        .into_iter()
+        .map(|(scope, location)| {
+            Ok(Link {
+                scope,
+                device: PciDevice::open(location)?,
+            })
+        })
+        .collect()
+}
+
+struct LinkRegisters {
+    unit: pmon::UnitControl,
+    box_control: u64,
+    controls: [u64; COUNTER_COUNT],
+    counters: [u64; COUNTER_COUNT],
+}
+
+impl LinkRegisters {
+    fn freeze(&self, link: &Link) -> Result<(), String> {
+        link.device.write_u32(self.box_control, self.unit.freeze)
+    }
+
+    fn read(&self, link: &Link) -> Result<[u64; COUNTER_COUNT], String> {
+        read_pci_counters(&link.device, self.counters, COUNTER_WIDTH)
+    }
+
+    async fn measure<E: Copy + Ord>(
+        &self,
+        links: &[Link],
+        groups: &[EventGroup<E>],
+        next_group: usize,
+        interval: Duration,
+        unused: E,
+        counter_control: impl Fn(E) -> u32,
+    ) -> Result<LinkMeasurements<E>, String> {
+        let mut measurements = LinkMeasurements::new();
+        for (index, duration) in rotated_positions(groups.len(), next_group, interval, 1) {
+            let events = groups[index].events;
+            let controls = events.map(&counter_control);
+            for link in links {
+                link.device
+                    .write_u32(self.box_control, self.unit.freeze_and_reset)?;
+            }
+            for link in links {
+                for (offset, word) in self.controls.into_iter().zip(controls) {
+                    link.device.write_u32(offset, word)?;
+                }
+            }
+            let running = measure_units(
+                links,
+                duration,
+                |link| link.device.write_u32(self.box_control, self.unit.unfreeze),
+                |link| self.freeze(link),
+            )
+            .await?;
+            for (link, time) in links.iter().zip(running) {
+                measurements.add(link.scope, events, self.read(link)?, time, unused);
+            }
+        }
+        Ok(measurements)
+    }
+}
+
+#[derive(Debug, Default)]
+struct EventMeasurement {
+    value: u64,
+    running: Duration,
+}
+
+// Keep distinct event selectors separate until each has its own rate. In
+// particular, HSX/BDX count several disjoint RX classes in the same slice.
+struct LinkMeasurements<E>(BTreeMap<InterconnectScope, BTreeMap<E, EventMeasurement>>);
+
+type LinkRates<K> = BTreeMap<InterconnectScope, BTreeMap<K, f64>>;
+
+impl<E: Ord> LinkMeasurements<E> {
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    fn add(
+        &mut self,
+        scope: InterconnectScope,
+        events: [E; COUNTER_COUNT],
+        counters: [u64; COUNTER_COUNT],
+        running: Duration,
+        unused: E,
+    ) {
+        let measurements = self.0.entry(scope).or_default();
+        for (event, value) in events.into_iter().zip(counters) {
+            if event != unused {
+                let measurement = measurements.entry(event).or_default();
+                measurement.value += value;
+                measurement.running += running;
+            }
+        }
+    }
+
+    fn into_rates<K: Ord>(self, kind: impl Fn(E) -> K) -> LinkRates<K> {
+        let mut rates = LinkRates::new();
+        for (scope, measurements) in self.0 {
+            let link = rates.entry(scope).or_default();
+            for (event, measurement) in measurements {
+                *link.entry(kind(event)).or_default() +=
+                    events_per_second_f64(measurement.value as f64, measurement.running);
+            }
+        }
+        rates
+    }
+}
+
+fn traffic_metric(
+    scope: InterconnectScope,
+    direction: InterconnectDirection,
+    traffic: InterconnectTrafficClass,
+    flits_per_second: f64,
+    bytes_per_flit: Option<f64>,
+) -> InterconnectTrafficMetrics {
+    InterconnectTrafficMetrics {
+        bytes_per_second: bytes_per_flit.map(|bytes| flits_per_second * bytes),
+        direction,
+        flits_per_second,
+        scope,
+        traffic,
     }
 }
 
@@ -696,14 +911,126 @@ mod tests {
 
     #[test]
     fn computes_data_bandwidth_from_data_flits() {
-        assert_eq!(
-            data_bytes_per_second(900, 64.0 / 9.0, Duration::from_secs(1)),
-            6_400.0
+        let scope = InterconnectScope {
+            die_group_id: None,
+            die_id: None,
+            link_id: 0,
+            package_id: 0,
+        };
+        for (flits, seconds, bytes, expected) in
+            [(900, 1, 64.0 / 9.0, 6_400.0), (800, 2, 8.0, 3_200.0)]
+        {
+            let mut measurements = LinkMeasurements::new();
+            measurements.add(
+                scope,
+                [1, 0, 0, 0],
+                [flits, 0, 0, 0],
+                Duration::from_secs(seconds),
+                0,
+            );
+            let rate = measurements.into_rates(std::convert::identity)[&scope][&1];
+            let metric = traffic_metric(
+                scope,
+                InterconnectDirection::Rx,
+                InterconnectTrafficClass::Data,
+                rate,
+                Some(bytes),
+            );
+            assert_eq!(metric.bytes_per_second, Some(expected));
+        }
+    }
+
+    pub(super) fn scope(package_id: u32) -> UncoreScope {
+        UncoreScope {
+            die_group_id: None,
+            die_id: None,
+            package_id,
+        }
+    }
+
+    #[test]
+    fn ubox_discovery_errors_stop_link_mapping_even_with_two_buses_for_two_packages() {
+        let leaders = [0, 2].map(|id| UncoreLeader {
+            cpu: id,
+            scope: scope(id),
+        });
+        let spec = ubox::IVY_BRIDGE_UBOX;
+        for (buses, nodes, reason) in [
+            (&[][..], &[][..], "UBOX node ids map to packages {}"),
+            (&[0x7f, 0xff], &[0, 0], "both map to package 0"),
+            (&[0x7f, 0xff], &[0, 1], "CPUs are on packages {0, 2}"),
+            (&[0x7f, 0xff], &[0, 3], "not in its node id map"),
+        ] {
+            let error = link_packages(spec, &leaders, |spec, packages| {
+                ubox::tests::fake_node_map(spec, buses, nodes, 0b010_001_000, packages)
+            })
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        let error =
+            link_packages(spec, &leaders, |_, _| Err("PCI read failure".into())).unwrap_err();
+        assert_eq!(error, "PCI read failure");
+    }
+
+    #[test]
+    fn a_package_with_multiple_cpu_scopes_cannot_be_mapped_by_its_ubox() {
+        let map =
+            ubox::tests::fake_node_map(ubox::SANDY_BRIDGE_UBOX, &[0x7f], &[0], 0, &[0]).unwrap();
+        let scopes = [0, 1].map(|die| UncoreScope {
+            die_id: Some(die),
+            ..scope(0)
+        });
+        let error = link_buses(&scopes, &map, None).unwrap_err();
+        assert!(
+            error.contains("package 0 has more than one CPU scope"),
+            "{error}"
+        );
+        let error = link_buses(&[scope(1)], &map, None).unwrap_err();
+        assert!(error.contains("no CPU scope is on package 0"), "{error}");
+    }
+
+    #[test]
+    fn requires_unique_links_and_coverage_of_each_package_after_filtering() {
+        let scopes = [scope(0), scope(1)];
+        let a = InterconnectScope::new(scopes[0], 2);
+        let b = InterconnectScope::new(scopes[1], 2);
+        let check =
+            |links: &[InterconnectScope]| check_links("test UPI", &scopes, links.iter().copied());
+        assert_eq!(check(&[a, b]), Ok(()));
+        assert!(
+            check(&[a, a, b])
+                .unwrap_err()
+                .contains("duplicate test UPI link 2 on package 0")
+        );
+        assert!(
+            check(&[a])
+                .unwrap_err()
+                .contains("no usable test UPI links for package 1")
         );
         assert_eq!(
-            data_bytes_per_second(800, 8.0, Duration::from_secs(2)),
-            3_200.0
+            check(&[]).unwrap_err(),
+            "failed to discover any test UPI links"
         );
+    }
+
+    pub(super) fn config_file(size: u64, readable: bool) -> std::fs::File {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ocellus-interconnect-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(readable)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.set_len(size).unwrap();
+        file
     }
 
     fn test_architecture(model: u8) -> Architecture {
@@ -718,36 +1045,30 @@ mod tests {
 }
 
 mod qpi_common {
-    use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::arch::{Architecture, IntelServerCpuModel};
     use crate::metal;
-    use crate::metal::pci::{PciBus, PciDevice};
-    use crate::metal::topology::{CpuTopology, TopologyLevelKind};
+    use crate::metal::arch::skx::pmon;
+    use crate::metal::pci::{PciBus, PciLocation, PciVendorDevice};
+    use crate::metal::ubox::{self, UboxNodeMap, UboxSpec};
+    use crate::metrics::common::ratio_f64;
     use crate::metrics::interconnect::{
-        InterconnectDirection, InterconnectLinkMetrics, InterconnectPowerState,
-        InterconnectPowerStateMetrics, InterconnectQueueMetrics, InterconnectScope,
-        InterconnectTrafficClass, InterconnectTrafficMetrics, data_bytes_per_second,
-        events_per_second, ratio,
+        COUNTER_COUNT, EventGroup, InterconnectDirection, InterconnectLinkMetrics,
+        InterconnectPowerState, InterconnectPowerStateMetrics, InterconnectQueueMetrics,
+        InterconnectScope, InterconnectTrafficClass, InterconnectTrafficMetrics, Link, LinkRates,
+        LinkRegisters, check_links, link_buses, link_packages, open_links, pci_bus, traffic_metric,
     };
-    use crate::metrics::uncore::skx::UncoreScope;
+    use crate::metrics::uncore::skx::{UncoreScope, uncore_leaders};
 
-    const COUNTER_COUNT: usize = 4;
-    const COUNTER_ENABLE_BIT: u32 = 1 << 22;
     const COUNTER_EVENT_EXT_BIT: u32 = 1 << 21;
-    const COUNTER_RESET_BIT: u32 = 1 << 17;
-    const COUNTER_WIDTH: u32 = 48;
     const QPI_COUNTER_OFFSETS: [u64; COUNTER_COUNT] = [0xa0, 0xa8, 0xb0, 0xb8];
     const QPI_CONTROL_OFFSETS: [u64; COUNTER_COUNT] = [0xd8, 0xdc, 0xe0, 0xe4];
+    // Full-width payload. L0p cycle counts alone do not identify the flits sent at reduced width.
     const QPI_DATA_BYTES_PER_FLIT: f64 = 8.0;
     const QPI_UNIT_CONTROL_OFFSET: u64 = 0xf4;
-    const UBOX_GID_OFFSET: u64 = 0x54;
-    const UBOX_LOCAL_NODE_ID_OFFSET: u64 = 0x40;
-    const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-    const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-    const UNIT_FREEZE_BIT: u32 = 1 << 8;
-    const UNIT_FREEZE_ENABLE_BIT: u32 = 1 << 16;
+
+    type QpiEventGroup = EventGroup<QpiEventSpec>;
 
     const COMMON_QPI_EVENT_GROUPS: [QpiEventGroup; 3] = [
         QpiEventGroup {
@@ -806,7 +1127,9 @@ mod qpi_common {
         },
     ];
 
-    const SNB_IVB_QPI_EVENT_GROUPS: [QpiEventGroup; 7] = [
+    // Intel 327043 and 329468: G0.DATA includes DRS and NCB, and G0.NON_DATA
+    // includes their protocol headers. Adding G1/G2 again double counts RX.
+    const SNB_IVB_QPI_EVENT_GROUPS: [QpiEventGroup; 4] = [
         COMMON_QPI_EVENT_GROUPS[0],
         COMMON_QPI_EVENT_GROUPS[1],
         COMMON_QPI_EVENT_GROUPS[2],
@@ -818,9 +1141,6 @@ mod qpi_common {
                 QpiEventSpec::unused(),
             ],
         },
-        HSX_BDX_QPI_EVENT_GROUPS[3],
-        HSX_BDX_QPI_EVENT_GROUPS[4],
-        HSX_BDX_QPI_EVENT_GROUPS[5],
     ];
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -867,45 +1187,25 @@ mod qpi_common {
             }
         }
 
-        /// The UBOX that maps Haswell-EP and Broadwell-EP QPI buses to
-        /// packages; Sandy/Ivy Bridge-EP read theirs by `ubox_device_id`.
-        const fn ubox(self) -> Option<metal::ubox::UboxSpec> {
+        const fn ubox(self) -> UboxSpec {
             match self {
-                Self::Bdx => Some(metal::ubox::BROADWELL_UBOX),
-                Self::Hsx => Some(metal::ubox::HASWELL_UBOX),
-                Self::Ivb | Self::Snb => None,
+                Self::Bdx => ubox::BROADWELL_UBOX,
+                Self::Hsx => ubox::HASWELL_UBOX,
+                Self::Ivb => ubox::IVY_BRIDGE_UBOX,
+                Self::Snb => ubox::SANDY_BRIDGE_UBOX,
             }
         }
 
-        const fn ubox_device_id(self) -> u16 {
-            match self {
-                Self::Bdx => 0x6f1e,
-                Self::Hsx => 0x2f1e,
-                Self::Ivb => 0x0e1e,
-                Self::Snb => 0x3ce0,
+        const fn registers(self) -> LinkRegisters {
+            LinkRegisters {
+                unit: match self {
+                    Self::Ivb => pmon::PLAIN_UNIT,
+                    Self::Bdx | Self::Hsx | Self::Snb => pmon::FREEZE_ENABLE_UNIT,
+                },
+                box_control: QPI_UNIT_CONTROL_OFFSET,
+                controls: QPI_CONTROL_OFFSETS,
+                counters: QPI_COUNTER_OFFSETS,
             }
-        }
-
-        const fn unit_freeze(self) -> u32 {
-            UNIT_FREEZE_BIT | self.unit_freeze_enable()
-        }
-
-        const fn unit_freeze_and_reset(self) -> u32 {
-            self.unit_freeze_enable()
-                | UNIT_CONTROL_RESET_BIT
-                | UNIT_COUNTER_RESET_BIT
-                | UNIT_FREEZE_BIT
-        }
-
-        const fn unit_freeze_enable(self) -> u32 {
-            match self {
-                Self::Ivb => 0,
-                Self::Bdx | Self::Hsx | Self::Snb => UNIT_FREEZE_ENABLE_BIT,
-            }
-        }
-
-        const fn unit_unfreeze(self) -> u32 {
-            self.unit_freeze_enable()
         }
     }
 
@@ -926,7 +1226,7 @@ mod qpi_common {
         Unused,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct QpiEventSpec {
         event: u8,
         ext: bool,
@@ -949,11 +1249,6 @@ mod qpi_common {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct QpiEventGroup {
-        events: [QpiEventSpec; COUNTER_COUNT],
-    }
-
     #[derive(Clone, Debug, serde::Serialize)]
     pub struct QpiMetrics {
         pub links: Vec<InterconnectLinkMetrics>,
@@ -963,18 +1258,22 @@ mod qpi_common {
     }
 
     impl QpiMetrics {
-        fn from_measurements(
-            measurements: BTreeMap<InterconnectScope, BTreeMap<QpiEventKind, QpiEventMeasurement>>,
-        ) -> Result<Self, String> {
-            let mut links = Vec::with_capacity(measurements.len());
+        fn from_rates(rates: LinkRates<QpiEventKind>) -> Result<Self, String> {
+            let mut links = Vec::with_capacity(rates.len());
             let mut power_states = Vec::new();
             let mut queues = Vec::new();
             let mut traffic = Vec::new();
 
-            for (scope, measurements) in measurements {
-                let clockticks = required_measurement(&measurements, QpiEventKind::Clockticks)?;
+            for (scope, rates) in rates {
+                let rate = |kind| {
+                    rates
+                        .get(&kind)
+                        .copied()
+                        .ok_or_else(|| format!("QPI measurement {kind:?} is missing for {scope:?}"))
+                };
+                let clockticks = rate(QpiEventKind::Clockticks)?;
                 links.push(InterconnectLinkMetrics {
-                    frequency_hz: frequency_hz(clockticks),
+                    frequency_hz: clockticks,
                     scope,
                 });
 
@@ -1004,15 +1303,13 @@ mod qpi_common {
                         None,
                     ),
                 ] {
-                    if let Some(measurement) = measurements.get(&kind) {
-                        traffic.push(traffic_metric(
-                            scope,
-                            direction,
-                            traffic_class,
-                            measurement,
-                            bytes_per_flit,
-                        ));
-                    }
+                    traffic.push(traffic_metric(
+                        scope,
+                        direction,
+                        traffic_class,
+                        rate(kind)?,
+                        bytes_per_flit,
+                    ));
                 }
 
                 for (state, direction, kind) in [
@@ -1032,13 +1329,9 @@ mod qpi_common {
                         QpiEventKind::TxL0pPowerCycles,
                     ),
                 ] {
-                    let measurement = required_measurement(&measurements, kind)?;
                     power_states.push(InterconnectPowerStateMetrics {
                         direction,
-                        ratio: ratio(
-                            scale_measurement_to_enabled(measurement),
-                            scale_measurement_to_enabled(clockticks),
-                        ),
+                        ratio: ratio_f64(rate(kind)?, clockticks),
                         scope,
                         state,
                     });
@@ -1056,16 +1349,13 @@ mod qpi_common {
                         QpiEventKind::TxQueueOccupancy,
                     ),
                 ] {
-                    let inserts = required_measurement(&measurements, inserts_kind)?;
-                    let occupancy = required_measurement(&measurements, occupancy_kind)?;
+                    let inserts_per_second = rate(inserts_kind)?;
+                    let occupancy_flits = ratio_f64(rate(occupancy_kind)?, clockticks);
                     queues.push(InterconnectQueueMetrics {
                         direction,
-                        inserts_per_second: event_rate(inserts),
-                        latency_seconds: queue_latency_seconds(occupancy, inserts, clockticks),
-                        occupancy_flits: ratio(
-                            scale_measurement_to_enabled(occupancy),
-                            scale_measurement_to_enabled(clockticks),
-                        ),
+                        inserts_per_second,
+                        latency_seconds: ratio_f64(occupancy_flits, inserts_per_second),
+                        occupancy_flits,
                         scope,
                     });
                 }
@@ -1083,7 +1373,7 @@ mod qpi_common {
     #[derive(Debug)]
     pub struct QpiCollector {
         architecture: QpiArchitecture,
-        links: Vec<QpiLink>,
+        links: Vec<Link>,
         next_group: usize,
     }
 
@@ -1093,7 +1383,8 @@ mod qpi_common {
             let architecture = QpiArchitecture::from_model(model)
                 .ok_or_else(|| format!("QPI collection is not supported for {model:?}"))?;
             let links = discover_links(architecture)?;
-            probe_writable_pci(&links)?;
+            let registers = architecture.registers();
+            links.iter().try_for_each(|link| registers.freeze(link))?;
 
             Ok(Self {
                 architecture,
@@ -1111,168 +1402,22 @@ mod qpi_common {
             }
 
             let event_groups = self.architecture.event_groups();
-            let slice_duration = interval.div_f64(event_groups.len() as f64);
-            let mut measurements = QpiMeasurementAccumulator::new();
-
-            for offset in 0..event_groups.len() {
-                let group = event_groups[(self.next_group + offset) % event_groups.len()];
-                program_links(&self.links, group)?;
-
-                let started_at = Instant::now();
-                unfreeze_links(&self.links)?;
-                tokio::time::sleep(slice_duration).await;
-                freeze_links(&self.links)?;
-
-                read_links(
+            let measurements = self
+                .architecture
+                .registers()
+                .measure(
                     &self.links,
-                    QpiMeasurement {
-                        enabled: interval,
-                        group,
-                        running: started_at.elapsed(),
-                    },
-                    &mut measurements,
-                )?;
-            }
+                    event_groups,
+                    self.next_group,
+                    interval,
+                    QpiEventSpec::unused(),
+                    counter_control,
+                )
+                .await?;
 
+            let metrics = QpiMetrics::from_rates(measurements.into_rates(|event| event.kind))?;
             self.next_group = (self.next_group + 1) % event_groups.len();
-
-            QpiMetrics::from_measurements(measurements.into_measurements())
-        }
-    }
-
-    #[derive(Debug)]
-    struct QpiLink {
-        scope: InterconnectScope,
-        unit: QpiUnit,
-    }
-
-    #[derive(Debug)]
-    struct QpiUnit {
-        architecture: QpiArchitecture,
-        device: PciDevice,
-    }
-
-    impl QpiUnit {
-        fn new(
-            architecture: QpiArchitecture,
-            location: metal::pci::PciLocation,
-        ) -> Result<Self, String> {
-            Ok(Self {
-                architecture,
-                device: PciDevice::open(location)?,
-            })
-        }
-
-        fn freeze(&self) -> Result<(), String> {
-            self.device
-                .write_u32(QPI_UNIT_CONTROL_OFFSET, self.architecture.unit_freeze())
-        }
-
-        fn freeze_and_reset(&self) -> Result<(), String> {
-            self.device.write_u32(
-                QPI_UNIT_CONTROL_OFFSET,
-                self.architecture.unit_freeze_and_reset(),
-            )
-        }
-
-        fn program(&self, group: QpiEventGroup) -> Result<(), String> {
-            for (counter_index, event) in group.events.into_iter().enumerate() {
-                self.device
-                    .write_u32(QPI_CONTROL_OFFSETS[counter_index], counter_control(event))?;
-            }
-            Ok(())
-        }
-
-        fn read(&self) -> Result<QpiUnitReading, String> {
-            Ok(QpiUnitReading {
-                counters: [
-                    self.read_counter(0)?,
-                    self.read_counter(1)?,
-                    self.read_counter(2)?,
-                    self.read_counter(3)?,
-                ],
-            })
-        }
-
-        fn read_counter(&self, counter_index: usize) -> Result<u64, String> {
-            self.device
-                .read_u64(QPI_COUNTER_OFFSETS[counter_index])
-                .map(mask_counter)
-        }
-
-        fn unfreeze(&self) -> Result<(), String> {
-            self.device
-                .write_u32(QPI_UNIT_CONTROL_OFFSET, self.architecture.unit_unfreeze())
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct QpiUnitReading {
-        counters: [u64; COUNTER_COUNT],
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct QpiEventMeasurement {
-        enabled: Duration,
-        running: Duration,
-        value: u64,
-    }
-
-    impl QpiEventMeasurement {
-        fn add(&mut self, value: u64, _enabled: Duration, running: Duration) {
-            let value = scaled_value_to_enabled(self.value, self.enabled, self.running)
-                + scaled_value_to_enabled(value, self.enabled, running);
-            self.running = self.enabled;
-            self.value = value;
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct QpiMeasurement {
-        enabled: Duration,
-        group: QpiEventGroup,
-        running: Duration,
-    }
-
-    #[derive(Debug, Default)]
-    struct QpiMeasurementAccumulator {
-        measurements: BTreeMap<InterconnectScope, BTreeMap<QpiEventKind, QpiEventMeasurement>>,
-    }
-
-    impl QpiMeasurementAccumulator {
-        fn new() -> Self {
-            Self::default()
-        }
-
-        fn add(
-            &mut self,
-            scope: InterconnectScope,
-            kind: QpiEventKind,
-            value: u64,
-            measurement: QpiMeasurement,
-        ) {
-            if kind == QpiEventKind::Unused {
-                return;
-            }
-
-            self.measurements
-                .entry(scope)
-                .or_default()
-                .entry(kind)
-                .and_modify(|event_measurement| {
-                    event_measurement.add(value, measurement.enabled, measurement.running)
-                })
-                .or_insert(QpiEventMeasurement {
-                    enabled: measurement.enabled,
-                    running: measurement.running,
-                    value,
-                });
-        }
-
-        fn into_measurements(
-            self,
-        ) -> BTreeMap<InterconnectScope, BTreeMap<QpiEventKind, QpiEventMeasurement>> {
-            self.measurements
+            Ok(metrics)
         }
     }
 
@@ -1282,315 +1427,154 @@ mod qpi_common {
         }
 
         let event_ext = if event.ext { COUNTER_EVENT_EXT_BIT } else { 0 };
-        u32::from(event.event)
-            | (u32::from(event.umask) << 8)
-            | event_ext
-            | COUNTER_RESET_BIT
-            | COUNTER_ENABLE_BIT
+        pmon::counter_control(event.event, event.umask, false) | event_ext
     }
 
-    fn discover_links(architecture: QpiArchitecture) -> Result<Vec<QpiLink>, String> {
-        let package_bus_scopes = package_bus_scopes(architecture)?;
-        let mut links = Vec::new();
-
-        for (device_id, link_id) in architecture.link_device_ids().iter().copied() {
-            for location in metal::pci::find_intel_devices_matching_device_id(device_id)? {
-                let scope = package_bus_scopes
-                    .iter()
-                    .find(|bus_scope| bus_scope.matches(location))
-                    .map(|bus_scope| bus_scope.scope)
-                    .ok_or_else(|| {
-                        format!(
-                            "failed to map {} QPI link {location} to a CPU package",
-                            architecture.name()
-                        )
-                    })?;
-
-                links.push(QpiLink {
-                    scope: InterconnectScope::new(scope, link_id),
-                    unit: QpiUnit::new(architecture, location)?,
-                });
-            }
-        }
-
-        links.sort_by_key(|link| {
-            (
-                link.scope.package_id,
-                link.scope.die_group_id,
-                link.scope.die_id,
-                link.scope.link_id,
-            )
-        });
-
-        if links.is_empty() {
-            return Err(format!(
-                "failed to discover any {} QPI links",
-                architecture.name()
-            ));
-        }
-
-        Ok(links)
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct QpiBusScope {
-        bus: PciBus,
-        scope: UncoreScope,
-    }
-
-    impl QpiBusScope {
-        fn matches(self, location: metal::pci::PciLocation) -> bool {
-            self.bus.group == location.group && self.bus.bus == location.bus
-        }
-    }
-
-    fn package_bus_scopes(architecture: QpiArchitecture) -> Result<Vec<QpiBusScope>, String> {
-        if let Some(ubox) = architecture.ubox() {
-            let package_ids = package_scopes()?
-                .iter()
-                .map(|scope| scope.package_id)
-                .collect::<Vec<_>>();
-
-            return Ok(metal::ubox::UboxNodeMap::discover(ubox, &package_ids)?
-                .uboxes()
-                .iter()
-                .map(|ubox| QpiBusScope {
-                    bus: PciBus {
-                        bus: ubox.location.bus,
-                        group: ubox.location.group,
-                    },
-                    scope: UncoreScope {
-                        die_group_id: None,
-                        die_id: None,
-                        package_id: ubox.package_id,
-                    },
-                })
-                .collect());
-        }
-
-        let mut bus_scopes = Vec::new();
-
-        for location in
-            metal::pci::find_intel_devices_matching_device_id(architecture.ubox_device_id())?
-        {
-            let device = PciDevice::open_readonly(location)?;
-            let local_node_id = device.read_u32(UBOX_LOCAL_NODE_ID_OFFSET)? & 0x7;
-            let node_mapping = device.read_u32(UBOX_GID_OFFSET)?;
-            let package_id = package_id_from_node_mapping(local_node_id, node_mapping).ok_or_else(|| {
-            format!(
-                "failed to map {} UBox local node id {local_node_id} through node mapping 0x{node_mapping:x} at {location}",
-                architecture.name()
-            )
-        })?;
-
-            bus_scopes.push(QpiBusScope {
-                bus: PciBus {
-                    bus: location.bus,
-                    group: location.group,
-                },
-                scope: UncoreScope {
-                    die_group_id: None,
-                    die_id: None,
-                    package_id,
-                },
-            });
-        }
-
-        if bus_scopes.is_empty() {
-            let scopes = package_scopes()?;
-            let mut link_buses = Vec::<PciBus>::new();
-            for (device_id, _) in architecture.link_device_ids().iter().copied() {
-                for location in metal::pci::find_intel_devices_matching_device_id(device_id)? {
-                    let bus = PciBus {
-                        bus: location.bus,
-                        group: location.group,
-                    };
-                    if !link_buses.contains(&bus) {
-                        link_buses.push(bus);
-                    }
-                }
-            }
-            link_buses.sort_by_key(|bus| (bus.group, bus.bus));
-
-            for (index, bus) in link_buses.into_iter().enumerate() {
-                let Some(scope) = scopes.get(index).copied() else {
-                    break;
-                };
-                bus_scopes.push(QpiBusScope { bus, scope });
-            }
-        }
-
-        bus_scopes.sort_by_key(|bus_scope| bus_scope.scope.package_id);
-        bus_scopes.dedup_by_key(|bus_scope| bus_scope.scope.package_id);
-
-        if bus_scopes.is_empty() {
-            return Err(format!(
-                "failed to discover any {} QPI package buses",
-                architecture.name()
-            ));
-        }
-
-        Ok(bus_scopes)
-    }
-
-    fn package_id_from_node_mapping(local_node_id: u32, node_mapping: u32) -> Option<u32> {
-        (0..8).find(|package_id| ((node_mapping >> (package_id * 3)) & 0x7) == local_node_id)
-    }
-
-    fn package_scopes() -> Result<Vec<UncoreScope>, String> {
-        let mut scopes = BTreeMap::new();
-
-        for topology in metal::topology::cpu_topologies()? {
-            scopes
-                .entry(uncore_scope_from_topology(&topology)?)
-                .or_insert(topology.cpu);
-        }
-
-        if scopes.is_empty() {
-            return Err("failed to discover any QPI CPU package scopes".to_string());
-        }
-
-        Ok(scopes.into_keys().collect())
-    }
-
-    fn uncore_scope_from_topology(topology: &CpuTopology) -> Result<UncoreScope, String> {
-        Ok(UncoreScope {
-            die_group_id: topology.level_id(TopologyLevelKind::DieGroup),
-            die_id: topology.level_id(TopologyLevelKind::Die),
-            package_id: topology
-                .level_id(TopologyLevelKind::Package)
-                .ok_or_else(|| "CPU topology is missing package level".to_string())?,
-        })
-    }
-
-    fn event_rate(measurement: &QpiEventMeasurement) -> f64 {
-        events_per_second(
-            scale_measurement_to_enabled(measurement),
-            measurement.enabled,
+    fn discover_links(architecture: QpiArchitecture) -> Result<Vec<Link>, String> {
+        let name = format!("{} QPI", architecture.name());
+        let (scopes, map) = link_packages(
+            architecture.ubox(),
+            &uncore_leaders()?,
+            UboxNodeMap::discover,
         )
+        .map_err(|error| format!("{name} UBOX mapping: {error}"))?;
+        let buses = link_buses(&scopes, &map, None)
+            .map_err(|error| format!("{name} bus mapping: {error}"))?;
+        let locations = qpi_locations(architecture, &buses, &metal::pci::find_intel_devices()?)?;
+        check_links(&name, &scopes, locations.iter().map(|&(scope, _)| scope))?;
+        open_links(locations)
     }
 
-    fn frequency_hz(measurement: &QpiEventMeasurement) -> f64 {
-        events_per_second(measurement.value, measurement.running)
-    }
-
-    fn freeze_links(links: &[QpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze()?;
+    fn qpi_locations(
+        architecture: QpiArchitecture,
+        buses: &[(PciBus, UncoreScope)],
+        devices: &[PciVendorDevice],
+    ) -> Result<Vec<(InterconnectScope, PciLocation)>, String> {
+        let mut links = Vec::new();
+        for device in devices {
+            let Some(&(_, link_id)) = architecture
+                .link_device_ids()
+                .iter()
+                .find(|&&(id, _)| id == device.device_id)
+            else {
+                continue;
+            };
+            let location = device.location;
+            let &(_, scope) = buses
+                .iter()
+                .find(|(bus, _)| *bus == pci_bus(location))
+                .ok_or_else(|| {
+                    format!(
+                        "no {} QPI UBOX maps link {link_id} at PCI {location} to a package",
+                        architecture.name()
+                    )
+                })?;
+            links.push((InterconnectScope::new(scope, link_id), location));
         }
-        Ok(())
-    }
-
-    fn mask_counter(counter: u64) -> u64 {
-        counter & ((1_u64 << COUNTER_WIDTH) - 1)
-    }
-
-    fn probe_writable_pci(links: &[QpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze()?;
-        }
-        Ok(())
-    }
-
-    fn program_links(links: &[QpiLink], group: QpiEventGroup) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze_and_reset()?;
-        }
-        for link in links {
-            link.unit.program(group)?;
-        }
-        Ok(())
-    }
-
-    fn queue_latency_seconds(
-        occupancy: &QpiEventMeasurement,
-        inserts: &QpiEventMeasurement,
-        clockticks: &QpiEventMeasurement,
-    ) -> f64 {
-        let occupancy = scale_measurement_to_enabled(occupancy);
-        let enabled = inserts.enabled;
-        let inserts = scale_measurement_to_enabled(inserts);
-        let clockticks = scale_measurement_to_enabled(clockticks);
-        if inserts == 0 || clockticks == 0 {
-            return 0.0;
-        }
-
-        occupancy as f64 / inserts as f64 * enabled.as_secs_f64() / clockticks as f64
-    }
-
-    fn read_links(
-        links: &[QpiLink],
-        measurement: QpiMeasurement,
-        measurements: &mut QpiMeasurementAccumulator,
-    ) -> Result<(), String> {
-        for link in links {
-            let reading = link.unit.read()?;
-            for counter_index in 0..COUNTER_COUNT {
-                let event = measurement.group.events[counter_index];
-                measurements.add(
-                    link.scope,
-                    event.kind,
-                    reading.counters[counter_index],
-                    measurement,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn required_measurement(
-        measurements: &BTreeMap<QpiEventKind, QpiEventMeasurement>,
-        kind: QpiEventKind,
-    ) -> Result<&QpiEventMeasurement, String> {
-        measurements
-            .get(&kind)
-            .ok_or_else(|| format!("QPI measurement {kind:?} is missing"))
-    }
-
-    fn scale_measurement_to_enabled(measurement: &QpiEventMeasurement) -> u64 {
-        scaled_value_to_enabled(measurement.value, measurement.enabled, measurement.running)
-    }
-
-    fn scaled_value_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-        if running.is_zero() {
-            return 0;
-        }
-
-        (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
-    }
-
-    fn traffic_metric(
-        scope: InterconnectScope,
-        direction: InterconnectDirection,
-        traffic: InterconnectTrafficClass,
-        measurement: &QpiEventMeasurement,
-        bytes_per_flit: Option<f64>,
-    ) -> InterconnectTrafficMetrics {
-        InterconnectTrafficMetrics {
-            bytes_per_second: bytes_per_flit.map(|bytes_per_flit| {
-                data_bytes_per_second(
-                    scale_measurement_to_enabled(measurement),
-                    bytes_per_flit,
-                    measurement.enabled,
-                )
-            }),
-            direction,
-            flits_per_second: event_rate(measurement),
-            scope,
-            traffic,
-        }
-    }
-
-    fn unfreeze_links(links: &[QpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.unfreeze()?;
-        }
-        Ok(())
+        links.sort_by_key(|(scope, _)| (scope.package_id, scope.link_id));
+        Ok(links)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        use crate::metal::pci::PciDevice;
+        use crate::metrics::interconnect::LinkMeasurements;
+        use crate::metrics::interconnect::tests::{config_file, scope};
+
+        #[test]
+        fn qpi_maps_reversed_ubox_packages_and_sparse_link_ids() {
+            for architecture in [
+                QpiArchitecture::Snb,
+                QpiArchitecture::Ivb,
+                QpiArchitecture::Hsx,
+                QpiArchitecture::Bdx,
+            ] {
+                let map = ubox::tests::fake_node_map(
+                    architecture.ubox(),
+                    &[0x7f, 0xff],
+                    &[1, 0],
+                    0b001_000,
+                    &[0, 1],
+                )
+                .unwrap();
+                let scopes = [scope(0), scope(1)];
+                let buses = link_buses(&scopes, &map, None).unwrap();
+                let &(device_id, id) = architecture.link_device_ids().last().unwrap();
+                let device = |bus| PciVendorDevice {
+                    device_id,
+                    location: PciLocation {
+                        group: 0,
+                        bus,
+                        device: 9,
+                        function: 2,
+                    },
+                };
+                let devices = [device(0x7f), device(0xff)];
+                let links = qpi_locations(architecture, &buses, &devices).unwrap();
+                assert_eq!(
+                    links,
+                    [
+                        (InterconnectScope::new(scopes[0], id), devices[1].location),
+                        (InterconnectScope::new(scopes[1], id), devices[0].location),
+                    ]
+                );
+                let error = qpi_locations(architecture, &buses, &[device(0x80)]).unwrap_err();
+                assert!(error.contains("0000:80:09.2"), "{error}");
+            }
+        }
+
+        #[tokio::test]
+        async fn cancelled_qpi_dwell_freezes_both_links_without_rotating() {
+            use std::task::{Context, Waker};
+
+            let architecture = QpiArchitecture::Snb;
+            let mut collector = QpiCollector {
+                architecture,
+                links: (0..2)
+                    .map(|id| Link {
+                        scope: InterconnectScope::new(scope(0), id),
+                        device: PciDevice::from_file(
+                            config_file(256, true),
+                            PciLocation {
+                                group: 0,
+                                bus: 0x7f,
+                                device: 8 + id as u8,
+                                function: 2,
+                            },
+                        ),
+                    })
+                    .collect(),
+                next_group: 3,
+            };
+            for link in &collector.links {
+                link.device.write_u32(0xe0, u32::MAX).unwrap();
+                link.device.write_u32(0xe4, u32::MAX).unwrap();
+            }
+            let mut sample = Box::pin(collector.sample(Duration::from_secs(3600)));
+            assert!(
+                sample
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(sample);
+            assert_eq!(collector.next_group, 3);
+            for link in &collector.links {
+                let device = &link.device;
+                assert_eq!(device.read_u32(0xf4).unwrap(), 0x10100);
+                assert_eq!(
+                    [0xd8, 0xdc, 0xe0, 0xe4].map(|offset| device.read_u32(offset).unwrap()),
+                    [0x42_0201, 0x42_0401, 0, 0]
+                );
+                device.write_u32(0xbc, 0xffff_0001).unwrap();
+                assert_eq!(
+                    architecture.registers().read(link).unwrap(),
+                    [0, 0, 0, 1 << 32]
+                );
+            }
+        }
 
         #[test]
         fn selects_architecture_device_ids() {
@@ -1612,31 +1596,90 @@ mod qpi_common {
             );
         }
 
+        const SCOPE: InterconnectScope = InterconnectScope {
+            die_group_id: None,
+            die_id: None,
+            link_id: 1,
+            package_id: 0,
+        };
+
         #[test]
-        fn sandy_and_ivy_use_g0_rx_group() {
-            assert_eq!(QpiArchitecture::Snb.event_groups().len(), 7);
-            assert_eq!(QpiArchitecture::Ivb.event_groups().len(), 7);
+        fn sandy_and_ivy_count_rx_data_and_headers_only_in_g0() {
+            for architecture in [QpiArchitecture::Snb, QpiArchitecture::Ivb] {
+                assert_eq!(architecture.event_groups().len(), 4);
+                let rx = architecture
+                    .event_groups()
+                    .iter()
+                    .flat_map(|group| group.events)
+                    .filter(|event| {
+                        matches!(
+                            event.kind,
+                            QpiEventKind::RxDataFlits | QpiEventKind::RxNonDataFlits
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    rx,
+                    [
+                        QpiEventSpec::new(QpiEventKind::RxDataFlits, 0x01, 0x02, false),
+                        QpiEventSpec::new(QpiEventKind::RxNonDataFlits, 0x01, 0x04, false),
+                    ]
+                );
+            }
             assert_eq!(QpiArchitecture::Hsx.event_groups().len(), 6);
             assert_eq!(QpiArchitecture::Bdx.event_groups().len(), 6);
         }
 
         #[test]
-        fn sandy_and_ivy_include_g0_and_extended_rx_flits() {
-            for architecture in [QpiArchitecture::Snb, QpiArchitecture::Ivb] {
-                assert!(
-                    architecture
-                        .event_groups()
-                        .iter()
-                        .flat_map(|group| group.events)
-                        .any(|event| event.kind == QpiEventKind::RxDataFlits && !event.ext)
-                );
-                assert!(
-                    architecture
-                        .event_groups()
-                        .iter()
-                        .flat_map(|group| group.events)
-                        .any(|event| event.kind == QpiEventKind::RxDataFlits && event.ext)
-                );
+        fn steady_drs_and_ncb_payloads_and_protocol_headers_are_counted_once() {
+            for architecture in [
+                QpiArchitecture::Snb,
+                QpiArchitecture::Ivb,
+                QpiArchitecture::Hsx,
+                QpiArchitecture::Bdx,
+            ] {
+                let mut measurements = LinkMeasurements::new();
+                for group in architecture.event_groups() {
+                    // One second of the same traffic, as seen by each selector.
+                    let counts =
+                        group
+                            .events
+                            .map(|event| match (event.ext, event.event, event.umask) {
+                                (false, 0x01, 0x02) => 100 + 50,
+                                (true, 0x02, 0x08) => 100,
+                                (true, 0x03, 0x04) => 50,
+                                (false, 0x01, 0x04) => 20 + 10 + 5,
+                                (true, 0x02, 0x10) => 20,
+                                (true, 0x03, 0x08) => 10,
+                                (true, 0x02, 0x01) => 5,
+                                (false, 0x00, 0x02) => 17,
+                                (false, 0x00, 0x04) => 9,
+                                _ => 0,
+                            });
+                    measurements.add(
+                        SCOPE,
+                        group.events,
+                        counts,
+                        Duration::from_secs(1),
+                        QpiEventSpec::unused(),
+                    );
+                }
+                let metrics =
+                    QpiMetrics::from_rates(measurements.into_rates(|event| event.kind)).unwrap();
+                let [tx, tx_headers, rx, rx_headers] = metrics.traffic.as_slice() else {
+                    panic!("missing traffic for {architecture:?}")
+                };
+                assert_eq!(rx.direction, InterconnectDirection::Rx);
+                assert_eq!(rx.traffic, InterconnectTrafficClass::Data);
+                assert_eq!(rx.flits_per_second, 150.0, "{architecture:?}");
+                assert_eq!(rx.bytes_per_second, Some(1_200.0));
+                assert_eq!(rx_headers.traffic, InterconnectTrafficClass::NonData);
+                assert_eq!(rx_headers.flits_per_second, 35.0);
+                assert_eq!(rx_headers.bytes_per_second, None);
+                assert_eq!(tx.bytes_per_second, Some(136.0));
+                assert_eq!(tx_headers.flits_per_second, 9.0);
+                assert_eq!(metrics.queues[0].latency_seconds, 0.0);
+                assert_eq!(metrics.power_states[0].ratio, 0.0);
             }
         }
 
@@ -1653,21 +1696,62 @@ mod qpi_common {
 
         #[test]
         fn merged_split_events_sum_rates() {
-            let mut measurement = QpiEventMeasurement {
-                enabled: Duration::from_secs(4),
-                running: Duration::from_secs(1),
-                value: 10,
-            };
+            let mut measurements = LinkMeasurements::new();
+            let split = HSX_BDX_QPI_EVENT_GROUPS[3].events;
+            for (counts, ms) in [([1, 2, 0, 0], 400), ([9, 18, 0, 0], 600)] {
+                measurements.add(
+                    SCOPE,
+                    split,
+                    counts,
+                    Duration::from_millis(ms),
+                    QpiEventSpec::unused(),
+                );
+            }
+            assert_eq!(
+                measurements.into_rates(|event| event.kind)[&SCOPE][&QpiEventKind::RxDataFlits],
+                30.0
+            );
+        }
 
-            measurement.add(20, Duration::from_secs(4), Duration::from_secs(1));
-
-            assert_eq!(event_rate(&measurement), 30.0);
+        #[test]
+        fn split_classes_and_queues_use_their_own_fractional_rates() {
+            let mut measurements = LinkMeasurements::new();
+            let readings = [
+                ([2, 1, 0, 1], 400),
+                ([1, 1, 1, 1], 800),
+                ([1, 1, 0, 0], 800),
+                ([1, 2, 1, 1], 400),
+                ([1, 1, 1, 1], 800),
+                ([1, 0, 0, 0], 800),
+            ];
+            for (group, (counts, ms)) in HSX_BDX_QPI_EVENT_GROUPS.iter().zip(readings) {
+                measurements.add(
+                    SCOPE,
+                    group.events,
+                    counts,
+                    Duration::from_millis(ms),
+                    QpiEventSpec::unused(),
+                );
+            }
+            let metrics =
+                QpiMetrics::from_rates(measurements.into_rates(|event| event.kind)).unwrap();
+            assert_eq!(metrics.links[0].frequency_hz, 5.0);
+            assert_eq!(metrics.traffic[2].flits_per_second, 7.5);
+            assert_eq!(metrics.traffic[2].bytes_per_second, Some(60.0));
+            assert_eq!(metrics.traffic[3].flits_per_second, 11.25);
+            assert_eq!(metrics.power_states[0].ratio, 0.5);
+            assert_eq!(metrics.power_states[1].ratio, 0.25);
+            assert_eq!(metrics.queues[0].inserts_per_second, 1.25);
+            assert_eq!(metrics.queues[0].occupancy_flits, 0.25);
+            assert_eq!(metrics.queues[0].latency_seconds, 0.2);
         }
 
         #[test]
         fn ivy_box_control_drops_freeze_enable_bit() {
-            assert_eq!(QpiArchitecture::Ivb.unit_freeze(), UNIT_FREEZE_BIT);
-            assert_eq!(QpiArchitecture::Ivb.unit_unfreeze(), 0);
+            let unit = QpiArchitecture::Ivb.registers().unit;
+            assert_eq!(unit.freeze, 0x100);
+            assert_eq!(unit.freeze_and_reset, 0x103);
+            assert_eq!(unit.unfreeze, 0);
         }
 
         #[test]
@@ -1677,11 +1761,10 @@ mod qpi_common {
                 QpiArchitecture::Hsx,
                 QpiArchitecture::Bdx,
             ] {
-                assert_eq!(
-                    architecture.unit_freeze(),
-                    UNIT_FREEZE_BIT | UNIT_FREEZE_ENABLE_BIT
-                );
-                assert_eq!(architecture.unit_unfreeze(), UNIT_FREEZE_ENABLE_BIT);
+                let unit = architecture.registers().unit;
+                assert_eq!(unit.freeze, 0x10100);
+                assert_eq!(unit.freeze_and_reset, 0x10103);
+                assert_eq!(unit.unfreeze, 0x10000);
             }
         }
 
@@ -1690,44 +1773,58 @@ mod qpi_common {
             let clockticks = QpiEventSpec::new(QpiEventKind::Clockticks, 0x14, 0x02, false);
             let drs_data = QpiEventSpec::new(QpiEventKind::RxDataFlits, 0x02, 0x08, true);
 
+            assert_eq!(counter_control(clockticks), 0x42_0214);
+            assert_eq!(counter_control(drs_data), 0x62_0802);
             assert_eq!(
-                counter_control(clockticks),
-                0x14 | (0x02 << 8) | (1 << 17) | (1 << 22)
-            );
-            assert_eq!(
-                counter_control(drs_data),
-                0x02 | (0x08 << 8) | COUNTER_EVENT_EXT_BIT | (1 << 17) | (1 << 22)
+                counter_control(QpiEventSpec {
+                    kind: QpiEventKind::Unused,
+                    ..drs_data
+                }),
+                0
             );
         }
 
         #[test]
-        fn derives_link_power_and_queue_metrics() {
-            let scope = InterconnectScope {
-                die_group_id: None,
-                die_id: None,
-                link_id: 1,
-                package_id: 0,
-            };
-            let mut measurements = BTreeMap::new();
-            measurements.insert(
-                scope,
-                BTreeMap::from([
-                    (QpiEventKind::Clockticks, measurement(1_000, 1)),
-                    (QpiEventKind::TxDataFlits, measurement(200, 1)),
-                    (QpiEventKind::TxNonDataFlits, measurement(100, 1)),
-                    (QpiEventKind::RxDataFlits, measurement(300, 1)),
-                    (QpiEventKind::RxNonDataFlits, measurement(150, 1)),
-                    (QpiEventKind::L1PowerCycles, measurement(50, 1)),
-                    (QpiEventKind::TxL0pPowerCycles, measurement(100, 1)),
-                    (QpiEventKind::RxL0pPowerCycles, measurement(200, 1)),
-                    (QpiEventKind::TxQueueInserts, measurement(25, 1)),
-                    (QpiEventKind::TxQueueOccupancy, measurement(250, 1)),
-                    (QpiEventKind::RxQueueInserts, measurement(50, 1)),
-                    (QpiEventKind::RxQueueOccupancy, measurement(100, 1)),
-                ]),
-            );
+        fn qpi_rx_control_words_preserve_g0_and_extended_split_groups() {
+            for architecture in [QpiArchitecture::Snb, QpiArchitecture::Ivb] {
+                assert_eq!(
+                    architecture.event_groups()[3].events.map(counter_control),
+                    [0x42_0201, 0x42_0401, 0, 0]
+                );
+            }
+            for architecture in [QpiArchitecture::Hsx, QpiArchitecture::Bdx] {
+                let groups = architecture.event_groups();
+                assert_eq!(
+                    [3, 4, 5].map(|index| groups[index].events.map(counter_control)),
+                    [
+                        [0x62_0802, 0x62_0403, 0x62_1002, 0x62_0803],
+                        [0x62_0102, 0x62_0602, 0x62_0103, 0x62_0203],
+                        [0x62_1003, 0, 0, 0],
+                    ]
+                );
+            }
+        }
 
-            let metrics = QpiMetrics::from_measurements(measurements).unwrap();
+        #[test]
+        fn derives_link_power_and_queue_metrics() {
+            let mut measurements = LinkMeasurements::new();
+            let counts = [
+                [1_000, 200, 100, 50],
+                [25, 250, 50, 100],
+                [200, 100, 0, 0],
+                [300, 150, 0, 0],
+            ];
+            for (group, counts) in SNB_IVB_QPI_EVENT_GROUPS.iter().zip(counts) {
+                measurements.add(
+                    SCOPE,
+                    group.events,
+                    counts,
+                    Duration::from_secs(1),
+                    QpiEventSpec::unused(),
+                );
+            }
+            let metrics =
+                QpiMetrics::from_rates(measurements.into_rates(|event| event.kind)).unwrap();
 
             assert_eq!(metrics.links[0].frequency_hz, 1_000.0);
             assert_eq!(metrics.traffic[0].bytes_per_second, Some(1_600.0));
@@ -1737,55 +1834,32 @@ mod qpi_common {
             assert_eq!(metrics.queues[0].occupancy_flits, 0.1);
             assert_eq!(metrics.queues[0].latency_seconds, 0.002);
         }
-
-        fn measurement(value: u64, seconds: u64) -> QpiEventMeasurement {
-            QpiEventMeasurement {
-                enabled: Duration::from_secs(seconds),
-                running: Duration::from_secs(seconds),
-                value,
-            }
-        }
     }
 }
 
 mod upi_common {
-    use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::arch::{Architecture, IntelServerCpuModel};
     use crate::metal;
-    use crate::metal::pci::{PciBus, PciDevice};
+    use crate::metal::arch::skx::pmon;
+    use crate::metal::pci::{PciBus, PciDeviceSpec, PciLocation};
+    use crate::metal::ubox::{self, UboxNodeMap, UboxSpec};
+    use crate::metrics::common::ratio_f64;
     use crate::metrics::interconnect::{
-        InterconnectDirection, InterconnectLinkMetrics, InterconnectPowerState,
-        InterconnectPowerStateMetrics, InterconnectScope, InterconnectTrafficClass,
-        InterconnectTrafficMetrics, data_bytes_per_second, events_per_second, ratio,
+        COUNTER_COUNT, EventGroup, InterconnectDirection, InterconnectLinkMetrics,
+        InterconnectPowerState, InterconnectPowerStateMetrics, InterconnectScope,
+        InterconnectTrafficClass, InterconnectTrafficMetrics, Link, LinkRates, LinkRegisters,
+        check_links, link_buses, link_packages, open_links, traffic_metric,
     };
-    use crate::metrics::uncore::skx::{UncoreLeader, UncoreScope, uncore_leaders};
+    use crate::metrics::uncore::skx::{UncoreScope, uncore_leaders};
+    use crate::metrics::uncore::spr_pmon;
 
-    const COUNTER_COUNT: usize = 4;
-    const COUNTER_ENABLE_BIT: u32 = 1 << 22;
-    const COUNTER_RESET_BIT: u32 = 1 << 17;
-    const COUNTER_WIDTH: u32 = 48;
-    const GENERIC_UNIT_COUNTER_RESET_BIT: u32 = 1 << 9;
-    const GENERIC_UNIT_CONTROL_RESET_BIT: u32 = 1 << 8;
-    const GENERIC_UNIT_FREEZE_BIT: u32 = 1 << 0;
-    const ICX_UPI_BOX_CONTROL_OFFSET: u64 = 0x318;
-    const ICX_UPI_CONTROL_BASE: u64 = 0x350;
-    const ICX_UPI_COUNTER_BASE: u64 = 0x320;
-    const SKX_GID_OFFSET: u64 = 0xd4;
-    const SKX_NODE_ID_OFFSET: u64 = 0xc0;
-    const SKX_UPI_BOX_CONTROL_OFFSET: u64 = 0x378;
-    const SKX_UPI_CONTROL_BASE: u64 = 0x350;
-    const SKX_UPI_COUNTER_BASE: u64 = 0x318;
-    const SPR_UPI_BOX_CONTROL_OFFSET: u64 = 0x318;
-    const SPR_UPI_CONTROL_BASE: u64 = 0x350;
-    const SPR_UPI_COUNTER_BASE: u64 = 0x320;
     const UPI_DATA_BYTES_PER_FLIT: f64 = 64.0 / 9.0;
-    const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-    const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-    const UNIT_FREEZE_BIT: u32 = 1 << 8;
 
-    const UPI_PUBLIC_EVENT_GROUPS: [UpiEventGroup; 3] = [
+    type UpiEventGroup = EventGroup<UpiEventSpec>;
+
+    const COMMON_UPI_EVENT_GROUPS: [UpiEventGroup; 2] = [
         UpiEventGroup {
             events: [
                 UpiEventSpec::new(UpiEventKind::Clockticks, 0x01, 0x00),
@@ -1802,6 +1876,11 @@ mod upi_common {
                 UpiEventSpec::unused(),
             ],
         },
+    ];
+
+    const UPI_PUBLIC_EVENT_GROUPS: [UpiEventGroup; 3] = [
+        COMMON_UPI_EVENT_GROUPS[0],
+        COMMON_UPI_EVENT_GROUPS[1],
         UpiEventGroup {
             events: [
                 UpiEventSpec::new(UpiEventKind::TxL0pPowerCycles, 0x27, 0x00),
@@ -1813,45 +1892,12 @@ mod upi_common {
     ];
 
     const UPI_ICX_EVENT_GROUPS: [UpiEventGroup; 3] = [
-        UpiEventGroup {
-            events: [
-                UpiEventSpec::new(UpiEventKind::Clockticks, 0x01, 0x00),
-                UpiEventSpec::new(UpiEventKind::TxDataFlits, 0x02, 0x0f),
-                UpiEventSpec::new(UpiEventKind::RxDataFlits, 0x03, 0x0f),
-                UpiEventSpec::new(UpiEventKind::L1PowerCycles, 0x21, 0x00),
-            ],
-        },
-        UpiEventGroup {
-            events: [
-                UpiEventSpec::new(UpiEventKind::TxNonDataFlits, 0x02, 0x97),
-                UpiEventSpec::new(UpiEventKind::RxNonDataFlits, 0x03, 0x97),
-                UpiEventSpec::unused(),
-                UpiEventSpec::unused(),
-            ],
-        },
+        COMMON_UPI_EVENT_GROUPS[0],
+        COMMON_UPI_EVENT_GROUPS[1],
         UpiEventGroup {
             events: [
                 UpiEventSpec::new(UpiEventKind::TxL0pPowerCycles, 0x27, 0x00),
                 UpiEventSpec::unused(),
-                UpiEventSpec::unused(),
-                UpiEventSpec::unused(),
-            ],
-        },
-    ];
-
-    const UPI_SPR_EVENT_GROUPS: [UpiEventGroup; 2] = [
-        UpiEventGroup {
-            events: [
-                UpiEventSpec::new(UpiEventKind::Clockticks, 0x01, 0x00),
-                UpiEventSpec::new(UpiEventKind::TxDataFlits, 0x02, 0x0f),
-                UpiEventSpec::new(UpiEventKind::RxDataFlits, 0x03, 0x0f),
-                UpiEventSpec::new(UpiEventKind::L1PowerCycles, 0x21, 0x00),
-            ],
-        },
-        UpiEventGroup {
-            events: [
-                UpiEventSpec::new(UpiEventKind::TxNonDataFlits, 0x02, 0x97),
-                UpiEventSpec::new(UpiEventKind::RxNonDataFlits, 0x03, 0x97),
                 UpiEventSpec::unused(),
                 UpiEventSpec::unused(),
             ],
@@ -1877,31 +1923,24 @@ mod upi_common {
             }
         }
 
-        const fn box_control_base(self) -> u64 {
-            match self {
-                Self::Emr | Self::Spr => SPR_UPI_BOX_CONTROL_OFFSET,
-                Self::Icx => ICX_UPI_BOX_CONTROL_OFFSET,
-                Self::Skx => SKX_UPI_BOX_CONTROL_OFFSET,
-            }
-        }
-
-        const fn control_base(self) -> u64 {
-            match self {
-                Self::Emr | Self::Spr => SPR_UPI_CONTROL_BASE,
-                Self::Icx => ICX_UPI_CONTROL_BASE,
-                Self::Skx => SKX_UPI_CONTROL_BASE,
-            }
-        }
-
-        const fn control_stride(self) -> u64 {
-            8
-        }
-
-        const fn counter_base(self) -> u64 {
-            match self {
-                Self::Emr | Self::Spr => SPR_UPI_COUNTER_BASE,
-                Self::Icx => ICX_UPI_COUNTER_BASE,
-                Self::Skx => SKX_UPI_COUNTER_BASE,
+        fn registers(self) -> LinkRegisters {
+            let (box_control, counter_base) = match self {
+                Self::Skx => (0x378, 0x318),
+                Self::Icx | Self::Spr | Self::Emr => (0x318, 0x320),
+            };
+            LinkRegisters {
+                unit: match self {
+                    // SKX/ICX UPI omits the reserved PMON bits at 16 and 17.
+                    Self::Icx | Self::Skx => pmon::PLAIN_UNIT,
+                    Self::Emr | Self::Spr => pmon::UnitControl {
+                        freeze: spr_pmon::UNIT_FREEZE,
+                        freeze_and_reset: spr_pmon::UNIT_FREEZE_AND_RESET,
+                        unfreeze: spr_pmon::UNIT_UNFREEZE,
+                    },
+                },
+                box_control,
+                controls: [0x350, 0x358, 0x360, 0x368],
+                counters: [0, 8, 16, 24].map(|offset| counter_base + offset),
             }
         }
 
@@ -1915,7 +1954,7 @@ mod upi_common {
 
         const fn event_groups(self) -> &'static [UpiEventGroup] {
             match self {
-                Self::Emr | Self::Spr => &UPI_SPR_EVENT_GROUPS,
+                Self::Emr | Self::Spr => &COMMON_UPI_EVENT_GROUPS,
                 Self::Icx => &UPI_ICX_EVENT_GROUPS,
                 Self::Skx => &UPI_PUBLIC_EVENT_GROUPS,
             }
@@ -1938,45 +1977,18 @@ mod upi_common {
             }
         }
 
-        const fn unit_freeze(self) -> u32 {
+        const fn ubox(self) -> UboxSpec {
             match self {
-                Self::Emr | Self::Spr => GENERIC_UNIT_FREEZE_BIT,
-                Self::Icx | Self::Skx => UNIT_FREEZE_BIT,
-            }
-        }
-
-        const fn unit_freeze_and_reset(self) -> u32 {
-            match self {
-                Self::Emr | Self::Spr => {
-                    GENERIC_UNIT_FREEZE_BIT
-                        | GENERIC_UNIT_CONTROL_RESET_BIT
-                        | GENERIC_UNIT_COUNTER_RESET_BIT
-                }
-                Self::Icx | Self::Skx => {
-                    UNIT_FREEZE_BIT | UNIT_CONTROL_RESET_BIT | UNIT_COUNTER_RESET_BIT
-                }
-            }
-        }
-
-        const fn unit_unfreeze(self) -> u32 {
-            0
-        }
-
-        /// The UBOX that maps Skylake-SP and Ice Lake-SP UPI buses to
-        /// packages; Sapphire Rapids and Emerald Rapids read theirs by
-        /// `ubox_device_id`.
-        const fn ubox(self) -> Option<metal::ubox::UboxSpec> {
-            match self {
-                Self::Icx => Some(metal::ubox::ICE_LAKE_UBOX),
-                Self::Skx => Some(metal::ubox::SKYLAKE_UBOX),
-                Self::Emr | Self::Spr => None,
-            }
-        }
-
-        const fn ubox_device_id(self) -> Option<u16> {
-            match self {
-                Self::Emr | Self::Spr => Some(0x3250),
-                Self::Icx | Self::Skx => None,
+                Self::Icx => ubox::ICE_LAKE_UBOX,
+                Self::Skx => ubox::SKYLAKE_UBOX,
+                Self::Emr | Self::Spr => UboxSpec {
+                    // Only the UBOX's own bus is used on SPR/EMR.
+                    bus_fill: ubox::BusFill::FromAbove,
+                    device_id: 0x3250,
+                    name: self.name(),
+                    node_id_offset: 0xc0,
+                    node_map_offset: 0xd4,
+                },
             }
         }
     }
@@ -1994,7 +2006,7 @@ mod upi_common {
         Unused,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct UpiEventSpec {
         event: u8,
         kind: UpiEventKind,
@@ -2011,11 +2023,6 @@ mod upi_common {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct UpiEventGroup {
-        events: [UpiEventSpec; COUNTER_COUNT],
-    }
-
     #[derive(Clone, Debug, serde::Serialize)]
     pub struct UpiMetrics {
         pub links: Vec<InterconnectLinkMetrics>,
@@ -2024,24 +2031,26 @@ mod upi_common {
     }
 
     impl UpiMetrics {
-        fn from_measurements(
-            measurements: BTreeMap<InterconnectScope, BTreeMap<UpiEventKind, UpiEventMeasurement>>,
-        ) -> Result<Self, String> {
-            let mut links = Vec::with_capacity(measurements.len());
+        fn from_rates(rates: LinkRates<UpiEventKind>) -> Result<Self, String> {
+            let mut links = Vec::with_capacity(rates.len());
             let mut power_states = Vec::new();
             let mut traffic = Vec::new();
 
-            for (scope, measurements) in measurements {
-                let clockticks = required_measurement(&measurements, UpiEventKind::Clockticks)?;
-                let tx_data = required_measurement(&measurements, UpiEventKind::TxDataFlits)?;
-                let tx_non_data =
-                    required_measurement(&measurements, UpiEventKind::TxNonDataFlits)?;
-                let rx_data = required_measurement(&measurements, UpiEventKind::RxDataFlits)?;
-                let rx_non_data =
-                    required_measurement(&measurements, UpiEventKind::RxNonDataFlits)?;
+            for (scope, rates) in rates {
+                let rate = |kind| {
+                    rates
+                        .get(&kind)
+                        .copied()
+                        .ok_or_else(|| format!("UPI measurement {kind:?} is missing for {scope:?}"))
+                };
+                let clockticks = rate(UpiEventKind::Clockticks)?;
+                let tx_data = rate(UpiEventKind::TxDataFlits)?;
+                let tx_non_data = rate(UpiEventKind::TxNonDataFlits)?;
+                let rx_data = rate(UpiEventKind::RxDataFlits)?;
+                let rx_non_data = rate(UpiEventKind::RxNonDataFlits)?;
 
                 links.push(InterconnectLinkMetrics {
-                    frequency_hz: frequency_hz(clockticks),
+                    frequency_hz: clockticks,
                     scope,
                 });
                 traffic.push(traffic_metric(
@@ -2073,13 +2082,9 @@ mod upi_common {
                     None,
                 ));
 
-                let l1_cycles = required_measurement(&measurements, UpiEventKind::L1PowerCycles)?;
                 power_states.push(InterconnectPowerStateMetrics {
                     direction: None,
-                    ratio: ratio(
-                        scale_measurement_to_enabled(l1_cycles),
-                        scale_measurement_to_enabled(clockticks),
-                    ),
+                    ratio: ratio_f64(rate(UpiEventKind::L1PowerCycles)?, clockticks),
                     scope,
                     state: InterconnectPowerState::L1,
                 });
@@ -2088,13 +2093,10 @@ mod upi_common {
                     (InterconnectDirection::Rx, UpiEventKind::RxL0pPowerCycles),
                     (InterconnectDirection::Tx, UpiEventKind::TxL0pPowerCycles),
                 ] {
-                    if let Some(measurement) = measurements.get(&kind) {
+                    if let Some(&cycles) = rates.get(&kind) {
                         power_states.push(InterconnectPowerStateMetrics {
                             direction: Some(direction),
-                            ratio: ratio(
-                                scale_measurement_to_enabled(measurement),
-                                scale_measurement_to_enabled(clockticks),
-                            ),
+                            ratio: ratio_f64(cycles, clockticks),
                             scope,
                             state: InterconnectPowerState::L0p,
                         });
@@ -2113,7 +2115,7 @@ mod upi_common {
     #[derive(Debug)]
     pub struct UpiCollector {
         architecture: UpiArchitecture,
-        links: Vec<UpiLink>,
+        links: Vec<Link>,
         next_group: usize,
     }
 
@@ -2123,7 +2125,8 @@ mod upi_common {
             let architecture = UpiArchitecture::from_model(model)
                 .ok_or_else(|| format!("UPI collection is not supported for {model:?}"))?;
             let links = discover_links(architecture)?;
-            probe_writable_pci(&links)?;
+            let registers = architecture.registers();
+            links.iter().try_for_each(|link| registers.freeze(link))?;
 
             Ok(Self {
                 architecture,
@@ -2140,200 +2143,23 @@ mod upi_common {
                 ));
             }
 
-            let mut measurements = UpiMeasurementAccumulator::new();
             let event_groups = self.architecture.event_groups();
-            let group_count = event_groups.len();
-            let slice_duration = interval.div_f64(group_count as f64);
-
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                let group = event_groups[rotated_index];
-                program_links(&self.links, group)?;
-
-                let started_at = Instant::now();
-                unfreeze_links(&self.links)?;
-                tokio::time::sleep(slice_duration).await;
-                freeze_links(&self.links)?;
-
-                read_links(
+            let measurements = self
+                .architecture
+                .registers()
+                .measure(
                     &self.links,
-                    UpiMeasurement {
-                        enabled: interval,
-                        group,
-                        running: started_at.elapsed(),
-                    },
-                    &mut measurements,
-                )?;
-            }
+                    event_groups,
+                    self.next_group,
+                    interval,
+                    UpiEventSpec::unused(),
+                    |event| counter_control(self.architecture, event),
+                )
+                .await?;
 
-            self.rotate_group();
-
-            UpiMetrics::from_measurements(measurements.into_measurements())
-        }
-
-        fn rotate_group(&mut self) {
-            self.next_group = (self.next_group + 1) % self.architecture.event_groups().len();
-        }
-    }
-
-    #[derive(Debug)]
-    struct UpiLink {
-        scope: InterconnectScope,
-        unit: UpiUnit,
-    }
-
-    #[derive(Debug)]
-    struct UpiUnit {
-        architecture: UpiArchitecture,
-        box_offset: u64,
-        device: PciDevice,
-    }
-
-    impl UpiUnit {
-        fn new(
-            architecture: UpiArchitecture,
-            location: metal::pci::PciLocation,
-            box_offset: u64,
-        ) -> Result<Self, String> {
-            Ok(Self {
-                architecture,
-                box_offset,
-                device: PciDevice::open(location)?,
-            })
-        }
-
-        fn freeze(&self) -> Result<(), String> {
-            self.device
-                .write_u32(self.box_control_offset(), self.architecture.unit_freeze())
-        }
-
-        fn freeze_and_reset(&self) -> Result<(), String> {
-            self.device.write_u32(
-                self.box_control_offset(),
-                self.architecture.unit_freeze_and_reset(),
-            )
-        }
-
-        fn program(&self, group: UpiEventGroup) -> Result<(), String> {
-            for (counter_index, event) in group.events.into_iter().enumerate() {
-                self.device.write_u32(
-                    self.control_offset(counter_index),
-                    counter_control(self.architecture, event),
-                )?;
-            }
-            Ok(())
-        }
-
-        fn read(&self) -> Result<UpiUnitReading, String> {
-            Ok(UpiUnitReading {
-                counters: [
-                    self.read_counter(0)?,
-                    self.read_counter(1)?,
-                    self.read_counter(2)?,
-                    self.read_counter(3)?,
-                ],
-            })
-        }
-
-        fn read_counter(&self, counter_index: usize) -> Result<u64, String> {
-            self.device
-                .read_u64(self.counter_offset(counter_index))
-                .map(mask_counter)
-        }
-
-        fn unfreeze(&self) -> Result<(), String> {
-            self.device
-                .write_u32(self.box_control_offset(), self.architecture.unit_unfreeze())
-        }
-
-        fn box_control_offset(&self) -> u64 {
-            self.box_offset + self.architecture.box_control_base()
-        }
-
-        fn control_offset(&self, counter_index: usize) -> u64 {
-            self.box_offset
-                + self.architecture.control_base()
-                + counter_index as u64 * self.architecture.control_stride()
-        }
-
-        fn counter_offset(&self, counter_index: usize) -> u64 {
-            self.box_offset + self.architecture.counter_base() + counter_index as u64 * 8
-        }
-
-        /// The end of the highest register the collector accesses.
-        fn config_end(&self) -> u64 {
-            (self.box_control_offset() + 4)
-                .max(self.control_offset(COUNTER_COUNT - 1) + 4)
-                .max(self.counter_offset(COUNTER_COUNT - 1) + 8)
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct UpiUnitReading {
-        counters: [u64; COUNTER_COUNT],
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct UpiEventMeasurement {
-        enabled: Duration,
-        running: Duration,
-        value: u64,
-    }
-
-    impl UpiEventMeasurement {
-        fn add(&mut self, value: u64, enabled: Duration, running: Duration) {
-            self.enabled += enabled;
-            self.running += running;
-            self.value += value;
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    struct UpiMeasurement {
-        enabled: Duration,
-        group: UpiEventGroup,
-        running: Duration,
-    }
-
-    #[derive(Debug, Default)]
-    struct UpiMeasurementAccumulator {
-        measurements: BTreeMap<InterconnectScope, BTreeMap<UpiEventKind, UpiEventMeasurement>>,
-    }
-
-    impl UpiMeasurementAccumulator {
-        fn new() -> Self {
-            Self::default()
-        }
-
-        fn add(
-            &mut self,
-            scope: InterconnectScope,
-            kind: UpiEventKind,
-            value: u64,
-            measurement: UpiMeasurement,
-        ) {
-            if kind == UpiEventKind::Unused {
-                return;
-            }
-
-            self.measurements
-                .entry(scope)
-                .or_default()
-                .entry(kind)
-                .and_modify(|event_measurement| {
-                    event_measurement.add(value, measurement.enabled, measurement.running)
-                })
-                .or_insert(UpiEventMeasurement {
-                    enabled: measurement.enabled,
-                    running: measurement.running,
-                    value,
-                });
-        }
-
-        fn into_measurements(
-            self,
-        ) -> BTreeMap<InterconnectScope, BTreeMap<UpiEventKind, UpiEventMeasurement>> {
-            self.measurements
+            let metrics = UpiMetrics::from_rates(measurements.into_rates(|event| event.kind))?;
+            self.next_group = (self.next_group + 1) % event_groups.len();
+            Ok(metrics)
         }
     }
 
@@ -2342,64 +2168,37 @@ mod upi_common {
             return 0;
         }
 
-        let raw = u32::from(event.event) | (u32::from(event.umask) << 8);
         match architecture {
-            UpiArchitecture::Emr | UpiArchitecture::Spr => raw,
+            UpiArchitecture::Emr | UpiArchitecture::Spr => {
+                spr_pmon::counter_control(event.event, event.umask)
+            }
             UpiArchitecture::Icx | UpiArchitecture::Skx => {
-                raw | COUNTER_RESET_BIT | COUNTER_ENABLE_BIT
+                pmon::counter_control(event.event, event.umask, false)
             }
         }
     }
 
-    fn discover_links(architecture: UpiArchitecture) -> Result<Vec<UpiLink>, String> {
-        let leaders = uncore_leaders()?;
-        let bus_scopes = upi_bus_scopes(architecture, &leaders)?;
-        let mut links = Vec::new();
-
-        for (device, function, link_id) in architecture.link_addresses().iter().copied() {
-            for bus_scope in &bus_scopes {
-                let location = metal::pci::PciLocation {
-                    bus: bus_scope.bus.bus,
-                    device,
-                    function,
-                    group: bus_scope.bus.group,
-                };
-                let Ok(device) = PciDevice::open_readonly(location) else {
-                    continue;
-                };
-                let Ok(vendor_device) = device.read_u32(0) else {
-                    continue;
-                };
-                let vendor_id = vendor_device & 0xffff;
-                let device_id = (vendor_device >> 16) as u16;
-                if vendor_id != 0x8086 || device_id != architecture.device_id() {
-                    continue;
-                }
-
-                links.push(UpiLink {
-                    scope: InterconnectScope::new(bus_scope.scope, link_id),
-                    unit: UpiUnit::new(architecture, location, 0)?,
-                });
-            }
-        }
-
-        let mut links = complete_links(architecture, links, |line| eprintln!("{line}"))?;
-        links.sort_by_key(|link| {
-            (
-                link.scope.package_id,
-                link.scope.die_group_id,
-                link.scope.die_id,
-                link.scope.link_id,
-            )
-        });
-
-        if links.is_empty() {
-            return Err(format!(
-                "failed to discover any {} UPI links",
-                architecture.name()
-            ));
-        }
-
+    fn discover_links(architecture: UpiArchitecture) -> Result<Vec<Link>, String> {
+        let name = format!("{} UPI", architecture.name());
+        let (scopes, map) = link_packages(
+            architecture.ubox(),
+            &uncore_leaders()?,
+            UboxNodeMap::discover,
+        )
+        .map_err(|error| format!("{name} UBOX mapping: {error}"))?;
+        let enumerated =
+            metal::pci::find_intel_devices_matching_device_id(architecture.device_id())?;
+        let locations = upi_locations(
+            architecture,
+            &scopes,
+            &map,
+            &enumerated,
+            metal::pci::probe_intel_device_matching_spec_on_bus,
+        )?;
+        let links = complete_links(architecture, open_links(locations)?, |line| {
+            eprintln!("{line}")
+        })?;
+        check_links(&name, &scopes, links.iter().map(|link| link.scope))?;
         Ok(links)
     }
 
@@ -2408,21 +2207,24 @@ mod upi_common {
     /// Xeon Gold 6230R, has the absent link's function with 256 bytes.
     fn complete_links(
         architecture: UpiArchitecture,
-        links: Vec<UpiLink>,
+        links: Vec<Link>,
         mut log: impl FnMut(String),
-    ) -> Result<Vec<UpiLink>, String> {
+    ) -> Result<Vec<Link>, String> {
         let mut complete = Vec::with_capacity(links.len());
+        let registers = architecture.registers();
+        let end = (registers.box_control + 4)
+            .max(registers.controls[COUNTER_COUNT - 1] + 4)
+            .max(registers.counters[COUNTER_COUNT - 1] + 8);
 
         for link in links {
-            let size = link.unit.device.config_size()?;
-            let end = link.unit.config_end();
+            let size = link.device.config_size()?;
             if size < end {
                 log(format!(
                     "ocellus: skipping {} UPI link {} of package {} at {}: its config space is {size} bytes, but the PMU registers end at 0x{end:x}",
                     architecture.name(),
                     link.scope.link_id,
                     link.scope.package_id,
-                    link.unit.device
+                    link.device
                 ));
                 continue;
             }
@@ -2432,281 +2234,262 @@ mod upi_common {
         Ok(complete)
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct UpiBusScope {
-        bus: PciBus,
-        scope: UncoreScope,
-    }
-
-    fn upi_bus_scopes(
+    fn upi_locations(
         architecture: UpiArchitecture,
-        leaders: &[UncoreLeader],
-    ) -> Result<Vec<UpiBusScope>, String> {
-        if let Some(ubox) = architecture.ubox() {
-            let scopes = leaders
-                .iter()
-                .map(|leader| leader.scope)
-                .collect::<Vec<_>>();
-            let package_ids = scopes
-                .iter()
-                .map(|scope| scope.package_id)
-                .collect::<Vec<_>>();
-            let node_map = metal::ubox::UboxNodeMap::discover(ubox, &package_ids)?;
-            let upi_buses =
-                metal::pci::find_intel_devices_matching_device_id(architecture.device_id())?
-                    .into_iter()
-                    .map(|location| PciBus {
-                        bus: location.bus,
-                        group: location.group,
-                    });
-
-            return node_map
-                .bus_packages(upi_buses)?
-                .into_iter()
-                .map(|(package_id, bus)| {
-                    Ok(UpiBusScope {
-                        bus,
-                        scope: metal::ubox::package_scope(&scopes, package_id, |scope| {
-                            scope.package_id
-                        })?,
-                    })
-                })
-                .collect();
-        }
-
-        let mut bus_scopes = Vec::new();
-
-        if let Some(ubox_device_id) = architecture.ubox_device_id() {
-            for location in metal::pci::find_intel_devices_matching_device_id(ubox_device_id)? {
-                let device = PciDevice::open_readonly(location)?;
-                let local_node_id = device.read_u32(SKX_NODE_ID_OFFSET)? & 0x7;
-                let node_mapping = device.read_u32(SKX_GID_OFFSET)?;
-                let logical_id =
-                logical_id_from_node_mapping(local_node_id, node_mapping).ok_or_else(|| {
-                    format!(
-                        "failed to map {} UBox local node id {local_node_id} through node mapping 0x{node_mapping:x} at {location}",
-                        architecture.name()
-                    )
-                })?;
-                let scope = leader_scope_for_logical_id(leaders, logical_id).ok_or_else(|| {
-                    format!(
-                        "failed to map {} UBox logical id {logical_id} to a CPU topology scope",
-                        architecture.name()
-                    )
-                })?;
-
-                bus_scopes.push(UpiBusScope {
-                    bus: PciBus {
-                        bus: location.bus,
-                        group: location.group,
-                    },
-                    scope,
-                });
-            }
-        }
-
-        if bus_scopes.is_empty() {
-            let mut upi_buses = Vec::<PciBus>::new();
-            for location in
-                metal::pci::find_intel_devices_matching_device_id(architecture.device_id())?
-            {
-                let bus = PciBus {
-                    bus: location.bus,
-                    group: location.group,
+        scopes: &[UncoreScope],
+        map: &UboxNodeMap,
+        enumerated: &[PciLocation],
+        mut probe: impl FnMut(PciDeviceSpec, PciBus) -> Result<Option<PciLocation>, String>,
+    ) -> Result<Vec<(InterconnectScope, PciLocation)>, String> {
+        let name = architecture.name();
+        let separate_links = match architecture {
+            UpiArchitecture::Icx | UpiArchitecture::Skx => Some(enumerated),
+            UpiArchitecture::Spr | UpiArchitecture::Emr => None,
+        };
+        let buses = link_buses(scopes, map, separate_links)
+            .map_err(|error| format!("{name} UPI bus mapping: {error}"))?;
+        let mut links = Vec::new();
+        for (bus, scope) in buses {
+            for &(device, function, link_id) in architecture.link_addresses() {
+                let spec = PciDeviceSpec {
+                    device,
+                    function,
+                    device_id: architecture.device_id(),
                 };
-                if !upi_buses.contains(&bus) {
-                    upi_buses.push(bus);
+                let location = spec.location(bus);
+                let present = probe(spec, bus).map_err(|error| {
+                    format!(
+                        "{name} UPI link {link_id} on package {} at PCI {location}: {error}",
+                        scope.package_id
+                    )
+                })?;
+                if let Some(location) = present {
+                    links.push((InterconnectScope::new(scope, link_id), location));
+                } else if enumerated.contains(&location) {
+                    return Err(format!(
+                        "{name} UPI link {link_id} at PCI {location} disappeared during discovery"
+                    ));
                 }
             }
-            upi_buses.sort_by_key(|bus| (bus.group, bus.bus));
-
-            for (index, bus) in upi_buses.into_iter().enumerate() {
-                let Some(leader) = leaders.get(index) else {
-                    break;
-                };
-                bus_scopes.push(UpiBusScope {
-                    bus,
-                    scope: leader.scope,
-                });
+        }
+        for location in enumerated {
+            if !links.iter().any(|(_, found)| found == location) {
+                return Err(format!(
+                    "unsupported {name} UPI link at PCI {location} (device ID 0x{:04x})",
+                    architecture.device_id()
+                ));
             }
         }
-
-        bus_scopes.sort_by_key(|bus_scope| {
-            (
-                bus_scope.scope.package_id,
-                bus_scope.scope.die_group_id,
-                bus_scope.scope.die_id,
-                bus_scope.bus.group,
-                bus_scope.bus.bus,
-            )
-        });
-        bus_scopes.dedup_by_key(|bus_scope| {
-            (
-                bus_scope.scope.package_id,
-                bus_scope.scope.die_group_id,
-                bus_scope.scope.die_id,
-            )
-        });
-
-        if bus_scopes.is_empty() {
-            return Err(format!(
-                "failed to discover any {} UPI package buses",
-                architecture.name()
-            ));
-        }
-
-        Ok(bus_scopes)
-    }
-
-    fn logical_id_from_node_mapping(local_node_id: u32, node_mapping: u32) -> Option<u32> {
-        (0..8).find(|logical_id| ((node_mapping >> (logical_id * 3)) & 0x7) == local_node_id)
-    }
-
-    fn leader_scope_for_logical_id(
-        leaders: &[UncoreLeader],
-        logical_id: u32,
-    ) -> Option<UncoreScope> {
-        leaders
-            .iter()
-            .map(|leader| leader.scope)
-            .find(|scope| scope.die_id == Some(logical_id))
-            .or_else(|| {
-                leaders
-                    .iter()
-                    .map(|leader| leader.scope)
-                    .find(|scope| scope.package_id == logical_id)
-            })
-    }
-
-    fn event_rate(measurement: &UpiEventMeasurement) -> f64 {
-        events_per_second(
-            scale_measurement_to_enabled(measurement),
-            measurement.enabled,
-        )
-    }
-
-    fn frequency_hz(measurement: &UpiEventMeasurement) -> f64 {
-        events_per_second(measurement.value, measurement.running)
-    }
-
-    fn freeze_links(links: &[UpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze()?;
-        }
-        Ok(())
-    }
-
-    fn mask_counter(counter: u64) -> u64 {
-        counter & ((1_u64 << COUNTER_WIDTH) - 1)
-    }
-
-    fn probe_writable_pci(links: &[UpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze()?;
-        }
-        Ok(())
-    }
-
-    fn program_links(links: &[UpiLink], group: UpiEventGroup) -> Result<(), String> {
-        for link in links {
-            link.unit.freeze_and_reset()?;
-        }
-        for link in links {
-            link.unit.program(group)?;
-        }
-        Ok(())
-    }
-
-    fn read_links(
-        links: &[UpiLink],
-        measurement: UpiMeasurement,
-        measurements: &mut UpiMeasurementAccumulator,
-    ) -> Result<(), String> {
-        for link in links {
-            let reading = link.unit.read()?;
-            for counter_index in 0..COUNTER_COUNT {
-                let event = measurement.group.events[counter_index];
-                measurements.add(
-                    link.scope,
-                    event.kind,
-                    reading.counters[counter_index],
-                    measurement,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn required_measurement(
-        measurements: &BTreeMap<UpiEventKind, UpiEventMeasurement>,
-        kind: UpiEventKind,
-    ) -> Result<&UpiEventMeasurement, String> {
-        measurements
-            .get(&kind)
-            .ok_or_else(|| format!("UPI measurement {kind:?} is missing"))
-    }
-
-    fn scale_measurement_to_enabled(measurement: &UpiEventMeasurement) -> u64 {
-        if measurement.running.is_zero() {
-            return 0;
-        }
-
-        (measurement.value as f64 * measurement.enabled.as_secs_f64()
-            / measurement.running.as_secs_f64()) as u64
-    }
-
-    fn unfreeze_links(links: &[UpiLink]) -> Result<(), String> {
-        for link in links {
-            link.unit.unfreeze()?;
-        }
-        Ok(())
-    }
-
-    fn traffic_metric(
-        scope: InterconnectScope,
-        direction: InterconnectDirection,
-        traffic: InterconnectTrafficClass,
-        measurement: &UpiEventMeasurement,
-        bytes_per_flit: Option<f64>,
-    ) -> InterconnectTrafficMetrics {
-        InterconnectTrafficMetrics {
-            bytes_per_second: bytes_per_flit.map(|bytes_per_flit| {
-                data_bytes_per_second(
-                    scale_measurement_to_enabled(measurement),
-                    bytes_per_flit,
-                    measurement.enabled,
-                )
-            }),
-            direction,
-            flits_per_second: event_rate(measurement),
-            scope,
-            traffic,
-        }
+        Ok(links)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        use crate::metal::pci::PciDevice;
+        use crate::metal::ubox::tests::fake_node_map;
+        use crate::metrics::interconnect::LinkMeasurements;
+        use crate::metrics::interconnect::tests::{config_file, scope};
+
+        fn location(bus: u8, device: u8, function: u8) -> PciLocation {
+            PciLocation {
+                group: 0,
+                bus,
+                device,
+                function,
+            }
+        }
+
+        #[test]
+        fn maps_sparse_upi_links_by_ubox_and_keeps_the_platform_address_table() {
+            for (architecture, uboxes, buses, device, function, id) in [
+                (UpiArchitecture::Skx, [0x00, 0x80], [0x5d, 0xae], 16, 0, 2),
+                (UpiArchitecture::Icx, [0x7f, 0xff], [0x5d, 0xae], 4, 1, 2),
+                (UpiArchitecture::Spr, [0x7f, 0xff], [0x7f, 0xff], 4, 1, 3),
+                (UpiArchitecture::Emr, [0x7f, 0xff], [0x7f, 0xff], 4, 1, 3),
+            ] {
+                let map = fake_node_map(architecture.ubox(), &uboxes, &[1, 0], 0b001_000, &[0, 1])
+                    .unwrap();
+                // Die IDs are local to each package and can repeat.
+                let scopes = [0, 1].map(|id| UncoreScope {
+                    die_id: Some(0),
+                    ..scope(id)
+                });
+                let present = buses.map(|bus| location(bus, device, function));
+                let links = upi_locations(architecture, &scopes, &map, &present, |spec, bus| {
+                    assert_eq!(spec.device_id, architecture.device_id());
+                    let candidate = spec.location(bus);
+                    Ok(present.contains(&candidate).then_some(candidate))
+                })
+                .unwrap();
+                assert_eq!(
+                    links,
+                    [
+                        (InterconnectScope::new(scopes[0], id), present[1]),
+                        (InterconnectScope::new(scopes[1], id), present[0]),
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_ambiguous_or_unmapped_upi_buses_and_unsupported_functions() {
+            let architecture = UpiArchitecture::Skx;
+            let map = fake_node_map(architecture.ubox(), &[0x40], &[0], 0, &[0]).unwrap();
+            let mapped = location(0x5d, 14, 0);
+            for (other, reason) in [
+                (location(0x5e, 15, 0), "both map to package 0"),
+                (
+                    location(0x10, 14, 0),
+                    "no Skylake-SP UBOX maps PCI bus 0000:10",
+                ),
+                (
+                    location(0x5d, 17, 0),
+                    "unsupported Skylake/Cascade Lake UPI link at PCI 0000:5d:11.0",
+                ),
+            ] {
+                let error = upi_locations(
+                    architecture,
+                    &[scope(0)],
+                    &map,
+                    &[mapped, other],
+                    |spec, bus| Ok((spec.location(bus) == mapped).then_some(mapped)),
+                )
+                .unwrap_err();
+                assert!(error.contains(reason), "{error}");
+            }
+            let architecture = UpiArchitecture::Spr;
+            let map = fake_node_map(architecture.ubox(), &[0x7f], &[0], 0, &[0]).unwrap();
+            let error = upi_locations(
+                architecture,
+                &[scope(0)],
+                &map,
+                &[location(0x5d, 1, 1)],
+                |_, _| Ok(None),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("unsupported") && error.contains("0000:5d:01.1"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn later_upi_probe_failures_include_location_and_are_never_absence() {
+            let architecture = UpiArchitecture::Skx;
+            let map = fake_node_map(architecture.ubox(), &[0], &[0], 0, &[0]).unwrap();
+            let first = location(0x5d, 14, 0);
+            for reason in ["permission denied", "I/O error", "wrong device"] {
+                let error = upi_locations(
+                    architecture,
+                    &[scope(0)],
+                    &map,
+                    &[first],
+                    |spec, bus| match spec.device {
+                        14 => Ok(Some(spec.location(bus))),
+                        15 => Ok(None),
+                        _ if reason == "wrong device" => {
+                            spec.verify_on_bus(bus, 0x3441_8086)?;
+                            Ok(Some(spec.location(bus)))
+                        }
+                        _ => Err(reason.to_string()),
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    error.contains("UPI link 2 on package 0 at PCI 0000:5d:10.0"),
+                    "{error}"
+                );
+                let expected = if reason == "wrong device" {
+                    "expected Intel 8086:2058"
+                } else {
+                    reason
+                };
+                assert!(error.contains(expected), "{error}");
+            }
+            let error = upi_locations(architecture, &[scope(0)], &map, &[first], |_, _| Ok(None))
+                .unwrap_err();
+            assert!(error.contains("0000:5d:0e.0 disappeared"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn upi_cancel_and_read_failure_leave_no_rotated_or_stale_sample() {
+            use std::task::{Context, Waker};
+
+            let architecture = UpiArchitecture::Skx;
+            let mut collector = UpiCollector {
+                architecture,
+                links: vec![test_link(0, 4096), test_link(1, 4096)],
+                next_group: 0,
+            };
+            let mut sample = Box::pin(collector.sample(Duration::from_secs(3600)));
+            assert!(
+                sample
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(sample);
+            assert_eq!(collector.next_group, 0);
+            for link in &collector.links {
+                assert_eq!(link.device.read_u32(0x378).unwrap(), 0x100);
+                assert_eq!(
+                    [0x350, 0x358, 0x360, 0x368]
+                        .map(|offset| link.device.read_u32(offset).unwrap()),
+                    [0x42_0001, 0x42_0f02, 0x42_0f03, 0x42_0021]
+                );
+            }
+
+            // A write-only file allows setup and freeze but fails the second link's read.
+            let first = &collector.links[0];
+            first.device.write_u32(0x318, 99).unwrap();
+            first.device.write_u32(0x31c, 0xffff_0000).unwrap();
+            assert_eq!(architecture.registers().read(first).unwrap(), [99, 0, 0, 0]);
+            collector.links[1].device =
+                PciDevice::from_file(config_file(4096, false), location(0x5d, 15, 0));
+            let error = collector
+                .sample(Duration::from_millis(1))
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("read PCI 0000:5d:0f.0 offset 0x318"),
+                "{error}"
+            );
+            assert_eq!(collector.next_group, 0);
+            let first = &collector.links[0];
+            assert_eq!(first.device.read_u32(0x378).unwrap(), 0x100);
+            first.device.write_u32(0x318, 2).unwrap();
+            first.device.write_u32(0x330, 1).unwrap();
+            collector.links[1] = test_link(1, 4096);
+            let metrics = collector.sample(Duration::from_millis(1)).await.unwrap();
+            assert_eq!(collector.next_group, 1);
+            assert_eq!(metrics.power_states[0].ratio, 0.5);
+            assert_eq!(metrics.links[1].frequency_hz, 0.0);
+        }
+
         #[test]
         fn selects_architecture_register_maps() {
             assert_eq!(UpiArchitecture::Skx.device_id(), 0x2058);
-            assert_eq!(UpiArchitecture::Skx.box_control_base(), 0x378);
             assert_eq!(UpiArchitecture::Icx.device_id(), 0x3441);
-            assert_eq!(UpiArchitecture::Icx.box_control_base(), 0x318);
             assert_eq!(UpiArchitecture::Spr.device_id(), 0x3241);
             assert_eq!(UpiArchitecture::Emr.device_id(), 0x3241);
         }
 
         #[test]
         fn all_upi_architectures_use_offs8_control_stride() {
-            for architecture in [
-                UpiArchitecture::Skx,
-                UpiArchitecture::Icx,
-                UpiArchitecture::Spr,
-                UpiArchitecture::Emr,
+            for (architecture, box_control, counter_base) in [
+                (UpiArchitecture::Skx, 0x378, 0x318),
+                (UpiArchitecture::Icx, 0x318, 0x320),
+                (UpiArchitecture::Spr, 0x318, 0x320),
+                (UpiArchitecture::Emr, 0x318, 0x320),
             ] {
-                assert_eq!(architecture.control_stride(), 8);
+                let registers = architecture.registers();
+                assert_eq!(registers.box_control, box_control);
+                for index in 0..COUNTER_COUNT {
+                    assert_eq!(registers.controls[index], 0x350 + index as u64 * 8);
+                    assert_eq!(registers.counters[index], counter_base + index as u64 * 8);
+                }
             }
         }
 
@@ -2765,14 +2548,31 @@ mod upi_common {
         #[test]
         fn encodes_legacy_and_generic_counter_controls() {
             let event = UpiEventSpec::new(UpiEventKind::TxDataFlits, 0x02, 0x0f);
-            assert_eq!(
-                counter_control(UpiArchitecture::Skx, event),
-                0x02 | (0x0f << 8) | COUNTER_RESET_BIT | COUNTER_ENABLE_BIT
-            );
-            assert_eq!(
-                counter_control(UpiArchitecture::Spr, event),
-                0x02 | (0x0f << 8)
-            );
+            let unused = UpiEventSpec::new(UpiEventKind::Unused, 0x02, 0x0f);
+            for (architecture, expected) in [
+                (UpiArchitecture::Skx, 0x42_0f02),
+                (UpiArchitecture::Icx, 0x42_0f02),
+                (UpiArchitecture::Spr, 0x0f02),
+                (UpiArchitecture::Emr, 0x0f02),
+            ] {
+                assert_eq!(counter_control(architecture, event), expected);
+                assert_eq!(counter_control(architecture, unused), 0);
+            }
+        }
+
+        #[test]
+        fn upi_combines_resets_without_reserved_unit_bits() {
+            for (architecture, freeze, reset) in [
+                (UpiArchitecture::Skx, 0x100, 0x103),
+                (UpiArchitecture::Icx, 0x100, 0x103),
+                (UpiArchitecture::Spr, 0x001, 0x301),
+                (UpiArchitecture::Emr, 0x001, 0x301),
+            ] {
+                let unit = architecture.registers().unit;
+                assert_eq!(unit.freeze, freeze);
+                assert_eq!(unit.freeze_and_reset, reset);
+                assert_eq!(unit.unfreeze, 0);
+            }
         }
 
         #[test]
@@ -2783,27 +2583,42 @@ mod upi_common {
                 link_id: 0,
                 package_id: 0,
             };
-            let mut measurements = BTreeMap::new();
-            measurements.insert(
-                scope,
-                BTreeMap::from([
-                    (UpiEventKind::Clockticks, measurement(1_000, 1)),
-                    (UpiEventKind::TxDataFlits, measurement(900, 1)),
-                    (UpiEventKind::TxNonDataFlits, measurement(100, 1)),
-                    (UpiEventKind::RxDataFlits, measurement(450, 1)),
-                    (UpiEventKind::RxNonDataFlits, measurement(50, 1)),
-                    (UpiEventKind::L1PowerCycles, measurement(25, 1)),
-                    (UpiEventKind::TxL0pPowerCycles, measurement(100, 1)),
-                    (UpiEventKind::RxL0pPowerCycles, measurement(200, 1)),
-                ]),
-            );
-
-            let metrics = UpiMetrics::from_measurements(measurements).unwrap();
+            let mut measurements = LinkMeasurements::new();
+            let counts = [[1_000, 900, 450, 25], [100, 50, 0, 0], [100, 200, 0, 0]];
+            for (group, counts) in UPI_PUBLIC_EVENT_GROUPS.iter().zip(counts) {
+                measurements.add(
+                    scope,
+                    group.events,
+                    counts,
+                    Duration::from_secs(1),
+                    UpiEventSpec::unused(),
+                );
+            }
+            let metrics =
+                UpiMetrics::from_rates(measurements.into_rates(|event| event.kind)).unwrap();
 
             assert_eq!(metrics.links[0].frequency_hz, 1_000.0);
             assert_eq!(metrics.traffic[0].bytes_per_second, Some(6_400.0));
             assert_eq!(metrics.traffic[2].bytes_per_second, Some(3_200.0));
             assert_eq!(metrics.power_states.len(), 3);
+        }
+
+        #[test]
+        fn upi_config_space_must_include_the_last_register_byte() {
+            for (architecture, end) in [
+                (UpiArchitecture::Skx, 0x37c),
+                (UpiArchitecture::Icx, 0x36c),
+                (UpiArchitecture::Spr, 0x36c),
+                (UpiArchitecture::Emr, 0x36c),
+            ] {
+                let links = vec![test_link(0, end - 1), test_link(1, end)];
+                let mut skipped = Vec::new();
+                let complete =
+                    complete_links(architecture, links, |line| skipped.push(line)).unwrap();
+                assert_eq!(skipped.len(), 1);
+                assert_eq!(complete.len(), 1);
+                assert_eq!(complete[0].scope.link_id, 1);
+            }
         }
 
         #[test]
@@ -2831,54 +2646,67 @@ mod upi_common {
             );
         }
 
-        /// A Skylake-SP link on package 0 whose config space is a temporary
-        /// file of `size` bytes.
-        fn test_link(link_id: u32, size: usize) -> UpiLink {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "ocellus-upi-link-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&path, vec![0_u8; size]).unwrap();
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            std::fs::remove_file(&path).unwrap();
-
-            UpiLink {
+        fn test_link(link_id: u32, size: u64) -> Link {
+            Link {
                 scope: InterconnectScope {
                     die_group_id: None,
                     die_id: None,
                     link_id,
                     package_id: 0,
                 },
-                unit: UpiUnit {
-                    architecture: UpiArchitecture::Skx,
-                    box_offset: 0,
-                    device: PciDevice::from_file(
-                        file,
-                        metal::pci::PciLocation {
-                            bus: 0x5d,
-                            device: 14 + link_id as u8,
-                            function: 0,
-                            group: 0,
-                        },
-                    ),
-                },
+                device: PciDevice::from_file(
+                    config_file(size, true),
+                    location(0x5d, 14 + link_id as u8, 0),
+                ),
             }
         }
 
-        fn measurement(value: u64, seconds: u64) -> UpiEventMeasurement {
-            UpiEventMeasurement {
-                enabled: Duration::from_secs(seconds),
-                running: Duration::from_secs(seconds),
-                value,
+        #[test]
+        fn upi_rates_and_power_ratios_follow_each_link_and_group_window() {
+            let mut measurements = LinkMeasurements::new();
+            for (link_id, ms) in [(0, 2), (2, 400)] {
+                let scope = InterconnectScope {
+                    die_group_id: None,
+                    die_id: None,
+                    link_id,
+                    package_id: 1,
+                };
+                let readings = [
+                    ([2, 1, 3, 1], ms),
+                    ([1, 3, 99, 99], ms * 2),
+                    ([1, 1, 99, 99], ms * 2),
+                ];
+                for (group, (counts, ms)) in UPI_PUBLIC_EVENT_GROUPS.iter().zip(readings) {
+                    measurements.add(
+                        scope,
+                        group.events,
+                        counts,
+                        Duration::from_millis(ms),
+                        UpiEventSpec::unused(),
+                    );
+                }
             }
+            let metrics =
+                UpiMetrics::from_rates(measurements.into_rates(|event| event.kind)).unwrap();
+            assert_eq!(metrics.links[0].frequency_hz, 1_000.0);
+            assert_eq!(metrics.links[1].frequency_hz, 5.0);
+            assert_eq!(metrics.traffic[0].flits_per_second, 500.0);
+            assert_eq!(metrics.traffic[1].flits_per_second, 250.0);
+            assert_eq!(metrics.traffic[6].scope.link_id, 2);
+            assert_eq!(metrics.traffic[6].flits_per_second, 7.5);
+            assert_eq!(
+                metrics.traffic[6].bytes_per_second,
+                Some(7.5 * UPI_DATA_BYTES_PER_FLIT)
+            );
+            assert_eq!(metrics.traffic[7].flits_per_second, 3.75);
+            assert_eq!(
+                metrics
+                    .power_states
+                    .iter()
+                    .map(|state| state.ratio)
+                    .collect::<Vec<_>>(),
+                [0.5, 0.25, 0.25, 0.5, 0.25, 0.25]
+            );
         }
     }
 }

@@ -1,41 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-use crate::arch::{Architecture, IntelServerCpuModel};
+use super::control::{IMC_CONFIG_BOX, PciEventGroup, PciEventSpec};
+use super::measurement::{ChannelReading, EventMeasurement, record_channel, required_measurement};
+use super::{ImcGauge, register_gauges};
+use crate::arch::Architecture;
 use crate::metal;
 use crate::metal::pci::{PciBus, PciDevice, PciDeviceSpec, PciVendorDevice};
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
-use crate::metrics::common::{BYTES_PER_CACHE_LINE, DEFAULT_MAX_SLICE};
-use crate::metrics::uncore::hsx::{self, ConfigReading};
+use crate::metal::ubox::{UboxNodeMap, UboxSpec};
+use crate::metrics::common::measurement_schedule;
+use crate::metrics::uncore::config::{self, ConfigBox};
+use crate::metrics::uncore::hsx::{self, UNIT_CTL_OFFSET as SNB_IMC_UNIT_CTL_OFFSET, mask_counter};
+use crate::metrics::uncore::snb::SnbArchitecture as SnbImcArchitecture;
+use crate::metrics::uncore::timing::measure_units;
+use crate::metrics::uncore::{self, read_pci_counters};
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedBoxType, ProgrammedGroup,
-    UncoreCounts,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedBoxType, ProgrammedGroup, UncoreCounts,
 };
-
-const COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const COUNTER_OVERFLOW_ENABLE_BIT: u32 = 1 << 20;
-const COUNTER_RESET_BIT: u32 = 1 << 17;
-const FIXED_COUNTER_ENABLE_BIT: u32 = 1 << 22;
-const FIXED_COUNTER_RESET_BIT: u32 = 1 << 19;
-const SNB_IMC_COUNTER_WIDTH: u32 = 48;
-const SNB_IMC_CTL_OFFSETS: [u64; 4] = [0xd8, 0xdc, 0xe0, 0xe4];
-const SNB_IMC_CTR_OFFSETS: [u64; 4] = [0xa0, 0xa8, 0xb0, 0xb8];
-const SNB_IMC_DCLK_CTL_OFFSET: u64 = 0xf0;
-const SNB_IMC_DCLK_CTR_OFFSET: u64 = 0xd0;
-const SNB_IMC_UNIT_CTL_OFFSET: u64 = 0xf4;
-const UBOX_GID_OFFSET: u64 = 0x54;
-const UBOX_LOCAL_NODE_ID_OFFSET: u64 = 0x40;
-const UNIT_CONTROL_RESET_BIT: u32 = 1 << 0;
-const UNIT_COUNTER_RESET_BIT: u32 = 1 << 1;
-const UNIT_FREEZE_BIT: u32 = 1 << 8;
-const UNIT_FREEZE_ENABLE_BIT: u32 = 1 << 16;
-
-const FIXED_COUNTER_RESET_AND_ENABLE: u32 = FIXED_COUNTER_RESET_BIT | FIXED_COUNTER_ENABLE_BIT;
 
 const SNB_IMC_CHANNELS: [PciDeviceSpec; 4] = [
     PciDeviceSpec {
@@ -143,21 +127,7 @@ const IVB_IMC_EVENT_GROUPS: [SnbImcEventGroup; 3] = [
     },
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnbImcArchitecture {
-    Ivb,
-    Snb,
-}
-
 impl SnbImcArchitecture {
-    fn from_model(model: IntelServerCpuModel) -> Option<Self> {
-        match model {
-            IntelServerCpuModel::IvyTown => Some(Self::Ivb),
-            IntelServerCpuModel::SandyBridgeEp => Some(Self::Snb),
-            _ => None,
-        }
-    }
-
     const fn channel_specs(self) -> &'static [PciDeviceSpec] {
         match self {
             Self::Ivb => &IVB_IMC_CHANNELS,
@@ -165,47 +135,11 @@ impl SnbImcArchitecture {
         }
     }
 
-    const fn event_groups(self) -> &'static [SnbImcEventGroup] {
+    const fn imc_event_groups(self) -> &'static [SnbImcEventGroup] {
         match self {
             Self::Ivb => &IVB_IMC_EVENT_GROUPS,
             Self::Snb => &SNB_IMC_EVENT_GROUPS,
         }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Ivb => "Ivy Bridge-EP",
-            Self::Snb => "Sandy Bridge-EP",
-        }
-    }
-
-    const fn ubox_device_id(self) -> u16 {
-        match self {
-            Self::Ivb => 0x0e1e,
-            Self::Snb => 0x3ce0,
-        }
-    }
-
-    const fn unit_freeze(self) -> u32 {
-        UNIT_FREEZE_BIT | self.unit_freeze_enable()
-    }
-
-    const fn unit_freeze_and_reset(self) -> u32 {
-        self.unit_freeze_enable()
-            | UNIT_CONTROL_RESET_BIT
-            | UNIT_COUNTER_RESET_BIT
-            | UNIT_FREEZE_BIT
-    }
-
-    const fn unit_freeze_enable(self) -> u32 {
-        match self {
-            Self::Ivb => 0,
-            Self::Snb => UNIT_FREEZE_ENABLE_BIT,
-        }
-    }
-
-    const fn unit_unfreeze(self) -> u32 {
-        self.unit_freeze_enable()
     }
 }
 
@@ -243,7 +177,7 @@ pub struct SnbImcScopeMetrics {
 impl SnbImcScopeMetrics {
     fn from_measurements(
         scope: SnbImcScope,
-        measurements: &BTreeMap<SnbImcEventKind, SnbImcEventMeasurement>,
+        measurements: &BTreeMap<SnbImcEventKind, EventMeasurement>,
     ) -> Result<Self, String> {
         let activate = required_measurement(measurements, SnbImcEventKind::Activate)?;
         let page_miss_precharge =
@@ -258,17 +192,17 @@ impl SnbImcScopeMetrics {
             required_measurement(measurements, SnbImcEventKind::WpqNonEmpty)?;
 
         Ok(Self {
-            activate_commands_per_second: command_rate(activate),
-            frequency_hz: frequency_hz(read_insert),
-            page_miss_precharge_commands_per_second: command_rate(page_miss_precharge),
-            read_bytes_per_second: bytes_per_second(read_cas),
-            read_cas_commands_per_second: command_rate(read_cas),
-            rpq_non_empty_ratio: queue_cycle_ratio(read_queue_non_empty),
+            activate_commands_per_second: activate.rate(),
+            frequency_hz: read_insert.frequency_hz(),
+            page_miss_precharge_commands_per_second: page_miss_precharge.rate(),
+            read_bytes_per_second: read_cas.bytes_per_second(),
+            read_cas_commands_per_second: read_cas.rate(),
+            rpq_non_empty_ratio: read_queue_non_empty.per_cycle(),
             scope,
-            write_bytes_per_second: bytes_per_second(write_cas),
-            write_cas_commands_per_second: command_rate(write_cas),
-            wpq_full_ratio: queue_cycle_ratio(write_queue_full),
-            wpq_non_empty_ratio: queue_cycle_ratio(write_queue_non_empty),
+            write_bytes_per_second: write_cas.bytes_per_second(),
+            write_cas_commands_per_second: write_cas.rate(),
+            wpq_full_ratio: write_queue_full.per_cycle(),
+            wpq_non_empty_ratio: write_queue_non_empty.per_cycle(),
         })
     }
 }
@@ -280,7 +214,7 @@ pub struct SnbImcMetrics {
 
 impl SnbImcMetrics {
     fn from_measurements(
-        measurements: BTreeMap<SnbImcScope, BTreeMap<SnbImcEventKind, SnbImcEventMeasurement>>,
+        measurements: BTreeMap<SnbImcScope, BTreeMap<SnbImcEventKind, EventMeasurement>>,
     ) -> Result<Self, String> {
         let mut scopes = Vec::with_capacity(measurements.len());
 
@@ -326,56 +260,47 @@ impl SnbImcCollector {
             ));
         }
 
-        let mut measurements = SnbImcMeasurementAccumulator::new();
+        let mut measurements = BTreeMap::new();
         let channels = &self.channels;
 
-        for slice in self.schedule(interval) {
-            program_channels(channels, slice.group)?;
-
-            let started_at = Instant::now();
-            unfreeze_channels(channels)?;
-            tokio::time::sleep(slice.duration).await;
-            freeze_channels(channels)?;
-
-            read_channels(
+        for (group, duration) in self.schedule(interval) {
+            program_channels(channels, group)?;
+            let running = measure_units(
                 channels,
-                SnbImcMeasurement {
-                    enabled: interval,
-                    group: slice.group,
-                    running: started_at.elapsed(),
-                },
-                &mut measurements,
-            )?;
+                duration,
+                SnbImcChannel::unfreeze,
+                SnbImcChannel::freeze,
+            )
+            .await?;
+            for (index, (channel, time)) in channels.iter().zip(running).enumerate() {
+                record_channel(
+                    measurements.entry(channel.scope).or_default(),
+                    index,
+                    group.events.map(|event| (event.kind, event.aggregate)),
+                    channel.read()?,
+                    time,
+                );
+            }
         }
 
         self.rotate_group();
 
-        SnbImcMetrics::from_measurements(measurements.into_measurements())
+        SnbImcMetrics::from_measurements(measurements)
     }
 
     fn rotate_group(&mut self) {
-        self.next_group = (self.next_group + 1) % self.architecture.event_groups().len();
+        self.next_group = (self.next_group + 1) % self.architecture.imc_event_groups().len();
     }
 
-    fn schedule(&self, interval: Duration) -> Vec<SnbImcMeasurementSlice> {
-        let event_groups = self.architecture.event_groups();
-        let group_count = event_groups.len();
-        let round_count = measurement_round_count(interval, group_count);
-        let slice_count = group_count * round_count;
-        let slice_duration = interval.div_f64(slice_count as f64);
-        let mut slices = Vec::with_capacity(slice_count);
-
-        for _ in 0..round_count {
-            for group_index in 0..group_count {
-                let rotated_index = (self.next_group + group_index) % group_count;
-                slices.push(SnbImcMeasurementSlice {
-                    duration: slice_duration,
-                    group: event_groups[rotated_index],
-                });
-            }
-        }
-
-        slices
+    fn schedule(
+        &self,
+        interval: Duration,
+    ) -> impl ExactSizeIterator<Item = (SnbImcEventGroup, Duration)> {
+        measurement_schedule(
+            self.architecture.imc_event_groups(),
+            self.next_group,
+            interval,
+        )
     }
 }
 
@@ -422,138 +347,60 @@ impl SnbImcCollector {
         if interval.is_zero() {
             return Err(format!("{name} IMC measure interval must be non-zero"));
         }
-        let ids = self
-            .channels
-            .iter()
-            .map(SnbImcChannel::config_unit)
-            .collect::<Vec<_>>();
-        let program = accumulator.config().program.clone();
 
-        for slice in hsx::config_schedule(&program, interval, cycle) {
-            let targets = hsx::slice_units(&ids, &program, &slice)?;
-            for &(channel, group) in &targets {
-                for (offset, value) in
-                    config_unit_writes(self.architecture, &program.groups[group])?
-                {
-                    self.channels[channel].device.write_u32(offset, value)?;
-                }
-            }
-
-            let started_at = Instant::now();
-            for &(channel, _) in &targets {
-                self.channels[channel].unfreeze()?;
-            }
-            tokio::time::sleep(slice.duration).await;
-            for &(channel, _) in &targets {
-                self.channels[channel].freeze()?;
-            }
-            let running = started_at.elapsed();
-
-            let mut readings = Vec::with_capacity(targets.len());
-            for &(channel, group) in &targets {
-                let group = &program.groups[group];
-                let (package, id) = ids[channel];
-                readings.push(ConfigReading {
-                    package,
-                    unit: id,
-                    group: group.index,
-                    counters: self.channels[channel].read_config_counters(group)?,
-                });
-            }
-            hsx::fold_readings(accumulator, &readings, running)?;
-        }
-
-        Ok(accumulator.counts())
+        config::sample_config(accumulator, interval, cycle, |package, unit| {
+            self.channels
+                .iter()
+                .find(|channel| channel.config_unit() == (package, unit))
+                .ok_or_else(|| {
+                    format!("{name} IMC channel {unit} does not exist in package {package}")
+                })
+        })
+        .await
     }
 }
 
 #[derive(Debug)]
 pub struct SnbImcPrometheusMetrics {
-    activate_commands_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    frequency_hz: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    page_miss_precharge_commands_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_bytes_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    read_cas_commands_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    rpq_non_empty_ratio: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_bytes_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    write_cas_commands_per_second: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_full_ratio: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
-    wpq_non_empty_ratio: Family<SnbImcScopeLabels, Gauge<f64, AtomicU64>>,
+    activate_commands_per_second: ImcGauge<SnbImcScopeLabels>,
+    frequency_hz: ImcGauge<SnbImcScopeLabels>,
+    page_miss_precharge_commands_per_second: ImcGauge<SnbImcScopeLabels>,
+    read_cas_commands_per_second: ImcGauge<SnbImcScopeLabels>,
+    read_bytes_per_second: ImcGauge<SnbImcScopeLabels>,
+    rpq_non_empty_ratio: ImcGauge<SnbImcScopeLabels>,
+    write_cas_commands_per_second: ImcGauge<SnbImcScopeLabels>,
+    write_bytes_per_second: ImcGauge<SnbImcScopeLabels>,
+    wpq_full_ratio: ImcGauge<SnbImcScopeLabels>,
+    wpq_non_empty_ratio: ImcGauge<SnbImcScopeLabels>,
 }
 
 impl SnbImcPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
-        let metrics = Self {
-            activate_commands_per_second:
-                Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            frequency_hz: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            page_miss_precharge_commands_per_second: Family::<
-                SnbImcScopeLabels,
-                Gauge<f64, AtomicU64>,
-            >::default(),
-            read_bytes_per_second: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            read_cas_commands_per_second:
-                Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            rpq_non_empty_ratio: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            write_bytes_per_second: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            write_cas_commands_per_second:
-                Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_full_ratio: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-            wpq_non_empty_ratio: Family::<SnbImcScopeLabels, Gauge<f64, AtomicU64>>::default(),
-        };
-
-        registry.register(
-            "ocellus_imc_activate_commands_per_second",
-            "Interval-derived IMC activate commands per second",
-            metrics.activate_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_frequency_hz",
-            "Interval-derived IMC DCLK frequency in hertz",
-            metrics.frequency_hz.clone(),
-        );
-        registry.register(
-            "ocellus_imc_page_miss_precharge_commands_per_second",
-            "Interval-derived IMC page-miss precharge commands per second",
-            metrics.page_miss_precharge_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_cas_commands_per_second",
-            "Interval-derived IMC read CAS commands per second",
-            metrics.read_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_read_bytes_per_second",
-            "Interval-derived IMC read bandwidth in bytes per second",
-            metrics.read_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_rpq_non_empty_ratio",
-            "Average IMC read pending queue non-empty cycle ratio",
-            metrics.rpq_non_empty_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_cas_commands_per_second",
-            "Interval-derived IMC write CAS commands per second",
-            metrics.write_cas_commands_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_write_bytes_per_second",
-            "Interval-derived IMC write bandwidth in bytes per second",
-            metrics.write_bytes_per_second.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_full_ratio",
-            "Average IMC write pending queue full cycle ratio",
-            metrics.wpq_full_ratio.clone(),
-        );
-        registry.register(
-            "ocellus_imc_wpq_non_empty_ratio",
-            "Average IMC write pending queue non-empty cycle ratio",
-            metrics.wpq_non_empty_ratio.clone(),
-        );
-
-        metrics
+        let mut gauge = register_gauges(registry);
+        Self {
+            activate_commands_per_second: gauge(super::ACTIVATE),
+            frequency_hz: gauge((
+                super::FREQUENCY_HZ,
+                "Mean DCLK frequency in hertz across IMC channels in the package",
+            )),
+            page_miss_precharge_commands_per_second: gauge(super::PAGE_MISS_PRECHARGE),
+            read_cas_commands_per_second: gauge(super::READ_CAS),
+            read_bytes_per_second: gauge(super::READ_BYTES),
+            rpq_non_empty_ratio: gauge((
+                "ocellus_imc_rpq_non_empty_ratio",
+                "Mean read pending queue non-empty cycles per second divided by mean DCLK across IMC channels in the package",
+            )),
+            write_cas_commands_per_second: gauge(super::WRITE_CAS),
+            write_bytes_per_second: gauge(super::WRITE_BYTES),
+            wpq_full_ratio: gauge((
+                "ocellus_imc_wpq_full_ratio",
+                "Mean write pending queue full cycles per second divided by mean DCLK across IMC channels in the package",
+            )),
+            wpq_non_empty_ratio: gauge((
+                "ocellus_imc_wpq_non_empty_ratio",
+                "Mean write pending queue non-empty cycles per second divided by mean DCLK across IMC channels in the package",
+            )),
+        }
     }
 
     pub fn update(&self, metrics: SnbImcMetrics) {
@@ -631,70 +478,19 @@ impl SnbImcChannel {
         (self.scope.package_id as u16, self.id)
     }
 
-    /// The raw values of `group`'s counters.
-    fn read_config_counters(
-        &self,
-        group: &ProgrammedGroup,
-    ) -> Result<Vec<(CounterSlot, u64)>, String> {
-        group
-            .counters
-            .iter()
-            .map(|counter| {
-                let (_, offset) = config_slot_offsets(counter.slot)?;
-                let value =
-                    hsx::read_counter_dwords(offset, |offset| self.device.read_u32(offset))?;
-                Ok((counter.slot, value))
-            })
-            .collect()
-    }
-
-    fn freeze_and_reset(&self) -> Result<(), String> {
-        self.device.write_u32(
-            SNB_IMC_UNIT_CTL_OFFSET,
-            self.architecture.unit_freeze_and_reset(),
-        )
-    }
-
     fn freeze(&self) -> Result<(), String> {
         self.device
             .write_u32(SNB_IMC_UNIT_CTL_OFFSET, self.architecture.unit_freeze())
     }
 
-    fn program(&self, group: SnbImcEventGroup) -> Result<(), String> {
-        for (counter_index, event) in group.events.into_iter().enumerate() {
-            if event.kind.is_none() {
-                continue;
-            }
-
-            self.device.write_u32(
-                SNB_IMC_CTL_OFFSETS[counter_index],
-                counter_control(event.event, event.umask),
-            )?;
-        }
-
-        self.device
-            .write_u32(SNB_IMC_DCLK_CTL_OFFSET, FIXED_COUNTER_RESET_AND_ENABLE)
-    }
-
-    fn read(&self) -> Result<SnbImcChannelReading, String> {
-        Ok(SnbImcChannelReading {
-            counters: [
-                self.read_counter(0)?,
-                self.read_counter(1)?,
-                self.read_counter(2)?,
-                self.read_counter(3)?,
-            ],
+    fn read(&self) -> Result<ChannelReading, String> {
+        Ok(ChannelReading {
+            counters: read_pci_counters(&self.device, hsx::CTR_OFFSETS, Self::WIDTH)?,
             ticks: self
                 .device
-                .read_u64(SNB_IMC_DCLK_CTR_OFFSET)
+                .read_u64(hsx::DCLK_CTR_OFFSET)
                 .map(mask_counter)?,
         })
-    }
-
-    fn read_counter(&self, counter_index: usize) -> Result<u64, String> {
-        self.device
-            .read_u64(SNB_IMC_CTR_OFFSETS[counter_index])
-            .map(mask_counter)
     }
 
     fn unfreeze(&self) -> Result<(), String> {
@@ -703,10 +499,25 @@ impl SnbImcChannel {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SnbImcChannelReading {
-    counters: [u64; 4],
-    ticks: u64,
+impl ConfigBox for SnbImcChannel {
+    const WIDTH: u32 = hsx::COUNTER_WIDTH;
+
+    fn program_group(&self, group: &ProgrammedGroup) -> Result<(), String> {
+        uncore::write_pci(&self.device, config_unit_writes(self.architecture, group)?)
+    }
+
+    fn freeze_box(&self) -> Result<(), String> {
+        self.freeze()
+    }
+
+    fn unfreeze_box(&self) -> Result<(), String> {
+        self.unfreeze()
+    }
+
+    fn read_slot(&self, slot: CounterSlot) -> Result<u64, String> {
+        let offset = IMC_CONFIG_BOX.counter_offset(SnbImcArchitecture::FAMILY, slot)?;
+        hsx::read_counter_dwords(offset, |offset| self.device.read_u32(offset))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -717,47 +528,8 @@ struct SnbImcChannelSpec {
     scope: SnbImcScope,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbImcEventGroup {
-    events: [SnbImcEventSpec; 4],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbImcEventSpec {
-    aggregate: SnbImcAggregate,
-    event: u8,
-    kind: Option<SnbImcEventKind>,
-    umask: u8,
-}
-
-impl SnbImcEventSpec {
-    const fn average(kind: SnbImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            aggregate: SnbImcAggregate::Average,
-            event,
-            kind: Some(kind),
-            umask,
-        }
-    }
-
-    const fn disabled() -> Self {
-        Self {
-            aggregate: SnbImcAggregate::Disabled,
-            event: 0,
-            kind: None,
-            umask: 0,
-        }
-    }
-
-    const fn sum(kind: SnbImcEventKind, event: u8, umask: u8) -> Self {
-        Self {
-            aggregate: SnbImcAggregate::Sum,
-            event,
-            kind: Some(kind),
-            umask,
-        }
-    }
-}
+type SnbImcEventGroup = PciEventGroup<SnbImcEventKind>;
+type SnbImcEventSpec = PciEventSpec<SnbImcEventKind>;
 
 impl SnbImcEventGroup {
     const fn read_write_queue() -> Self {
@@ -768,23 +540,6 @@ impl SnbImcEventGroup {
                 SnbImcEventSpec::average(SnbImcEventKind::RpqNonEmpty, 0x11, 0x00),
                 SnbImcEventSpec::average(SnbImcEventKind::WpqNonEmpty, 0x21, 0x00),
             ],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnbImcAggregate {
-    Average,
-    Disabled,
-    Sum,
-}
-
-impl SnbImcAggregate {
-    fn aggregate(self, values: impl Iterator<Item = u64>) -> u64 {
-        match self {
-            Self::Average => average_u64(values),
-            Self::Disabled => 0,
-            Self::Sum => values.sum(),
         }
     }
 }
@@ -802,75 +557,6 @@ enum SnbImcEventKind {
     WriteInsert,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SnbImcEventMeasurement {
-    enabled: Duration,
-    running: Duration,
-    ticks: u64,
-    value: u64,
-}
-
-impl SnbImcEventMeasurement {
-    fn add(&mut self, value: u64, ticks: u64, running: Duration) {
-        self.running += running;
-        self.ticks += ticks;
-        self.value += value;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SnbImcMeasurement {
-    enabled: Duration,
-    group: SnbImcEventGroup,
-    running: Duration,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbImcMeasurementSlice {
-    duration: Duration,
-    group: SnbImcEventGroup,
-}
-
-#[derive(Debug, Default)]
-struct SnbImcMeasurementAccumulator {
-    measurements: BTreeMap<SnbImcScope, BTreeMap<SnbImcEventKind, SnbImcEventMeasurement>>,
-}
-
-impl SnbImcMeasurementAccumulator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn add(
-        &mut self,
-        scope: SnbImcScope,
-        kind: SnbImcEventKind,
-        value: u64,
-        ticks: u64,
-        measurement: SnbImcMeasurement,
-    ) {
-        self.measurements
-            .entry(scope)
-            .or_default()
-            .entry(kind)
-            .and_modify(|event_measurement| {
-                event_measurement.add(value, ticks, measurement.running)
-            })
-            .or_insert(SnbImcEventMeasurement {
-                enabled: measurement.enabled,
-                running: measurement.running,
-                ticks,
-                value,
-            });
-    }
-
-    fn into_measurements(
-        self,
-    ) -> BTreeMap<SnbImcScope, BTreeMap<SnbImcEventKind, SnbImcEventMeasurement>> {
-        self.measurements
-    }
-}
-
 fn discover_channels(architecture: SnbImcArchitecture) -> Result<Vec<SnbImcChannel>, String> {
     let channel_specs = discover_channel_specs(architecture)?;
     let mut channels = Vec::with_capacity(channel_specs.len());
@@ -885,201 +571,76 @@ fn discover_channels(architecture: SnbImcArchitecture) -> Result<Vec<SnbImcChann
 fn discover_channel_specs(
     architecture: SnbImcArchitecture,
 ) -> Result<Vec<SnbImcChannelSpec>, String> {
-    let bus_scopes = imc_bus_scopes(architecture)?;
-    let channel_specs = architecture.channel_specs();
-    let locations = metal::pci::find_intel_devices_matching_any_spec(architecture.channel_specs())?;
-    let devices_by_location = metal::pci::find_intel_devices()?;
+    mapped_channels(
+        architecture,
+        &imc_scopes()?,
+        &metal::pci::find_intel_devices()?,
+        UboxNodeMap::discover,
+    )
+}
 
-    let discovered_buses = imc_channel_buses(architecture)?;
-    if discovered_buses.len() < bus_scopes.len() {
-        return Err(format!(
-            "discovered {} {} IMC buses for {} CPU packages",
-            discovered_buses.len(),
-            architecture.name(),
-            bus_scopes.len()
-        ));
-    }
-
-    let mut channels = Vec::with_capacity(locations.len());
-
-    for bus_scope in bus_scopes {
-        let bus_locations: Vec<_> = locations
-            .iter()
-            .copied()
-            .filter(|location| {
-                location.group == bus_scope.bus.group && location.bus == bus_scope.bus.bus
-            })
-            .collect();
-
-        if bus_locations.is_empty() {
+fn mapped_channels(
+    architecture: SnbImcArchitecture,
+    scopes: &[SnbImcScope],
+    devices: &[PciVendorDevice],
+    discover: impl FnOnce(UboxSpec, &[u32]) -> Result<UboxNodeMap, String>,
+) -> Result<Vec<SnbImcChannelSpec>, String> {
+    let name = architecture.name();
+    let packages = scopes
+        .iter()
+        .map(|scope| scope.package_id)
+        .collect::<Vec<_>>();
+    let node_map = discover(architecture.ubox(), &packages)
+        .map_err(|error| format!("{name} IMC UBOX mapping: {error}"))?;
+    let specs = architecture.channel_specs();
+    // Keep PCI function order within each bus. Config IDs are the table
+    // indices, which differ from function order on Ivy Bridge.
+    let mut by_bus = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for device in devices {
+        let location = device.location;
+        let device_id = device.device_id;
+        let Some(id) = specs.iter().position(|spec| spec.device_id == device_id) else {
+            continue;
+        };
+        let bus = PciBus {
+            group: location.group,
+            bus: location.bus,
+        };
+        let expected = specs[id].location(bus);
+        if location != expected {
             return Err(format!(
-                "failed to discover {} IMC channels on PCI bus {}",
-                architecture.name(),
-                bus_scope.bus
+                "{name} IMC channel {id} (0x{device_id:04x}) at PCI {location}, expected {expected}"
             ));
         }
+        let channels = by_bus.entry((bus.group, bus.bus)).or_default();
+        if channels.insert(location, id as u16).is_some() {
+            return Err(format!(
+                "duplicate {name} IMC channel {id} at PCI {location}"
+            ));
+        }
+    }
 
-        for location in bus_locations {
-            let device = devices_by_location
-                .iter()
-                .find(|device| device.location == location)
-                .copied()
-                .ok_or_else(|| format!("failed to resolve device id for {location}"))?;
-            let id = channel_specs
-                .iter()
-                .position(|spec| matches_spec(device, spec))
-                .ok_or_else(|| {
-                    format!("unexpected {} IMC channel {location}", architecture.name())
-                })?;
-
+    // Channels are optional, but every CPUID package needs exactly one bus.
+    let buses = node_map
+        .bus_packages(by_bus.keys().map(|&(group, bus)| PciBus { group, bus }))
+        .map_err(|error| format!("IMC bus mapping: {error}"))?;
+    let mut channels = Vec::new();
+    for package in packages {
+        let scope = metal::ubox::package_scope(scopes, package, |scope| scope.package_id)
+            .map_err(|error| format!("{name} IMC: {error}"))?;
+        let bus = buses.get(&package).ok_or_else(|| {
+            format!("no {name} IMC channels for package {package} (discovered buses {buses:?})")
+        })?;
+        for (&location, &id) in &by_bus[&(bus.group, bus.bus)] {
             channels.push(SnbImcChannelSpec {
                 architecture,
-                id: id as u16,
+                id,
                 location,
-                scope: bus_scope.scope,
+                scope,
             });
         }
     }
-
-    if channels.is_empty() {
-        return Err(format!(
-            "failed to discover any {} IMC channels",
-            architecture.name()
-        ));
-    }
-
     Ok(channels)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbImcBusScope {
-    bus: PciBus,
-    scope: SnbImcScope,
-}
-
-fn imc_bus_scopes(architecture: SnbImcArchitecture) -> Result<Vec<SnbImcBusScope>, String> {
-    let scopes = imc_scopes()?;
-    let socket_buses = imc_socket_buses(architecture, scopes.len())?;
-
-    if socket_buses.len() != scopes.len() {
-        return Err(format!(
-            "discovered {} {} IMC buses for {} CPU packages",
-            socket_buses.len(),
-            architecture.name(),
-            scopes.len()
-        ));
-    }
-
-    socket_buses
-        .into_iter()
-        .map(|socket_bus| {
-            let scope = scopes
-                .get(socket_bus.package_index)
-                .copied()
-                .ok_or_else(|| {
-                    format!(
-                        "failed to map {} IMC socket index {} to a CPUID package",
-                        architecture.name(),
-                        socket_bus.package_index
-                    )
-                })?;
-
-            Ok(SnbImcBusScope {
-                bus: socket_bus.bus,
-                scope,
-            })
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnbImcSocketBus {
-    bus: PciBus,
-    package_index: usize,
-}
-
-fn imc_socket_buses(
-    architecture: SnbImcArchitecture,
-    socket_count: usize,
-) -> Result<Vec<SnbImcSocketBus>, String> {
-    let mut buses = package_buses_from_uboxes(architecture)?;
-
-    if buses.len() < socket_count {
-        buses = imc_channel_buses(architecture)?;
-    }
-
-    if buses.len() < socket_count {
-        return Err(format!(
-            "discovered {} {} IMC buses for {socket_count} CPU packages",
-            buses.len(),
-            architecture.name()
-        ));
-    }
-
-    buses.truncate(socket_count);
-
-    Ok(buses
-        .into_iter()
-        .enumerate()
-        .map(|(package_index, bus)| SnbImcSocketBus { bus, package_index })
-        .collect())
-}
-
-fn package_buses_from_uboxes(architecture: SnbImcArchitecture) -> Result<Vec<PciBus>, String> {
-    let mut buses = Vec::new();
-
-    for location in
-        metal::pci::find_intel_devices_matching_device_id(architecture.ubox_device_id())?
-    {
-        let device = PciDevice::open_readonly(location)?;
-        let local_node_id = device.read_u32(UBOX_LOCAL_NODE_ID_OFFSET)? & 0x7;
-        let node_mapping = device.read_u32(UBOX_GID_OFFSET)?;
-        let Some(package_index) = package_index_from_node_mapping(local_node_id, node_mapping)
-        else {
-            continue;
-        };
-
-        buses.push((
-            usize::try_from(package_index).unwrap_or(usize::MAX),
-            PciBus {
-                bus: location.bus,
-                group: location.group,
-            },
-        ));
-    }
-
-    buses.sort_by_key(|(package_index, bus)| (*package_index, bus.group, bus.bus));
-    buses.dedup_by_key(|(package_index, _)| *package_index);
-
-    Ok(buses.into_iter().map(|(_, bus)| bus).collect())
-}
-
-fn imc_channel_buses(architecture: SnbImcArchitecture) -> Result<Vec<PciBus>, String> {
-    let locations = metal::pci::find_intel_devices_matching_any_spec(architecture.channel_specs())?;
-    let mut buses = Vec::<PciBus>::new();
-
-    for location in locations {
-        let bus = PciBus {
-            bus: location.bus,
-            group: location.group,
-        };
-
-        if !buses.contains(&bus) {
-            buses.push(bus);
-        }
-    }
-
-    Ok(buses)
-}
-
-fn package_index_from_node_mapping(local_node_id: u32, node_mapping: u32) -> Option<u32> {
-    (0..8).find(|package_index| ((node_mapping >> (package_index * 3)) & 0x7) == local_node_id)
-}
-
-fn matches_spec(device: PciVendorDevice, spec: &PciDeviceSpec) -> bool {
-    spec.device == device.location.device
-        && spec.function == device.location.function
-        && spec.device_id == device.device_id
 }
 
 fn imc_scopes() -> Result<Vec<SnbImcScope>, String> {
@@ -1104,39 +665,12 @@ fn check_config(
     program: &ProgrammedBoxType,
     units: &BTreeMap<u16, BTreeSet<u16>>,
 ) -> Result<(), String> {
-    if program.box_type != BoxType::Imc {
-        return Err(format!(
-            "{} IMC cannot count a {} config",
-            architecture.name(),
-            program.box_type.label()
-        ));
-    }
-
-    for group in &program.groups {
-        if group.filters.is_some() {
-            return Err(format!(
-                "IMC config group {} has filters, which IMC channels do not have",
-                group.index
-            ));
-        }
-        for (package, group_units) in &group.units {
-            let host_units = units.get(package).ok_or_else(|| {
-                format!(
-                    "IMC config group {} runs on package {package}, which has no IMC channels on this host",
-                    group.index
-                )
-            })?;
-            if let Some(unit) = group_units.difference(host_units).next() {
-                return Err(format!(
-                    "IMC config group {} runs on channel {unit} of package {package}, which this host does not have",
-                    group.index
-                ));
-            }
-        }
-        config_unit_writes(architecture, group)?;
-    }
-
-    Ok(())
+    IMC_CONFIG_BOX.check_pci_config(
+        architecture.name(),
+        SnbImcArchitecture::FAMILY,
+        program,
+        units,
+    )
 }
 
 /// The (offset, value) writes that program one channel for `group`: freeze
@@ -1147,207 +681,19 @@ fn config_unit_writes(
     architecture: SnbImcArchitecture,
     group: &ProgrammedGroup,
 ) -> Result<Vec<(u64, u32)>, String> {
-    let mut controls = SNB_IMC_CTL_OFFSETS
-        .into_iter()
-        .chain([SNB_IMC_DCLK_CTL_OFFSET])
-        .map(|offset| (offset, 0))
-        .collect::<BTreeMap<u64, u32>>();
-
-    for counter in &group.counters {
-        let (offset, _) = config_slot_offsets(counter.slot)
-            .map_err(|error| format!("IMC config group {}: {error}", group.index))?;
-        let control = u32::try_from(counter.control).map_err(|_| {
-            format!(
-                "IMC config group {} slot {} control 0x{:x} does not fit in 32 bits",
-                group.index,
-                counter.slot.label(),
-                counter.control
-            )
-        })?;
-        let reset = match counter.slot {
-            CounterSlot::General(_) => COUNTER_RESET_BIT,
-            CounterSlot::Fixed => FIXED_COUNTER_RESET_BIT,
-        };
-        controls.insert(offset, control | reset);
-    }
-
-    Ok([(
-        SNB_IMC_UNIT_CTL_OFFSET,
-        architecture.unit_freeze_and_reset(),
-    )]
-    .into_iter()
-    .chain(controls)
-    .collect())
-}
-
-/// The control and counter offsets of a counter slot.
-fn config_slot_offsets(slot: CounterSlot) -> Result<(u64, u64), String> {
-    let offsets = match slot {
-        CounterSlot::General(index) => SNB_IMC_CTL_OFFSETS
-            .get(usize::from(index))
-            .zip(SNB_IMC_CTR_OFFSETS.get(usize::from(index)))
-            .map(|(&control, &counter)| (control, counter)),
-        CounterSlot::Fixed => Some((SNB_IMC_DCLK_CTL_OFFSET, SNB_IMC_DCLK_CTR_OFFSET)),
-    };
-
-    offsets.ok_or_else(|| {
-        format!(
-            "Sandy/Ivy Bridge-EP IMC channels have no counter slot {}",
-            slot.label()
-        )
-    })
+    IMC_CONFIG_BOX.pci_writes(group, architecture.unit_freeze_and_reset())
 }
 
 fn program_channels(channels: &[SnbImcChannel], group: SnbImcEventGroup) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze_and_reset()?;
-    }
-
-    for channel in channels {
-        channel.program(group)?;
-    }
-
-    Ok(())
-}
-
-fn read_channels(
-    channels: &[SnbImcChannel],
-    measurement: SnbImcMeasurement,
-    measurements: &mut SnbImcMeasurementAccumulator,
-) -> Result<(), String> {
-    let mut readings = BTreeMap::<SnbImcScope, Vec<SnbImcChannelReading>>::new();
-
-    for channel in channels {
-        readings
-            .entry(channel.scope)
-            .or_default()
-            .push(channel.read()?);
-    }
-
-    for (scope, channel_readings) in readings {
-        let ticks = average_u64(channel_readings.iter().map(|reading| reading.ticks));
-
-        for counter_index in 0..measurement.group.events.len() {
-            let event = measurement.group.events[counter_index];
-            let Some(kind) = event.kind else {
-                continue;
-            };
-            let value = event.aggregate.aggregate(
-                channel_readings
-                    .iter()
-                    .map(|reading| reading.counters[counter_index]),
-            );
-
-            measurements.add(scope, kind, value, ticks, measurement);
-        }
-    }
-
-    Ok(())
-}
-
-fn freeze_channels(channels: &[SnbImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.freeze()?;
-    }
-
-    Ok(())
-}
-
-fn unfreeze_channels(channels: &[SnbImcChannel]) -> Result<(), String> {
-    for channel in channels {
-        channel.unfreeze()?;
-    }
-
-    Ok(())
-}
-
-fn required_measurement(
-    measurements: &BTreeMap<SnbImcEventKind, SnbImcEventMeasurement>,
-    kind: SnbImcEventKind,
-) -> Result<&SnbImcEventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("IMC measurement {kind:?} is missing"))
-}
-
-fn average_u64(values: impl Iterator<Item = u64>) -> u64 {
-    let mut count = 0;
-    let mut sum = 0_u64;
-
-    for value in values {
-        count += 1;
-        sum += value;
-    }
-
-    sum.checked_div(count).unwrap_or(0)
-}
-
-fn bytes_per_second(measurement: &SnbImcEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
-    ) * BYTES_PER_CACHE_LINE
-}
-
-fn command_rate(measurement: &SnbImcEventMeasurement) -> f64 {
-    events_per_second(
-        scale_to_enabled(measurement.value, measurement.enabled, measurement.running),
-        measurement.enabled,
+    uncore::program_pci_units(
+        channels.iter().map(|channel| {
+            (
+                &channel.device,
+                channel.architecture.unit_freeze_and_reset(),
+            )
+        }),
+        group.writes(),
     )
-}
-
-fn counter_control(event: u8, umask: u8) -> u32 {
-    u32::from(event)
-        | (u32::from(umask) << 8)
-        | COUNTER_RESET_BIT
-        | COUNTER_OVERFLOW_ENABLE_BIT
-        | COUNTER_ENABLE_BIT
-}
-
-fn events_per_second(events: u64, duration: Duration) -> f64 {
-    let elapsed = duration.as_secs_f64();
-
-    if elapsed == 0.0 {
-        0.0
-    } else {
-        events as f64 / elapsed
-    }
-}
-
-fn frequency_hz(measurement: &SnbImcEventMeasurement) -> f64 {
-    events_per_second(measurement.ticks, measurement.running)
-}
-
-fn mask_counter(counter: u64) -> u64 {
-    counter & ((1_u64 << SNB_IMC_COUNTER_WIDTH) - 1)
-}
-
-fn measurement_round_count(interval: Duration, group_count: usize) -> usize {
-    let interval_nanos = interval.as_nanos();
-    let max_round_nanos = DEFAULT_MAX_SLICE.as_nanos() * group_count as u128;
-    let rounds = interval_nanos.div_ceil(max_round_nanos).max(1);
-
-    usize::try_from(rounds).unwrap_or(usize::MAX)
-}
-
-fn queue_cycle_ratio(measurement: &SnbImcEventMeasurement) -> f64 {
-    ratio(measurement.value, measurement.ticks)
-}
-
-fn ratio(numerator: u64, denominator: u64) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-fn scale_to_enabled(value: u64, enabled: Duration, running: Duration) -> u64 {
-    if running.is_zero() {
-        return 0;
-    }
-
-    (value as f64 * enabled.as_secs_f64() / running.as_secs_f64()) as u64
 }
 
 #[cfg(test)]
@@ -1355,9 +701,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::arch::IntelServerCpuModel;
+    use crate::metal::arch::skx::pmon;
+    use crate::metal::ubox;
     use crate::metrics::ConfigurableCollector;
     use crate::metrics::uncore::hsx::config_fixtures::*;
-    use crate::pmu_config::types::{ChaFilters, CountUnit, Grouping, PmuTopology};
+    use crate::pmu_config::types::{BoxType, ChaFilters, CountUnit, Grouping, PmuTopology};
+    use hsx::{CTL_OFFSETS as SNB_IMC_CTL_OFFSETS, DCLK_CTL_OFFSET as SNB_IMC_DCLK_CTL_OFFSET};
 
     #[test]
     fn computes_snb_imc_metrics() {
@@ -1399,28 +749,28 @@ mod tests {
     fn averages_queue_cycle_events_across_channels() {
         let group = SNB_IMC_EVENT_GROUPS[0];
         let readings = [
-            SnbImcChannelReading {
+            ChannelReading {
                 counters: [100, 200, 400, 600],
                 ticks: 1_000,
             },
-            SnbImcChannelReading {
+            ChannelReading {
                 counters: [300, 400, 800, 1_000],
                 ticks: 2_000,
             },
         ];
-
-        assert_eq!(
-            group.events[0]
-                .aggregate
-                .aggregate(readings.iter().map(|reading| reading.counters[0])),
-            400
-        );
-        assert_eq!(
-            group.events[2]
-                .aggregate
-                .aggregate(readings.iter().map(|reading| reading.counters[2])),
-            600
-        );
+        let mut measurements = BTreeMap::new();
+        for (index, reading) in readings.into_iter().enumerate() {
+            record_channel(
+                &mut measurements,
+                index,
+                group.events.map(|event| (event.kind, event.aggregate)),
+                reading,
+                Duration::from_secs(1),
+            );
+        }
+        assert_eq!(measurements[&SnbImcEventKind::ReadInsert].rate(), 400.0);
+        assert_eq!(measurements[&SnbImcEventKind::RpqNonEmpty].rate(), 600.0);
+        assert_eq!(measurements[&SnbImcEventKind::RpqNonEmpty].per_cycle(), 0.4);
     }
 
     #[test]
@@ -1428,30 +778,30 @@ mod tests {
         let collector = test_collector(SnbImcArchitecture::Snb);
         let slices = collector.schedule(Duration::from_millis(100));
 
-        assert_eq!(slices.len(), SNB_IMC_EVENT_GROUPS.len());
-        assert_eq!(slices[0].group, SNB_IMC_EVENT_GROUPS[0]);
-        assert_eq!(slices[1].group, SNB_IMC_EVENT_GROUPS[1]);
-        assert_eq!(slices[2].group, SNB_IMC_EVENT_GROUPS[2]);
+        assert_eq!(
+            slices.collect::<Vec<_>>(),
+            SNB_IMC_EVENT_GROUPS.map(|group| (group, Duration::from_nanos(33_333_333)))
+        );
     }
 
     #[test]
     fn rotates_starting_event_group() {
-        let mut collector = test_collector(SnbImcArchitecture::Snb);
-
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            SNB_IMC_EVENT_GROUPS.to_vec()
-        );
-
-        collector.rotate_group();
-        assert_eq!(
-            slice_groups(collector.schedule(Duration::from_millis(100))),
-            vec![
-                SNB_IMC_EVENT_GROUPS[1],
-                SNB_IMC_EVENT_GROUPS[2],
-                SNB_IMC_EVENT_GROUPS[0],
-            ]
-        );
+        for (architecture, [a, b, c]) in [
+            (SnbImcArchitecture::Snb, SNB_IMC_EVENT_GROUPS),
+            (SnbImcArchitecture::Ivb, IVB_IMC_EVENT_GROUPS),
+        ] {
+            let mut collector = test_collector(architecture);
+            for expected in [[a, b, c], [b, c, a], [c, a, b], [a, b, c]] {
+                for (interval, rounds) in [(100, 1), (601, 3)] {
+                    let slices = collector.schedule(Duration::from_millis(interval));
+                    assert_eq!(
+                        slices.map(|(group, _)| group).collect::<Vec<_>>(),
+                        expected.repeat(rounds)
+                    );
+                }
+                collector.rotate_group();
+            }
+        }
     }
 
     #[test]
@@ -1479,7 +829,7 @@ mod tests {
                 (16, 5, 0x3cb5),
             ]
         );
-        assert_eq!(SnbImcArchitecture::Snb.ubox_device_id(), 0x3ce0);
+        assert_eq!(SnbImcArchitecture::Snb.ubox().device_id, 0x3ce0);
         assert_eq!(
             spec_addresses(&IVB_IMC_CHANNELS),
             vec![
@@ -1493,7 +843,7 @@ mod tests {
                 (30, 1, 0x0ef1),
             ]
         );
-        assert_eq!(SnbImcArchitecture::Ivb.ubox_device_id(), 0x0e1e);
+        assert_eq!(SnbImcArchitecture::Ivb.ubox().device_id, 0x0e1e);
     }
 
     #[test]
@@ -1509,18 +859,131 @@ mod tests {
     #[test]
     fn encodes_event_and_fixed_counter_control_values() {
         assert_eq!(
-            counter_control(0x10, 0x20),
+            pmon::counter_control(0x10, 0x20, true),
             0x10 | (0x20 << 8) | (1 << 17) | (1 << 20) | (1 << 22)
         );
-        assert_eq!(FIXED_COUNTER_RESET_AND_ENABLE, (1 << 19) | (1 << 22));
+        assert_eq!(pmon::FIXED_COUNTER_RESET_AND_ENABLE, (1 << 19) | (1 << 22));
+    }
+
+    fn channel(spec: PciDeviceSpec, bus: u8) -> PciVendorDevice {
+        PciVendorDevice {
+            device_id: spec.device_id,
+            location: spec.location(PciBus { bus, group: 0 }),
+        }
     }
 
     #[test]
-    fn maps_node_id_to_package_index() {
-        assert_eq!(package_index_from_node_mapping(0, 0b010_001_000), Some(0));
-        assert_eq!(package_index_from_node_mapping(1, 0b010_001_000), Some(1));
-        assert_eq!(package_index_from_node_mapping(2, 0b010_001_000), Some(2));
-        assert_eq!(package_index_from_node_mapping(3, 0b010_001_000), None);
+    fn maps_channels_by_ubox_package_and_keeps_table_ids_and_pci_order() {
+        for architecture in [SnbImcArchitecture::Snb, SnbImcArchitecture::Ivb] {
+            let scopes = [0, 2].map(|package_id| SnbImcScope { package_id });
+            let table = architecture.channel_specs();
+            let mut devices = [
+                channel(table[0], 0x70),
+                channel(table[2], 0x70),
+                channel(table[3], 0xff),
+            ];
+            let expected = match architecture {
+                SnbImcArchitecture::Snb => [(0, 3, 0xff), (2, 0, 0x70), (2, 2, 0x70)],
+                SnbImcArchitecture::Ivb => [(0, 3, 0xff), (2, 2, 0x70), (2, 0, 0x70)],
+            };
+            for _ in 0..2 {
+                devices.reverse();
+                let channels =
+                    mapped_channels(architecture, &scopes, &devices, |spec, packages| {
+                        ubox::tests::fake_node_map(
+                            spec,
+                            &[0xff, 0x7f],
+                            &[0, 2],
+                            0b010_001_000,
+                            packages,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(
+                    channels
+                        .iter()
+                        .map(|c| (c.scope.package_id, c.id, c.location.bus))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_repeated_or_truncated_packages_before_assigning_imc_channels() {
+        for architecture in [SnbImcArchitecture::Snb, SnbImcArchitecture::Ivb] {
+            let device = channel(architecture.channel_specs()[0], 0x7f);
+            // Package 7 is the last UBOX map entry. A premature u16 cast
+            // would also put package 65543 on its bus.
+            let map = |scopes: &[SnbImcScope]| {
+                mapped_channels(architecture, scopes, &[device], |spec, packages| {
+                    ubox::tests::fake_node_map(spec, &[0x7f], &[7], 7 << 21, packages)
+                })
+            };
+            let last = SnbImcScope { package_id: 7 };
+            assert_eq!(map(&[last]).unwrap()[0].scope, last);
+            let error = map(&[last, last]).unwrap_err();
+            assert!(
+                error.contains("package 7 has more than one CPU scope"),
+                "{error}"
+            );
+            let error = map(&[last, SnbImcScope { package_id: 65543 }]).unwrap_err();
+            assert!(
+                error.contains("IMC UBOX") && error.contains("65543"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_or_unmapped_imc_buses_and_channels() {
+        let architecture = SnbImcArchitecture::Ivb;
+        let scopes = [0, 1].map(|package_id| SnbImcScope { package_id });
+        let reject = |devices: &[PciVendorDevice]| {
+            mapped_channels(architecture, &scopes, devices, |spec, packages| {
+                ubox::tests::fake_node_map(spec, &[0x7f, 0xff], &[1, 0], 0b010_001_000, packages)
+            })
+            .unwrap_err()
+        };
+        let a = channel(IVB_IMC_CHANNELS[0], 0x7f);
+        let b = channel(IVB_IMC_CHANNELS[7], 0xff);
+        assert!(reject(&[a]).contains("no Ivy Bridge-EP IMC channels for package 0"));
+        assert!(reject(&[a, b, a]).contains("duplicate"));
+        assert!(
+            reject(&[a, b, channel(IVB_IMC_CHANNELS[1], 0x70)]).contains("both map to package 1")
+        );
+        let mut extra = a;
+        extra.location.group = 1;
+        assert!(reject(&[a, b, extra]).contains("0001:7f"));
+        let mut misplaced = a;
+        misplaced.location.function = 3;
+        assert!(reject(&[a, b, misplaced]).contains("0000:7f:10.3"));
+    }
+
+    #[test]
+    fn two_imc_buses_do_not_compensate_for_missing_or_invalid_uboxes() {
+        let scopes = [0, 1].map(|package_id| SnbImcScope { package_id });
+        let devices = [0x7f, 0xff].map(|bus| channel(SNB_IMC_CHANNELS[0], bus));
+        let buses = [0x7f, 0xff];
+        for (uboxes, nodes, reason) in [
+            (&buses[..1], &[0][..], "CPUs are on packages {0, 1}"),
+            (&buses, &[0], "0000:ff:08.2 offset 0x40"),
+            (&buses, &[1, 1], "both map to package 1"),
+            (&buses, &[0, 2], "map to packages {0, 2}"),
+            (&buses, &[0, 3], "node id 3 is not in its node id map"),
+        ] {
+            let error = mapped_channels(
+                SnbImcArchitecture::Snb,
+                &scopes,
+                &devices,
+                |spec, packages| {
+                    ubox::tests::fake_node_map(spec, uboxes, nodes, 0b010_001_000, packages)
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("IMC") && error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -1533,28 +996,7 @@ mod tests {
         let mut config_space = [0_u8; 0x100];
         config_space[0xa0..0xa8].copy_from_slice(&((0x1234_u64 << 48) | 5).to_le_bytes());
         config_space[0xd0..0xd8].copy_from_slice(&((0xabcd_u64 << 48) | 1_234).to_le_bytes());
-        let path = std::env::temp_dir().join(format!(
-            "ocellus-snb-imc-config-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&path, config_space).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let channel = SnbImcChannel {
-            architecture: SnbImcArchitecture::Snb,
-            device: PciDevice::from_file(
-                file,
-                metal::pci::PciLocation {
-                    bus: 0,
-                    device: 0,
-                    function: 0,
-                    group: 0,
-                },
-            ),
-            id: 0,
-            scope: test_scope(),
-        };
+        let channel = test_channel(SnbImcArchitecture::Snb, 0, 0, &config_space);
 
         let reading = channel.read().unwrap();
 
@@ -1563,48 +1005,32 @@ mod tests {
     }
 
     #[test]
-    fn scales_counts_to_enabled_time() {
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::from_millis(100)),
-            1_000
-        );
-        assert_eq!(
-            scale_to_enabled(100, Duration::from_secs(1), Duration::ZERO),
-            0
-        );
+    fn computes_rates_from_actual_running_time() {
+        let rate = |running| EventMeasurement::single(100, 0, running).rate();
+        assert_eq!(rate(Duration::from_millis(100)), 1_000.0);
+        assert_eq!(rate(Duration::ZERO), 0.0);
     }
 
     #[test]
     fn accumulates_repeated_multiplex_slices() {
-        let mut accumulator = SnbImcMeasurementAccumulator::new();
-        let scope = test_scope();
-
-        accumulator.add(
-            scope,
-            SnbImcEventKind::ReadCas,
-            100,
-            1_000,
-            test_measurement(Duration::from_secs(1), Duration::from_millis(100)),
-        );
-        accumulator.add(
-            scope,
-            SnbImcEventKind::ReadCas,
-            200,
-            2_000,
-            test_measurement(Duration::from_secs(1), Duration::from_millis(200)),
-        );
-
-        let measurements = accumulator.into_measurements();
-        let measurement = measurements
-            .get(&scope)
-            .unwrap()
-            .get(&SnbImcEventKind::ReadCas)
-            .unwrap();
-
-        assert_eq!(measurement.value, 300);
-        assert_eq!(measurement.ticks, 3_000);
-        assert_eq!(measurement.enabled, Duration::from_secs(1));
-        assert_eq!(measurement.running, Duration::from_millis(300));
+        for (group, slot) in [(SNB_IMC_EVENT_GROUPS[1], 2), (IVB_IMC_EVENT_GROUPS[1], 1)] {
+            let mut measurements = BTreeMap::new();
+            for (cas, ticks, ms) in [(100, 1_000, 100), (200, 2_000, 200)] {
+                let mut counters = [0; 4];
+                counters[slot] = cas;
+                record_channel(
+                    &mut measurements,
+                    0,
+                    group.events.map(|event| (event.kind, event.aggregate)),
+                    ChannelReading { counters, ticks },
+                    Duration::from_millis(ms),
+                );
+            }
+            let measurement = &measurements[&SnbImcEventKind::ReadCas];
+            assert_eq!(measurement.rate(), 1_000.0);
+            assert_eq!(measurement.frequency_hz(), 10_000.0);
+            assert_eq!(measurement.bytes_per_second(), 64_000.0);
+        }
     }
 
     fn measurement(
@@ -1612,15 +1038,10 @@ mod tests {
         value: u64,
         ticks: u64,
         milliseconds: u64,
-    ) -> (SnbImcEventKind, SnbImcEventMeasurement) {
+    ) -> (SnbImcEventKind, EventMeasurement) {
         (
             kind,
-            SnbImcEventMeasurement {
-                enabled: Duration::from_millis(milliseconds),
-                running: Duration::from_millis(milliseconds),
-                ticks,
-                value,
-            },
+            EventMeasurement::single(value, ticks, Duration::from_millis(milliseconds)),
         )
     }
 
@@ -1652,10 +1073,6 @@ mod tests {
             .collect()
     }
 
-    fn slice_groups(slices: Vec<SnbImcMeasurementSlice>) -> Vec<SnbImcEventGroup> {
-        slices.into_iter().map(|slice| slice.group).collect()
-    }
-
     /// Every default group, as a config request by raw event with the fixed
     /// counter, validates to the controls the default collector programs,
     /// less the overflow enable (bit 20, reserved on Sandy Bridge-EP) it
@@ -1666,7 +1083,7 @@ mod tests {
             (SnbImcArchitecture::Snb, IntelServerCpuModel::SandyBridgeEp),
             (SnbImcArchitecture::Ivb, IntelServerCpuModel::IvyTown),
         ] {
-            for &group in architecture.event_groups() {
+            for &group in architecture.imc_event_groups() {
                 let events = group
                     .events
                     .map(|event| {
@@ -1697,19 +1114,87 @@ mod tests {
                 expected.extend(group.events.into_iter().enumerate().map(|(index, event)| {
                     let control = match event.kind {
                         Some(_) => {
-                            counter_control(event.event, event.umask) & !COUNTER_OVERFLOW_ENABLE_BIT
+                            pmon::counter_control(event.event, event.umask, true) & !(1 << 20)
                         }
                         None => 0,
                     };
                     (SNB_IMC_CTL_OFFSETS[index], control)
                 }));
-                expected.push((SNB_IMC_DCLK_CTL_OFFSET, FIXED_COUNTER_RESET_AND_ENABLE));
+                expected.push((
+                    SNB_IMC_DCLK_CTL_OFFSET,
+                    pmon::FIXED_COUNTER_RESET_AND_ENABLE,
+                ));
                 assert_eq!(
                     config_unit_writes(architecture, &programmed).unwrap(),
                     expected,
                     "{architecture:?} {group:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn default_groups_skip_disabled_slots_without_shifting_events() {
+        for (architecture, reset, expected) in [
+            (
+                SnbImcArchitecture::Snb,
+                0x1_0103,
+                [
+                    (0xdc, 0x52_0022),
+                    (0xe0, 0x52_0304),
+                    (0xe4, 0x52_0c04),
+                    (0xf0, 0x48_0000),
+                ],
+            ),
+            (
+                SnbImcArchitecture::Ivb,
+                0x103,
+                [
+                    (0xd8, 0x52_0022),
+                    (0xdc, 0x52_0304),
+                    (0xe0, 0x52_0c04),
+                    (0xf0, 0x48_0000),
+                ],
+            ),
+        ] {
+            let group = architecture.imc_event_groups()[1];
+            assert_eq!(group.writes().collect::<Vec<_>>(), expected);
+            let channels = [test_channel(architecture, 0, 0, &[0xff; 0x100])];
+            program_channels(&channels, group).unwrap();
+            let device = &channels[0].device;
+            assert_eq!(device.read_u32(0xf4), Ok(reset));
+            for offset in [0xd8, 0xdc, 0xe0, 0xe4, 0xf0] {
+                let value = expected
+                    .iter()
+                    .find(|pair| pair.0 == offset)
+                    .map_or(u32::MAX, |pair| pair.1);
+                assert_eq!(device.read_u32(offset), Ok(value));
+            }
+        }
+    }
+
+    #[test]
+    fn dclk_only_resets_every_general_control_on_both_models() {
+        let group = config_group(
+            0,
+            vec![config_counter(CounterSlot::Fixed, 0x40_0000)],
+            BTreeMap::new(),
+        );
+        for (architecture, reset) in [
+            (SnbImcArchitecture::Snb, 0x1_0103),
+            (SnbImcArchitecture::Ivb, 0x103),
+        ] {
+            assert_eq!(
+                config_unit_writes(architecture, &group).unwrap(),
+                [
+                    (0xf4, reset),
+                    (0xd8, 0),
+                    (0xdc, 0),
+                    (0xe0, 0),
+                    (0xe4, 0),
+                    (0xf0, 0x48_0000),
+                ]
+            );
         }
     }
 
@@ -1884,6 +1369,10 @@ mod tests {
                     ]
                 );
                 assert!(counts.running[0].seconds >= 0.001);
+                assert_eq!(counts.unit_running.len(), 1);
+                let time = counts.unit_running[0];
+                assert_eq!((time.package, time.unit, time.group), (1, 3, 0));
+                assert!((time.seconds - counts.running[0].seconds).abs() < 1e-12);
             }
 
             let registers = |channel: &SnbImcChannel| {
@@ -1899,6 +1388,37 @@ mod tests {
             assert_eq!(
                 registers(&collector.channels[0]),
                 [0, 0, 0x40_0001, 0x40_0001, 0x40_0001, 0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_config_freezes_all_selected_channels_and_discards_the_slice() {
+        use std::task::{Context, Poll, Waker};
+
+        let architecture = SnbImcArchitecture::Snb;
+        let mut collector = test_collector(architecture);
+        collector.channels = [3, 0, 1]
+            .map(|id| test_channel(architecture, 1, id, &test_config_space()))
+            .into();
+        let mut program = dclk_and_cas_program();
+        program.groups[0].units.insert(1, BTreeSet::from([1, 3]));
+        collector.set_config(Some(config(program))).unwrap();
+        let before = collector.config.as_ref().unwrap().counts();
+        let mut sample = Box::pin(collector.sample_config(Duration::from_secs(60), 0));
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(sample.as_mut().poll(&mut context), Poll::Pending);
+        drop(sample);
+        assert_eq!(collector.config.as_ref().unwrap().counts(), before);
+        for channel in &collector.channels {
+            let expected = if channel.id == 0 {
+                0
+            } else {
+                architecture.unit_freeze()
+            };
+            assert_eq!(
+                channel.device.read_u32(SNB_IMC_UNIT_CTL_OFFSET).unwrap(),
+                expected
             );
         }
     }
@@ -1938,6 +1458,8 @@ mod tests {
             .unwrap();
         let restarted = collector.config.as_ref().unwrap().counts();
         assert!(count_values(&restarted).iter().all(|count| count.3 == 0));
+        assert_eq!(restarted.running[0].seconds, 0.0);
+        assert_eq!(restarted.unit_running[0].seconds, 0.0);
         assert_eq!(cas(&sample(&mut collector)), 5);
 
         collector.set_config(None).unwrap();
@@ -1987,12 +1509,12 @@ mod tests {
         )
     }
 
-    /// A channel's config space whose counter 0 holds 5 above bit 48 junk,
-    /// DCLK 1000, and controls 1-3 a stale event.
+    /// Counter 0 holds 5 and DCLK 1000, both with junk above bit 47.
+    /// Controls 1-3 hold a stale event.
     fn test_config_space() -> [u8; 0x100] {
         let mut config_space = [0_u8; 0x100];
         config_space[0xa0..0xa8].copy_from_slice(&((0xabcd_u64 << 48) | 5).to_le_bytes());
-        config_space[0xd0..0xd8].copy_from_slice(&1_000_u64.to_le_bytes());
+        config_space[0xd0..0xd8].copy_from_slice(&((0x1234_u64 << 48) | 1_000).to_le_bytes());
         for offset in [0xdc, 0xe0, 0xe4] {
             config_space[offset..offset + 4].copy_from_slice(&0x40_0001_u32.to_le_bytes());
         }
@@ -2007,33 +1529,9 @@ mod tests {
         id: u16,
         config_space: &[u8],
     ) -> SnbImcChannel {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ocellus-snb-imc-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, config_space).unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-
         SnbImcChannel {
             architecture,
-            device: PciDevice::from_file(
-                file,
-                metal::pci::PciLocation {
-                    bus: 0,
-                    device: 0,
-                    function: 0,
-                    group: 0,
-                },
-            ),
+            device: super::super::tests::pci_device(config_space, true),
             id,
             scope: SnbImcScope { package_id },
         }
@@ -2045,14 +1543,6 @@ mod tests {
             channels: Vec::new(),
             config: None,
             next_group: 0,
-        }
-    }
-
-    fn test_measurement(enabled: Duration, running: Duration) -> SnbImcMeasurement {
-        SnbImcMeasurement {
-            enabled,
-            group: SNB_IMC_EVENT_GROUPS[0],
-            running,
         }
     }
 

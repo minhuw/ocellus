@@ -12,12 +12,11 @@ use crate::metal::pci::{PciDevice, PciLocation};
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
 use crate::metal::ubox::{UboxNodeMap, UboxSpec};
 use crate::metrics::irp::controls::{
-    IRP_COUNTER_COUNT, PciEventGroup, PciPackage, PciUnit, probe_writable_pci, program_packages,
+    IRP_COUNTER_COUNT, PciEventGroup, PciPackage, PciUnit, probe_writable_pci,
 };
 use crate::metrics::irp::sampling::{EventSpec, Schedule};
-use crate::metrics::irp::{EventMeasurement, record_events, registration};
+use crate::metrics::irp::{EventMeasurement, registration, required_measurement};
 use crate::metrics::uncore::snb::SnbArchitecture as SnbIrpArchitecture;
-use crate::metrics::uncore::timing::measure_units;
 
 const IRP_COUNTER_OFFSETS: [u64; IRP_COUNTER_COUNT] = [0xa0, 0xb0, 0xb8, 0xc0];
 
@@ -120,23 +119,6 @@ pub struct SnbIrpMetrics {
     pub scopes: Vec<SnbIrpScopeMetrics>,
 }
 
-impl SnbIrpMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<SnbIrpScope, BTreeMap<SnbIrpEventKind, EventMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut scopes = Vec::with_capacity(measurements.len());
-
-        for (scope, scope_measurements) in measurements {
-            scopes.push(SnbIrpScopeMetrics::from_measurements(
-                scope,
-                &scope_measurements,
-            )?);
-        }
-
-        Ok(Self { scopes })
-    }
-}
-
 #[derive(Debug)]
 pub struct SnbIrpCollector {
     architecture: SnbIrpArchitecture,
@@ -161,42 +143,17 @@ impl SnbIrpCollector {
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<SnbIrpMetrics, String> {
-        if interval.is_zero() {
-            return Err(format!(
-                "{} IRP measure interval must be non-zero",
-                self.architecture.name()
-            ));
-        }
-
-        let mut measurements = BTreeMap::new();
-        let packages = &self.packages;
-
-        for (group, duration) in self.schedule.slices(interval) {
-            program_packages(packages, group, SnbIrpEventKind::Disabled)?;
-            let running = measure_units(
-                packages,
-                duration,
-                |package| package.unit.unfreeze(),
-                |package| package.unit.freeze(),
+        let scopes = self
+            .schedule
+            .sample_pci(
+                interval,
+                &self.packages,
+                SnbIrpEventKind::Disabled,
+                self.architecture.name(),
+                SnbIrpScopeMetrics::from_measurements,
             )
             .await?;
-            for (package, time) in packages.iter().zip(running) {
-                let counters = package.unit.read()?;
-                let events = group.events.into_iter().map(|event| event.kind);
-                record_events(
-                    measurements.entry(package.scope).or_default(),
-                    events
-                        .zip(counters)
-                        .filter(|(kind, _)| *kind != SnbIrpEventKind::Disabled),
-                    interval,
-                    time,
-                );
-            }
-        }
-
-        self.schedule.rotate();
-
-        SnbIrpMetrics::from_measurements(measurements)
+        Ok(SnbIrpMetrics { scopes })
     }
 }
 
@@ -318,39 +275,30 @@ fn irp_scopes() -> Result<Vec<SnbIrpScope>, String> {
     Ok(scopes.into_keys().collect())
 }
 
-fn required_measurement(
-    measurements: &BTreeMap<SnbIrpEventKind, EventMeasurement>,
-    kind: SnbIrpEventKind,
-) -> Result<&EventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("Sandy/Ivy Bridge-EP IRP measurement {kind:?} is missing"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metal::ubox;
     use crate::metrics::irp::controls::{
-        IRP_CONTROL_OFFSETS, IRP_UNIT_CONTROL_OFFSET, mask_irp_counter, test_device,
+        IRP_CONTROL_OFFSETS, IRP_UNIT_CONTROL_OFFSET, mask_irp_counter, program_packages,
+        test_device,
     };
 
     #[test]
     fn computes_snb_irp_metrics() {
         let scope = SnbIrpScope { package_id: 0 };
-        let metrics = SnbIrpMetrics::from_measurements(BTreeMap::from([(
+        let scope_metrics = SnbIrpScopeMetrics::from_measurements(
             scope,
-            BTreeMap::from([
+            &BTreeMap::from([
                 measurement(SnbIrpEventKind::Clockticks, 1_000, 100),
                 measurement(SnbIrpEventKind::LostOwnership, 150, 100),
                 measurement(SnbIrpEventKind::PcieInboundReads, 250, 100),
                 measurement(SnbIrpEventKind::PcieInboundWrites, 600, 100),
                 measurement(SnbIrpEventKind::TotalIrpOccupancy, 500, 100),
             ]),
-        )]))
+        )
         .unwrap();
 
-        let scope_metrics = metrics.scopes[0];
         assert_eq!(scope_metrics.frequency_hz, 10_000.0);
         assert_eq!(scope_metrics.io_write_conflict_ratio, 0.25);
         assert_eq!(scope_metrics.pcie_inbound_reads_per_second, 2_500.0);
@@ -382,6 +330,52 @@ mod tests {
                 .scheduled_groups(Duration::from_millis(100)),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_default_sample_freezes_each_package_without_rotating() {
+        use std::task::{Context, Waker};
+
+        for arch in [SnbIrpArchitecture::Snb, SnbIrpArchitecture::Ivb] {
+            let mut collector = test_collector(arch);
+            let mut space = [0; 0x100];
+            space[0xb0] = 2;
+            space[0xb8] = 1;
+            collector.packages = [5, 0]
+                .map(|package_id| SnbIrpPackage {
+                    scope: SnbIrpScope { package_id },
+                    unit: arch.irp_unit(test_device(&space, true)),
+                })
+                .into();
+            let mut sample = Box::pin(collector.sample(Duration::from_secs(1)));
+            assert!(
+                sample
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(sample);
+            for package in &collector.packages {
+                assert_eq!(
+                    package.unit.device.read_u32(IRP_UNIT_CONTROL_OFFSET),
+                    Ok(arch.unit_freeze())
+                );
+            }
+            let interval = Duration::from_millis(1);
+            assert_eq!(
+                collector.schedule.scheduled_groups(interval),
+                SNB_IRP_EVENT_GROUPS
+            );
+            let metrics = collector.sample(interval).await.unwrap();
+            assert_eq!(metrics.scopes.len(), 2);
+            for scope in metrics.scopes {
+                assert_eq!(scope.io_write_conflict_ratio, 0.5);
+            }
+            assert_eq!(
+                collector.schedule.scheduled_groups(interval),
+                [SNB_IRP_EVENT_GROUPS[1], SNB_IRP_EVENT_GROUPS[0]]
+            );
+        }
     }
 
     #[test]

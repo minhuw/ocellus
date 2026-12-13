@@ -1,8 +1,9 @@
-//! Rotation of default IRP groups and sampling of two-counter MSR stacks.
+//! Default IRP sampling for four-counter PCI boxes and two-counter MSR stacks.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use super::controls::{PciEventGroup, PciPackage, program_packages};
 use super::{EventMeasurement, record_events};
 use crate::metrics::common::measurement_schedule;
 use crate::metrics::uncore::config::ConfigBox;
@@ -67,7 +68,75 @@ pub(super) struct StackScope<S> {
     pub stack: S,
 }
 
-type StackMeasurements<S, K> = BTreeMap<StackScope<S>, BTreeMap<K, EventMeasurement>>;
+type Measurements<S, K> = BTreeMap<S, BTreeMap<K, EventMeasurement>>;
+
+impl<K: Copy + Ord> PciEventGroup<K> {
+    pub(super) fn read_packages<S: Copy + Ord>(
+        self,
+        measurements: &mut Measurements<S, K>,
+        packages: &[PciPackage<S>],
+        running: &[Duration],
+        interval: Duration,
+        disabled: K,
+    ) -> Result<(), String> {
+        assert_eq!(packages.len(), running.len());
+        for (package, &time) in packages.iter().zip(running) {
+            let counters = package.unit.read()?;
+            let readings = self
+                .events
+                .into_iter()
+                .zip(counters)
+                .filter_map(|(event, count)| {
+                    (event.kind != disabled).then_some((event.kind, count))
+                });
+            record_events(
+                measurements.entry(package.scope).or_default(),
+                readings,
+                interval,
+                time,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<K: Copy + Ord> Schedule<PciEventGroup<K>> {
+    pub(super) async fn sample_pci<S: Copy + Ord, M>(
+        &mut self,
+        interval: Duration,
+        packages: &[PciPackage<S>],
+        disabled: K,
+        architecture: &str,
+        reduce: impl Fn(S, &BTreeMap<K, EventMeasurement>) -> Result<M, String>,
+    ) -> Result<Vec<M>, String> {
+        if interval.is_zero() {
+            return Err(format!(
+                "{architecture} IRP measure interval must be non-zero"
+            ));
+        }
+
+        let mut measurements = BTreeMap::new();
+        for (group, duration) in self.slices(interval) {
+            program_packages(packages, group, disabled)?;
+            let running = measure_units(
+                packages,
+                duration,
+                |package| package.unit.unfreeze(),
+                |package| package.unit.freeze(),
+            )
+            .await?;
+            group.read_packages(&mut measurements, packages, &running, interval, disabled)?;
+        }
+
+        let scopes = measurements
+            .into_iter()
+            .map(|(scope, events)| reduce(scope, &events))
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("{architecture} {error}"))?;
+        self.rotate();
+        Ok(scopes)
+    }
+}
 
 impl<K: Copy + Ord> EventGroup<K> {
     pub(super) fn record(
@@ -83,7 +152,7 @@ impl<K: Copy + Ord> EventGroup<K> {
 
     fn read_stacks<S: Copy + Ord, U: ConfigBox>(
         self,
-        measurements: &mut StackMeasurements<S, K>,
+        measurements: &mut Measurements<StackScope<S>, K>,
         units: &[(StackScope<S>, &U)],
         running: &[Duration],
         interval: Duration,

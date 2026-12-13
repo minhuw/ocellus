@@ -12,10 +12,10 @@ use crate::metal::arch::skx::pmon;
 use crate::metal::pci::PciDevice;
 use crate::metrics::irp::controls::{
     IRP_CONTROL_OFFSETS, IRP_COUNTER_COUNT, IRP_UNIT_CONTROL_OFFSET, PciEventGroup, PciPackage,
-    PciUnit, mask_irp_counter, probe_writable_pci, program_packages,
+    PciUnit, mask_irp_counter, probe_writable_pci,
 };
 use crate::metrics::irp::sampling::{EventSpec, Schedule};
-use crate::metrics::irp::{EventMeasurement, record_events, registration};
+use crate::metrics::irp::{EventMeasurement, registration, required_measurement};
 use crate::metrics::uncore::config::{
     ConfigSlice, ConfigTarget, ConfigTopology, UnitReading, check_group_targets, check_pci_slots,
     config_schedule, config_targets, dword_writes, fold_timed_readings,
@@ -166,23 +166,6 @@ pub struct HsxIrpMetrics {
     pub scopes: Vec<HsxIrpScopeMetrics>,
 }
 
-impl HsxIrpMetrics {
-    fn from_measurements(
-        measurements: BTreeMap<HsxUncoreScope, BTreeMap<HsxIrpEventKind, EventMeasurement>>,
-    ) -> Result<Self, String> {
-        let mut scopes = Vec::with_capacity(measurements.len());
-
-        for (scope, scope_measurements) in measurements {
-            scopes.push(HsxIrpScopeMetrics::from_measurements(
-                scope,
-                &scope_measurements,
-            )?);
-        }
-
-        Ok(Self { scopes })
-    }
-}
-
 #[derive(Debug)]
 pub struct HsxIrpCollector {
     config: Option<CountAccumulator>,
@@ -283,39 +266,17 @@ impl HsxIrpCollector {
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<HsxIrpMetrics, String> {
-        if interval.is_zero() {
-            return Err("Haswell/Broadwell IRP measure interval must be non-zero".to_string());
-        }
-
-        let mut measurements = BTreeMap::new();
-        let packages = &self.packages;
-
-        for (group, duration) in self.schedule.slices(interval) {
-            program_packages(packages, group, HsxIrpEventKind::Disabled)?;
-            let running = measure_units(
-                packages,
-                duration,
-                |package| package.unit.unfreeze(),
-                |package| package.unit.freeze(),
+        let scopes = self
+            .schedule
+            .sample_pci(
+                interval,
+                &self.packages,
+                HsxIrpEventKind::Disabled,
+                "Haswell/Broadwell",
+                HsxIrpScopeMetrics::from_measurements,
             )
             .await?;
-            for (package, time) in packages.iter().zip(running) {
-                let counters = package.unit.read()?;
-                let events = group.events.into_iter().map(|event| event.kind);
-                record_events(
-                    measurements.entry(package.scope).or_default(),
-                    events
-                        .zip(counters)
-                        .filter(|(kind, _)| *kind != HsxIrpEventKind::Disabled),
-                    interval,
-                    time,
-                );
-            }
-        }
-
-        self.schedule.rotate();
-
-        HsxIrpMetrics::from_measurements(measurements)
+        Ok(HsxIrpMetrics { scopes })
     }
 }
 
@@ -605,28 +566,19 @@ fn discover_packages(model: IntelServerCpuModel) -> Result<Vec<HsxIrpPackage>, S
     Ok(packages)
 }
 
-fn required_measurement(
-    measurements: &BTreeMap<HsxIrpEventKind, EventMeasurement>,
-    kind: HsxIrpEventKind,
-) -> Result<&EventMeasurement, String> {
-    measurements
-        .get(&kind)
-        .ok_or_else(|| format!("Haswell/Broadwell IRP measurement {kind:?} is missing"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::irp::controls::test_device;
+    use crate::metrics::irp::controls::{program_packages, test_device};
     use crate::metrics::uncore::hsx::config_fixtures::*;
     use crate::pmu_config::types::{ChaFilters, CountUnit, Grouping};
 
     #[test]
     fn computes_hsx_irp_metrics() {
         let scope = HsxUncoreScope { package_id: 0 };
-        let metrics = HsxIrpMetrics::from_measurements(BTreeMap::from([(
+        let scope_metrics = HsxIrpScopeMetrics::from_measurements(
             scope,
-            BTreeMap::from([
+            &BTreeMap::from([
                 measurement(HsxIrpEventKind::ClFlush, 100, 100),
                 measurement(HsxIrpEventKind::Clockticks, 1_000, 100),
                 measurement(HsxIrpEventKind::CoreRead, 200, 100),
@@ -641,10 +593,9 @@ mod tests {
                 measurement(HsxIrpEventKind::TotalIrpOccupancy, 500, 100),
                 measurement(HsxIrpEventKind::WbMtoI, 500, 100),
             ]),
-        )]))
+        )
         .unwrap();
 
-        let scope_metrics = metrics.scopes[0];
         assert_eq!(scope_metrics.clflush_bytes_per_second, 64_000.0);
         assert_eq!(scope_metrics.core_read_bytes_per_second, 128_000.0);
         assert_eq!(scope_metrics.demand_read_bytes_per_second, 192_000.0);
@@ -682,6 +633,103 @@ mod tests {
                 .scheduled_groups(Duration::from_millis(100)),
             expected
         );
+    }
+
+    #[test]
+    fn default_readout_keeps_slot_positions_and_per_package_running_time() {
+        let ms = Duration::from_millis;
+        let packages = [(5, 1), (0, 3)].map(|(id, count)| {
+            let mut space = [0; 0x100];
+            space[0xa0] = count;
+            space[0xa8] = 99;
+            space[0xb0] = 2 * count;
+            space[0xb8] = 77;
+            test_package(id, &space)
+        });
+        let [current, _, demand, _] = HSX_IRP_EVENT_GROUPS[0].events;
+        let group = HsxIrpEventGroup {
+            events: [current, DISABLED, demand, DISABLED],
+        };
+        let mut measurements = BTreeMap::new();
+        for (times, bandwidths) in [
+            ([ms(2), ms(400)], [32_000.0, 480.0]),
+            ([ms(6), ms(100)], [16_000.0, 768.0]),
+        ] {
+            group
+                .read_packages(
+                    &mut measurements,
+                    &packages,
+                    &times,
+                    ms(1),
+                    HsxIrpEventKind::Disabled,
+                )
+                .unwrap();
+            for (package, bandwidth) in packages.iter().zip(bandwidths) {
+                let events = &measurements[&package.scope];
+                assert!(!events.contains_key(&HsxIrpEventKind::Disabled));
+                assert_eq!(events[&current.kind].ratio_to(&events[&demand.kind]), 0.5);
+                assert_eq!(events[&current.kind].bytes_per_second(), bandwidth);
+            }
+        }
+        let first = measurements[&packages[0].scope][&current.kind];
+        let second = measurements[&packages[1].scope][&current.kind];
+        assert_eq!(
+            (first.value, first.running, first.scaled()),
+            (2, ms(8), 0.25)
+        );
+        assert_eq!(
+            (second.value, second.running, second.rate()),
+            (6, ms(500), 12.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn default_sample_discards_failed_reads_and_rotates_only_after_reduction() {
+        let mut space = [0; 0x100];
+        space[0xa0] = 9;
+        space[0xb0] = 2;
+        space[0xb8] = 1;
+        let mut collector = test_collector(vec![test_package(5, &space), test_package(0, &space)]);
+        // Only the last counter on the second package falls outside the fixture.
+        collector.packages[1].unit.counters = &[0xa0, 0xa8, 0xb0, 0x100];
+        let interval = Duration::from_millis(1);
+        let error = collector.sample(interval).await.unwrap_err();
+        assert!(error.contains("failed to read PCI"), "{error}");
+        assert_eq!(
+            collector.schedule.scheduled_groups(interval),
+            HSX_IRP_EVENT_GROUPS
+        );
+        for package in &collector.packages {
+            assert_eq!(
+                package.unit.device.read_u32(IRP_UNIT_CONTROL_OFFSET),
+                Ok(pmon::UNIT_FREEZE)
+            );
+        }
+
+        collector.packages[1].unit.counters = &IRP_COUNTER_OFFSETS;
+        // All reads succeed, but the incomplete schedule cannot yield metrics.
+        const INCOMPLETE: [HsxIrpEventGroup; 2] =
+            [HSX_IRP_EVENT_GROUPS[0], HSX_IRP_EVENT_GROUPS[1]];
+        collector.schedule = Schedule::new(&INCOMPLETE);
+        let error = collector.sample(interval).await.unwrap_err();
+        assert!(error.contains("Clockticks is missing"), "{error}");
+        assert_eq!(collector.schedule.scheduled_groups(interval), INCOMPLETE);
+
+        collector.schedule = Schedule::new(&HSX_IRP_EVENT_GROUPS);
+        for package in &collector.packages {
+            package.unit.device.write_u32(0xa0, 0).unwrap();
+        }
+        let metrics = collector.sample(interval).await.unwrap();
+        assert_eq!(metrics.scopes.len(), 2);
+        assert_eq!(metrics.scopes[0].scope.package_id, 0);
+        assert_eq!(metrics.scopes[1].scope.package_id, 5);
+        for scope in metrics.scopes {
+            assert_eq!(scope.pcie_read_current_bytes_per_second, 0.0);
+            assert_eq!(scope.io_write_conflict_ratio, 0.5);
+        }
+        let mut expected = HSX_IRP_EVENT_GROUPS;
+        expected.rotate_left(1);
+        assert_eq!(collector.schedule.scheduled_groups(interval), expected);
     }
 
     #[test]

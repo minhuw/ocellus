@@ -6,8 +6,10 @@ use prometheus_client::registry::Registry;
 use super::events::{
     self, IioEventGroup, IioEventKind, InboundRates, UNUSED, record_group, required_measurement,
 };
-use super::pcie::{IioFreeRunningCounters, PcieCounters};
-use super::registration::{InboundGauges, PcieHelp, PortGauge, ScopeGauge, ScopeLabels, frequency};
+use super::pcie::{self, IioFreeRunningCounters, PcieCounters};
+use super::registration::{
+    InboundGauges, PcieGauges, PcieHelp, ScopeGauge, ScopeLabels, frequency,
+};
 
 use super::{IIO_COUNTER_COUNT, IioEventMeasurement, sample_groups, schedule};
 use crate::metal::msr::Msr;
@@ -22,7 +24,7 @@ use crate::metrics::uncore::spr_pmon::{
     self, FREEZE_AND_RESET_SEQUENCE, UNIT_FREEZE, UNIT_UNFREEZE,
 };
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
 const IIO_PCIE_PORT_COUNT: usize = 8;
@@ -292,14 +294,12 @@ impl SprIioCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        self.config =
-            self.topology
-                .prepare_config(config, BoxType::Iio, IIO_COUNTER_COUNT, "stack")?;
-        // The free-running PCIe counters count on: no delta may span a config.
-        for package in &mut self.packages {
-            package.free_running.previous = None;
-        }
-        Ok(())
+        pcie::set_config(
+            &self.topology,
+            &mut self.config,
+            config,
+            self.packages.iter_mut().map(|p| &mut p.free_running),
+        )
     }
 
     /// Samples the set config for `interval`; `cycle` sets the group temporal
@@ -388,8 +388,7 @@ impl SprIioCollector {
 pub struct SprIioPrometheusMetrics {
     frequency_hz: ScopeGauge,
     inbound: InboundGauges,
-    pcie_read_bytes_per_second: PortGauge,
-    pcie_write_bytes_per_second: PortGauge,
+    pcie: PcieGauges<2>,
 }
 
 impl SprIioPrometheusMetrics {
@@ -397,8 +396,7 @@ impl SprIioPrometheusMetrics {
         Self {
             frequency_hz: frequency(registry),
             inbound: InboundGauges::register(registry),
-            pcie_read_bytes_per_second: PcieHelp::InboundOutbound.register_read(registry),
-            pcie_write_bytes_per_second: PcieHelp::InboundOutbound.register_write(registry),
+            pcie: PcieHelp::InboundOutbound.register_both(registry),
         }
     }
 
@@ -418,20 +416,14 @@ impl SprIioPrometheusMetrics {
             );
         }
 
-        if metrics.ports.is_empty() {
-            self.pcie_read_bytes_per_second.clear();
-            self.pcie_write_bytes_per_second.clear();
-        }
-        for port in metrics.ports {
-            let labels = ScopeLabels::new(port.scope, port.stack.label()).port(port.port_id);
-
-            self.pcie_read_bytes_per_second
-                .get_or_create(&labels)
-                .set(port.read_bytes_per_second);
-            self.pcie_write_bytes_per_second
-                .get_or_create(&labels)
-                .set(port.write_bytes_per_second);
-        }
+        self.pcie.update(metrics.ports, |port| {
+            (
+                port.scope,
+                port.stack.label(),
+                port.port_id,
+                [port.read_bytes_per_second, port.write_bytes_per_second],
+            )
+        });
     }
 }
 
@@ -602,6 +594,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::pmu_config::types::BoxType;
 
     fn scope_sample() -> SprIioMetrics {
         let scope = test_scope();
@@ -680,8 +673,13 @@ mod tests {
 
         let scope = test_scope();
         let stacks = [SPR_IIO_STACKS[3]];
+        let mut collector = SprIioCollector::from_discovery(
+            vec![UncoreLeader { cpu: 0, scope }],
+            vec![iio_socket(scope, &[3])],
+        )
+        .unwrap();
         let start = Instant::now();
-        let sample = |ticks, delta| {
+        let sample = |collector: &mut SprIioCollector, ticks, count| {
             let mut events = BTreeMap::new();
             for group in SPR_IIO_EVENT_GROUPS {
                 record_group(
@@ -691,23 +689,28 @@ mod tests {
                     Duration::from_millis(1),
                 );
             }
-            let ports = if delta == 0 {
-                Vec::new()
-            } else {
-                let mut values = vec![delta; 2 * IIO_PCIE_PORT_COUNT];
-                values[IIO_PCIE_PORT_COUNT..].fill(2 * delta);
-                PCIE.metrics(
+            let mut values = vec![count; 2 * IIO_PCIE_PORT_COUNT];
+            values[IIO_PCIE_PORT_COUNT..].fill(2 * count);
+            let ports = PCIE
+                .advance(
+                    &mut collector.packages[0].free_running,
                     scope,
                     &stacks,
-                    &(start, vec![0; values.len()]),
-                    &(start + Duration::from_secs(1), values),
+                    (start + Duration::from_secs(ticks), values),
                 )
-                .unwrap()
-            };
+                .unwrap();
             let key = test_stack_scope(scope, stacks[0]);
             SprIioMetrics::from_measurements(BTreeMap::from([(key, events)]), ports).unwrap()
         };
-        let samples = [sample(1, 32), sample(2, 0), sample(3, 96)];
+        sample(&mut collector, 0, 0);
+        let initial = sample(&mut collector, 1, 32);
+        let mut config = crate::metrics::testing::pmu_config(BoxType::Iio, 7, 1000);
+        config.program.groups[0].units = BTreeMap::from([(0, BTreeSet::from([3]))]);
+        collector.set_config(Some(config)).unwrap();
+        collector.set_config(None).unwrap();
+        let baseline = sample(&mut collector, 2, 1000);
+        let fresh = sample(&mut collector, 3, 1096);
+        let samples = [initial, baseline, fresh];
         assert_pcie_restore(0x8f, samples.clone().map(IioMetrics::Spr));
         assert_pcie_restore(0xcf, samples.map(IioMetrics::Emr));
     }

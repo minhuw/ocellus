@@ -4,9 +4,9 @@ use std::time::Duration;
 use prometheus_client::registry::Registry;
 
 use super::events::{self, IioEventKind, IioEventSpec, record_group, required_measurement};
-use super::pcie::{IioFreeRunningCounters, PcieCounters};
+use super::pcie::{self, IioFreeRunningCounters, PcieCounters};
 use super::registration::{
-    CompletionGauges, PcieHelp, PortGauge, ScopeGauge, ScopeLabels, frequency, scope_gauge,
+    CompletionGauges, PcieGauges, PcieHelp, ScopeGauge, ScopeLabels, frequency, scope_gauge,
 };
 
 use super::{IIO_COUNTER_COUNT, IioEventMeasurement, latency_seconds, sample_groups, schedule};
@@ -18,7 +18,7 @@ use crate::metrics::uncore::config::{self, ConfigBox};
 use crate::metrics::uncore::skx::{SkxIioStack, UncoreScope, uncore_leaders};
 use crate::metrics::uncore::{counter_writes, write_msrs};
 use crate::pmu_config::types::{
-    BoxType, CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
+    CountAccumulator, CounterSlot, PmuConfig, ProgrammedGroup, UncoreCounts,
 };
 
 const IIO_PCIE_PORT_COUNT: usize = 4;
@@ -186,12 +186,12 @@ impl SkxIioCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        self.config =
-            self.topology
-                .prepare_config(config, BoxType::Iio, IIO_COUNTER_COUNT, "stack")?;
-        // The free-running PCIe counters count on: no delta may span a config.
-        self.discard_readings();
-        Ok(())
+        pcie::set_config(
+            &self.topology,
+            &mut self.config,
+            config,
+            self.packages.iter_mut().map(|p| &mut p.free_running),
+        )
     }
 
     /// Samples the set config for `interval`; `cycle` sets the group temporal
@@ -269,14 +269,6 @@ impl SkxIioCollector {
         Ok(metrics)
     }
 
-    /// Forgets the last PCIe readings, so the next sample reports no PCIe
-    /// bandwidth rather than one averaged over a pause.
-    pub fn discard_readings(&mut self) {
-        for package in &mut self.packages {
-            package.free_running.previous = None;
-        }
-    }
-
     fn rotate_group(&mut self) {
         self.next_group = (self.next_group + 1) % SKX_IIO_EVENT_GROUPS.len();
     }
@@ -289,8 +281,7 @@ pub struct SkxIioPrometheusMetrics {
     l1_misses_per_second: ScopeGauge,
     l2_misses_per_second: ScopeGauge,
     l3_misses_per_second: ScopeGauge,
-    pcie_read_bytes_per_second: PortGauge,
-    pcie_write_bytes_per_second: PortGauge,
+    pcie: PcieGauges<2>,
     tlb_hits_per_second: ScopeGauge,
     tlb_misses_per_second: ScopeGauge,
     vtd_accesses_per_second: ScopeGauge,
@@ -318,8 +309,7 @@ impl SkxIioPrometheusMetrics {
                 "ocellus_iio_l3_misses_per_second",
                 "Interval-derived IIO L3 misses per second",
             ),
-            pcie_read_bytes_per_second: PcieHelp::ReadWrite.register_read(registry),
-            pcie_write_bytes_per_second: PcieHelp::ReadWrite.register_write(registry),
+            pcie: PcieHelp::ReadWrite.register_both(registry),
             tlb_hits_per_second: scope_gauge(
                 registry,
                 "ocellus_iio_tlb_hits_per_second",
@@ -386,20 +376,14 @@ impl SkxIioPrometheusMetrics {
                 .set(scope.vtd_occupancy_entries);
         }
 
-        if metrics.ports.is_empty() {
-            self.pcie_read_bytes_per_second.clear();
-            self.pcie_write_bytes_per_second.clear();
-        }
-        for port in metrics.ports {
-            let labels = ScopeLabels::new(port.scope, port.stack.label()).port(port.port_id);
-
-            self.pcie_read_bytes_per_second
-                .get_or_create(&labels)
-                .set(port.read_bytes_per_second);
-            self.pcie_write_bytes_per_second
-                .get_or_create(&labels)
-                .set(port.write_bytes_per_second);
-        }
+        self.pcie.update(metrics.ports, |port| {
+            (
+                port.scope,
+                port.stack.label(),
+                port.port_id,
+                [port.read_bytes_per_second, port.write_bytes_per_second],
+            )
+        });
     }
 }
 
@@ -583,8 +567,8 @@ pub(crate) mod tests {
         fold_timed_readings,
     };
     use crate::pmu_config::types::{
-        Aggregate, ChaFilters, CountUnit, EventLabels, GroupRunning, Grouping, ProgrammedBoxType,
-        ProgrammedCounter, TemporalStart, UnitCount,
+        Aggregate, BoxType, ChaFilters, CountUnit, EventLabels, GroupRunning, Grouping,
+        ProgrammedBoxType, ProgrammedCounter, TemporalStart, UnitCount,
     };
 
     const CONTROL: u64 = 0x50_0001;
@@ -778,7 +762,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        collector.discard_readings();
+        pcie::discard_readings(collector.packages.iter_mut().map(|p| &mut p.free_running));
 
         // The window ran for a second in between.
         let resumed = PCIE

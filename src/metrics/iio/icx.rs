@@ -7,9 +7,9 @@ use super::events::{
     self, CLOCKTICKS, IioEventGroup, IioEventKind, IioEventSpec, InboundRates, UNUSED,
     required_measurement,
 };
-use super::pcie::{IioFreeRunningCounters, PcieCounters};
+use super::pcie::{self, IioFreeRunningCounters, PcieCounters};
 use super::registration::{
-    CompletionGauges, InboundGauges, PcieHelp, PortGauge, ScopeGauge, ScopeLabels, frequency,
+    CompletionGauges, InboundGauges, PcieGauges, PcieHelp, ScopeGauge, ScopeLabels, frequency,
 };
 
 use super::{IIO_COUNTER_COUNT, IioEventMeasurement, latency_seconds, sample_groups, schedule};
@@ -20,7 +20,7 @@ use crate::metrics::common::ratio;
 use crate::metrics::uncore::config;
 use crate::metrics::uncore::skx::{UncoreScope, uncore_leaders};
 use crate::metrics::uncore::spr_pmon;
-use crate::pmu_config::types::{BoxType, CountAccumulator, PmuConfig, UncoreCounts};
+use crate::pmu_config::types::{CountAccumulator, PmuConfig, UncoreCounts};
 
 const IIO_PCIE_PORT_COUNT: usize = 8;
 const IIO_UNIT_COUNT: usize = 6;
@@ -210,14 +210,12 @@ impl IcxIioCollector {
     /// Counts `config`'s groups from the next sample on, or the default
     /// groups for `None`. Counts restart from 0.
     pub fn set_config(&mut self, config: Option<PmuConfig>) -> Result<(), String> {
-        self.config =
-            self.topology
-                .prepare_config(config, BoxType::Iio, IIO_COUNTER_COUNT, "stack")?;
-        // The free-running PCIe counters count on: no delta may span a config.
-        for package in &mut self.packages {
-            package.free_running.previous = None;
-        }
-        Ok(())
+        pcie::set_config(
+            &self.topology,
+            &mut self.config,
+            config,
+            self.packages.iter_mut().map(|p| &mut p.free_running),
+        )
     }
 
     /// Samples the set config for `interval`; `cycle` sets the group temporal
@@ -296,7 +294,7 @@ pub struct IcxIioPrometheusMetrics {
     completion: CompletionGauges,
     frequency_hz: ScopeGauge,
     inbound: InboundGauges,
-    pcie_read_bytes_per_second: PortGauge,
+    pcie: PcieGauges<1>,
 }
 
 impl IcxIioPrometheusMetrics {
@@ -305,7 +303,7 @@ impl IcxIioPrometheusMetrics {
             completion: CompletionGauges::register(registry),
             frequency_hz: frequency(registry),
             inbound: InboundGauges::register(registry),
-            pcie_read_bytes_per_second: PcieHelp::InboundOutbound.register_read(registry),
+            pcie: PcieHelp::InboundOutbound.register_read_only(registry),
         }
     }
 
@@ -330,16 +328,14 @@ impl IcxIioPrometheusMetrics {
             );
         }
 
-        if metrics.ports.is_empty() {
-            self.pcie_read_bytes_per_second.clear();
-        }
-        for port in metrics.ports {
-            let labels = ScopeLabels::new(port.scope, port.stack.label()).port(port.port_id);
-
-            self.pcie_read_bytes_per_second
-                .get_or_create(&labels)
-                .set(port.read_bytes_per_second);
-        }
+        self.pcie.update(metrics.ports, |port| {
+            (
+                port.scope,
+                port.stack.label(),
+                port.port_id,
+                [port.read_bytes_per_second],
+            )
+        });
     }
 }
 
@@ -480,7 +476,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::pmu_config::types::CounterSlot;
+    use crate::pmu_config::types::{BoxType, CounterSlot};
 
     fn scope_sample() -> IcxIioMetrics {
         let scope = test_scope();
@@ -562,13 +558,28 @@ mod tests {
         assert!((metrics.completion_latency_seconds - 2.0 * 0.007 / 6.0).abs() < 1e-12);
     }
 
+    fn sample_pcie(
+        package: &mut IioPackage,
+        time: Instant,
+        count: u64,
+    ) -> Vec<IcxIioPciePortMetrics> {
+        PCIE.advance(
+            &mut package.free_running,
+            package.scope,
+            &ICX_IIO_STACKS,
+            (time, vec![count; IIO_UNIT_COUNT * IIO_PCIE_PORT_COUNT]),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn restores_only_fresh_pcie_reads() {
         use crate::metrics::iio::{IioMetrics, tests::assert_pcie_restore};
 
+        let mut collector = config_collector();
         let scope = test_scope();
         let start = Instant::now();
-        let sample = |ticks, delta| {
+        let sample = |collector: &mut IcxIioCollector, ticks, count| {
             let mut events = BTreeMap::new();
             for group in ICX_IIO_EVENT_GROUPS {
                 record_group(
@@ -579,24 +590,21 @@ mod tests {
                 )
                 .unwrap();
             }
-            let ports = if delta == 0 {
-                Vec::new()
-            } else {
-                let count = IIO_UNIT_COUNT * IIO_PCIE_PORT_COUNT;
-                PCIE.metrics(
-                    scope,
-                    &ICX_IIO_STACKS,
-                    &(start, vec![0; count]),
-                    &(start + Duration::from_secs(1), vec![delta; count]),
-                )
-                .unwrap()
-            };
+            let time = start + Duration::from_secs(ticks);
+            let ports = sample_pcie(&mut collector.packages[0], time, count);
             let key = test_stack_scope(scope, ICX_IIO_STACKS[0]);
             IioMetrics::Icx(
                 IcxIioMetrics::from_measurements(BTreeMap::from([(key, events)]), ports).unwrap(),
             )
         };
-        assert_pcie_restore(0x6a, [sample(1, 32), sample(2, 0), sample(3, 96)]);
+        sample(&mut collector, 0, 0);
+        let initial = sample(&mut collector, 1, 32);
+        let config = crate::metrics::testing::pmu_config(BoxType::Iio, 7, 1000);
+        collector.set_config(Some(config)).unwrap();
+        collector.set_config(None).unwrap();
+        let baseline = sample(&mut collector, 2, 1000);
+        let fresh = sample(&mut collector, 3, 1096);
+        assert_pcie_restore(0x6a, [initial, baseline, fresh]);
     }
 
     #[test]
@@ -857,6 +865,44 @@ mod tests {
             IIO_COUNTER_COUNT,
             false,
         );
+    }
+
+    #[test]
+    fn rejected_config_preserves_pcie_baselines_across_packages() {
+        let mut collector = config_collector();
+        let start = Instant::now();
+        for (package, count) in collector.packages.iter_mut().zip([10, 20]) {
+            assert!(sample_pcie(package, start, count).is_empty());
+        }
+
+        let mut invalid = crate::metrics::testing::pmu_config(BoxType::Iio, 7, 1000);
+        invalid.program.groups[0]
+            .units
+            .insert(1, BTreeSet::from([6]));
+        assert!(collector.set_config(Some(invalid)).is_err());
+        assert!(!collector.has_config());
+
+        let mut metrics = scope_sample();
+        for package in &mut collector.packages {
+            metrics
+                .ports
+                .extend(sample_pcie(package, start + Duration::from_secs(2), 20));
+        }
+        let mut registry = Registry::default();
+        IcxIioPrometheusMetrics::register(&mut registry).update(metrics);
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        // An unchanged counter still has a valid delta of zero.
+        for (package, rate) in [(0, 160), (1, 0)] {
+            let labels = format!(
+                r#"die="unknown",die_group="unknown",package="{package}",port="0",stack="pcie0""#
+            );
+            let expected = format!("ocellus_iio_pcie_read_bytes_per_second{{{labels}}} {rate}.0");
+            assert!(
+                text.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
     }
 
     #[test]

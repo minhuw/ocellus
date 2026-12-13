@@ -2,9 +2,12 @@
 
 use std::time::Instant;
 
+use super::IIO_COUNTER_COUNT;
 use crate::metal::msr::Msr;
 use crate::metrics::common::events_per_second_f64;
+use crate::metrics::uncore::config::{ConfigBox, ConfigTopology};
 use crate::metrics::uncore::skx::{UncoreScope, mask_counter, wrapping_delta};
+use crate::pmu_config::types::{BoxType, CountAccumulator, PmuConfig};
 
 type Reading = (Instant, Vec<u64>);
 
@@ -20,6 +23,25 @@ impl IioFreeRunningCounters {
             cpu,
             previous: None,
         }
+    }
+}
+
+/// The free-running counters keep counting across config changes. Only an
+/// accepted config (including restored defaults) starts a new PCIe window.
+pub(super) fn set_config<'a, U: ConfigBox + Copy>(
+    topology: &ConfigTopology<U>,
+    active: &mut Option<CountAccumulator>,
+    config: Option<PmuConfig>,
+    counters: impl Iterator<Item = &'a mut IioFreeRunningCounters>,
+) -> Result<(), String> {
+    *active = topology.prepare_config(config, BoxType::Iio, IIO_COUNTER_COUNT, "stack")?;
+    discard_readings(counters);
+    Ok(())
+}
+
+pub(super) fn discard_readings<'a>(counters: impl Iterator<Item = &'a mut IioFreeRunningCounters>) {
+    for counter in counters {
+        counter.previous = None;
     }
 }
 

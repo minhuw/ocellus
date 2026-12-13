@@ -17,7 +17,7 @@ pub(super) struct ScopeLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub(super) struct PortLabels {
+struct PortLabels {
     die: String,
     die_group: String,
     package: String,
@@ -35,7 +35,7 @@ impl ScopeLabels {
         }
     }
 
-    pub(super) fn port(self, port: u32) -> PortLabels {
+    fn port(self, port: u32) -> PortLabels {
         PortLabels {
             die: self.die,
             die_group: self.die_group,
@@ -47,7 +47,7 @@ impl ScopeLabels {
 }
 
 pub(super) type ScopeGauge = Family<ScopeLabels, Gauge<f64, AtomicU64>>;
-pub(super) type PortGauge = Family<PortLabels, Gauge<f64, AtomicU64>>;
+type PortGauge = Family<PortLabels, Gauge<f64, AtomicU64>>;
 
 pub(super) fn scope_gauge(registry: &mut Registry, name: &str, help: &str) -> ScopeGauge {
     let gauge = ScopeGauge::default();
@@ -151,13 +151,46 @@ impl InboundGauges {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct PcieGauges<const DIRECTIONS: usize>([PortGauge; DIRECTIONS]);
+
+impl<const DIRECTIONS: usize> PcieGauges<DIRECTIONS> {
+    pub(super) fn update<P>(
+        &self,
+        ports: Vec<P>,
+        values: impl Fn(P) -> (UncoreScope, &'static str, u32, [f64; DIRECTIONS]),
+    ) {
+        // A baseline has no deltas. Remove only the cached port series.
+        if ports.is_empty() {
+            for gauge in &self.0 {
+                gauge.clear();
+            }
+        }
+        for port in ports {
+            let (scope, stack, id, rates) = values(port);
+            let labels = ScopeLabels::new(scope, stack).port(id);
+            for (gauge, rate) in self.0.iter().zip(rates) {
+                gauge.get_or_create(&labels).set(rate);
+            }
+        }
+    }
+}
+
 pub(super) enum PcieHelp {
     ReadWrite,
     InboundOutbound,
 }
 
 impl PcieHelp {
-    pub(super) fn register_read(self, registry: &mut Registry) -> PortGauge {
+    pub(super) fn register_read_only(self, registry: &mut Registry) -> PcieGauges<1> {
+        PcieGauges([self.register_read(registry)])
+    }
+
+    pub(super) fn register_both(self, registry: &mut Registry) -> PcieGauges<2> {
+        PcieGauges([self.register_read(registry), self.register_write(registry)])
+    }
+
+    fn register_read(&self, registry: &mut Registry) -> PortGauge {
         let help = match self {
             Self::ReadWrite => "IIO free-running PCIe read bandwidth in bytes per second",
             Self::InboundOutbound => "IIO free-running PCIe inbound bandwidth in bytes per second",
@@ -171,7 +204,7 @@ impl PcieHelp {
         gauge
     }
 
-    pub(super) fn register_write(self, registry: &mut Registry) -> PortGauge {
+    fn register_write(&self, registry: &mut Registry) -> PortGauge {
         let help = match self {
             Self::ReadWrite => "IIO free-running PCIe write bandwidth in bytes per second",
             Self::InboundOutbound => "IIO free-running PCIe outbound bandwidth in bytes per second",

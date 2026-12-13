@@ -97,7 +97,7 @@ pub(super) struct MsrRdtCollector<R: RegisterIo = CpuMsrs> {
 impl MsrRdtCollector {
     pub(super) fn new(capabilities: RdtCapabilities) -> Result<Self, String> {
         ensure_resctrl_unmounted()?;
-        let domains = rdt_domains(capabilities.max_rmid)?;
+        let domains = rdt_domains(capabilities.max_l3_rmid)?;
         // Reuse handles across internal polls. Opening every CPU also checks
         // access before changing any package or CPU state.
         let mut msrs = BTreeMap::new();
@@ -142,7 +142,7 @@ impl<R: RegisterIo> MsrRdtCollector<R> {
             for &cpu in &domain.cpus {
                 match self.io.read(cpu, IA32_PQR_ASSOC) {
                     Ok(value) => {
-                        let rmid = pqr_assoc_rmid(value, self.capabilities.rmid_mask);
+                        let rmid = pqr_assoc_rmid(value, self.capabilities.association_mask);
                         if rmid != expected {
                             conflicts.push(format!(
                                 "package {} CPU {cpu} has RMID {rmid} (expected {expected})",
@@ -204,7 +204,7 @@ impl<R: RegisterIo> MsrRdtCollector<R> {
                     .io
                     .read(cpu, IA32_PQR_ASSOC)
                     .map_err(|error| format!("failed to check {resource}: {error}"))?;
-                let current = pqr_assoc_rmid(original, self.capabilities.rmid_mask);
+                let current = pqr_assoc_rmid(original, self.capabilities.association_mask);
                 if current != 0 {
                     return Err(format!(
                         "cannot assign {resource}: found RMID {current}; {RECOVERY}"

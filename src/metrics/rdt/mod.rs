@@ -155,12 +155,12 @@ struct RdtDomain {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RdtCapabilities {
+    association_mask: u64,
     conversion_factor_bytes: u64,
     local_bandwidth: bool,
+    max_l3_rmid: u32,
     mbm_counter_mask: u64,
-    max_rmid: u32,
     occupancy: bool,
-    rmid_mask: u64,
     total_bandwidth: bool,
 }
 
@@ -655,8 +655,8 @@ impl RdtPrometheusMetrics {
     }
 }
 
-fn rdt_capabilities() -> Option<RdtCapabilities> {
-    let cpuid = raw_cpuid::CpuId::new();
+fn rdt_capabilities(reader: impl raw_cpuid::CpuIdReader) -> Option<RdtCapabilities> {
+    let cpuid = raw_cpuid::CpuId::with_cpuid_reader(reader.clone());
 
     if !cpuid
         .get_extended_feature_info()
@@ -667,27 +667,29 @@ fn rdt_capabilities() -> Option<RdtCapabilities> {
 
     let info = cpuid.get_rdt_monitoring_info()?;
     let l3 = info.l3_monitoring()?;
-    let max_rmid = info.rmid_range().min(l3.maximum_rmid_range());
+    // Both maxima are inclusive. IA32_PQR_ASSOC can hold another owner's
+    // RMID even when that RMID is outside the L3 monitoring range.
+    let processor_max = info.rmid_range();
 
     Some(RdtCapabilities {
+        association_mask: rmid_mask(processor_max),
         conversion_factor_bytes: u64::from(l3.conversion_factor()),
         local_bandwidth: l3.has_local_bandwidth_monitoring(),
-        mbm_counter_mask: mbm_counter_mask(mbm_counter_width()),
-        max_rmid,
+        max_l3_rmid: processor_max.min(l3.maximum_rmid_range()),
+        mbm_counter_mask: mbm_counter_mask(mbm_counter_width(&reader)),
         occupancy: l3.has_occupancy_monitoring(),
-        rmid_mask: rmid_mask(max_rmid),
         total_bandwidth: l3.has_total_bandwidth_monitoring(),
     })
     .filter(|capabilities| {
         capabilities.occupancy
             && capabilities.conversion_factor_bytes > 0
-            && capabilities.max_rmid > 0
+            && capabilities.max_l3_rmid > 0
     })
 }
 
 fn supported_rdt_capabilities(architecture: &Architecture) -> Result<RdtCapabilities, String> {
     let model = architecture.intel_server_model();
-    rdt_capabilities()
+    rdt_capabilities(raw_cpuid::CpuIdReaderNative)
         .filter(|capabilities| supported_model_for_rdt_monitoring(model, capabilities))
         .ok_or_else(|| {
             format!(
@@ -1882,13 +1884,14 @@ fn physical_rmid(
     snc_nodes_per_l3_cache: u32,
     max_physical_rmid: u32,
 ) -> Option<u32> {
-    let snc_nodes_per_l3_cache = snc_nodes_per_l3_cache.max(1);
-    let logical_rmid_count = (max_physical_rmid + 1) / snc_nodes_per_l3_cache;
-    if logical_rmid_count == 0 || logical_rmid >= logical_rmid_count {
+    let nodes = u64::from(snc_nodes_per_l3_cache.max(1));
+    let logical_rmid_count = (u64::from(max_physical_rmid) + 1) / nodes;
+    let logical_rmid = u64::from(logical_rmid);
+    if logical_rmid >= logical_rmid_count {
         return None;
     }
 
-    Some(logical_rmid + (node_id % snc_nodes_per_l3_cache) * logical_rmid_count)
+    u32::try_from(logical_rmid + (u64::from(node_id) % nodes) * logical_rmid_count).ok()
 }
 
 fn rdt_cache_domain(topology: &CpuTopology) -> Result<RdtCacheDomain, String> {
@@ -1962,8 +1965,8 @@ fn mbm_counter_mask(width: u32) -> u64 {
     bit_width_mask(width.min(62))
 }
 
-fn mbm_counter_width() -> u32 {
-    let l3_monitoring = raw_cpuid::cpuid!(CPUID_RDT_MONITORING, CPUID_RDT_L3_MONITORING_SUBLEAF);
+fn mbm_counter_width(reader: &impl raw_cpuid::CpuIdReader) -> u32 {
+    let l3_monitoring = reader.cpuid2(CPUID_RDT_MONITORING, CPUID_RDT_L3_MONITORING_SUBLEAF);
     MBM_COUNTER_WIDTH_BASE + (l3_monitoring.eax & MBM_COUNTER_WIDTH_MASK)
 }
 
@@ -3219,12 +3222,12 @@ mod tests {
     #[test]
     fn reports_cmt_support_only_for_known_rdt_models() {
         let capabilities = RdtCapabilities {
+            association_mask: 1023,
             conversion_factor_bytes: 64,
             local_bandwidth: false,
+            max_l3_rmid: 1023,
             mbm_counter_mask: QM_CTR_DATA_MASK,
-            max_rmid: 1023,
             occupancy: true,
-            rmid_mask: 1023,
             total_bandwidth: false,
         };
 

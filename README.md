@@ -473,12 +473,13 @@ the removal already happened. Ocellus does not retry it by name.
    groups intact. Release the lock, restart Ocellus and check for skipped CPUs.
 
 Without resctrl, check the logged packages, CPUs and `IA32_PQR_ASSOC` RMIDs
-against other monitors and kernel ownership. Any nonzero initial RMID
-conflicts, even one matching the proposed assignment. A changed assignment
-or new resctrl mount during collection stops direct RDT. On shutdown or failed
-setup Ocellus attempts to restore its MSR changes only while resctrl remains
-unmounted and the written values still match. Have the owner release live
-assignments. A familiar RMID alone never proves abandonment.
+against other monitors and kernel ownership. Ocellus checks the full
+processor-wide RMID field. Any nonzero initial RMID conflicts, even one
+outside the L3 monitoring range or matching the proposed assignment. A
+changed assignment or new resctrl mount during collection stops direct RDT.
+On shutdown or failed setup Ocellus attempts to restore its MSR changes only
+while resctrl remains unmounted and the written values still match. Have the
+owner release live assignments. A familiar RMID alone never proves abandonment.
 
 ### RDT memory bandwidth on Skylake-SP and Cascade Lake
 

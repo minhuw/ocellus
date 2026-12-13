@@ -10,6 +10,7 @@ struct FakeMsrs {
     writes: RefCell<Vec<(u32, u64, u64)>>,
     failures: RefCell<BTreeSet<(u32, u64, u64)>>,
     unreadable: Cell<Option<(u32, u64)>>,
+    association_after_scan: Cell<Option<(u32, u64)>>,
     mounted: Cell<bool>,
 }
 
@@ -40,7 +41,15 @@ impl direct::RegisterIo for &FakeMsrs {
             let event = self.get(cpu, IA32_QM_EVTSEL) & 0xff;
             Ok(self.counters.get()[event as usize - 1])
         } else {
-            Ok(self.get(cpu, register))
+            let value = self.get(cpu, register);
+            if register == IA32_PQR_ASSOC
+                && let Some((target, next)) = self.association_after_scan.get()
+                && cpu == target
+            {
+                self.association_after_scan.set(None);
+                self.set(cpu, register, next);
+            }
+            Ok(value)
         }
     }
 
@@ -56,16 +65,21 @@ impl direct::RegisterIo for &FakeMsrs {
     }
 }
 
+fn capabilities_with_limits(processor: u32, l3: u32) -> Option<RdtCapabilities> {
+    rdt_capabilities(|leaf, subleaf| {
+        let (eax, ebx, ecx, edx) = match (leaf, subleaf) {
+            (0, 0) => (0x0f, 0, 0, 0),
+            (7, 0) => (0, 1 << 12, 0, 0), // RDT monitoring
+            (0x0f, 0) => (0, processor, 0, 1 << 1),
+            (0x0f, 1) => (0, 64, l3, 0b111),
+            _ => (0, 0, 0, 0),
+        };
+        raw_cpuid::CpuIdResult { eax, ebx, ecx, edx }
+    })
+}
+
 fn capabilities() -> RdtCapabilities {
-    RdtCapabilities {
-        conversion_factor_bytes: 64,
-        local_bandwidth: true,
-        mbm_counter_mask: mbm_counter_mask(24),
-        max_rmid: 1023,
-        occupancy: true,
-        rmid_mask: rmid_mask(1023),
-        total_bandwidth: true,
-    }
+    capabilities_with_limits(1023, 1023).unwrap()
 }
 
 fn poll_at(
@@ -601,6 +615,114 @@ fn snc_domain(cpu: u32, package: u32) -> RdtDomain {
     domain.physical_rmid = cpu + 1;
     domain.snc_nodes_per_l3_cache = 2;
     domain
+}
+
+#[test]
+fn direct_rmid_limits_are_inclusive_and_snc_uses_the_smaller_range() {
+    for (processor, l3, mask) in [(1023, 255, 1023), (255, 255, 255), (255, 1023, 255)] {
+        let caps = capabilities_with_limits(processor, l3).unwrap();
+        assert_eq!(caps.max_l3_rmid, 255);
+        assert_eq!(caps.association_mask, mask);
+        assert_eq!(physical_rmid(255, 0, 1, caps.max_l3_rmid), Some(255));
+        assert_eq!(physical_rmid(256, 0, 1, caps.max_l3_rmid), None);
+        assert_eq!(physical_rmid(127, 1, 2, caps.max_l3_rmid), Some(255));
+        assert_eq!(physical_rmid(128, 1, 2, caps.max_l3_rmid), None);
+    }
+    let caps = capabilities_with_limits(u32::MAX, u32::MAX).unwrap();
+    assert_eq!(caps.association_mask, u64::from(u32::MAX));
+    assert_eq!(
+        physical_rmid(u32::MAX, 0, 1, caps.max_l3_rmid),
+        Some(u32::MAX)
+    );
+    assert!(capabilities_with_limits(0, 255).is_none());
+    assert!(capabilities_with_limits(1023, 0).is_none());
+}
+
+#[test]
+fn direct_rmid_assignment_preserves_bits_outside_the_processor_field() {
+    for l3 in [255, 1023] {
+        let caps = capabilities_with_limits(255, l3).unwrap();
+        let io = FakeMsrs::default();
+        let original = 0x8000_0005_0000_0100;
+        io.set(0, IA32_PQR_ASSOC, original);
+        let domain = test_domain(vec![0, 1], test_scope());
+        let mut collector = MsrRdtCollector::initialize(caps, vec![domain], &io).unwrap();
+        assert_eq!(io.get(0, IA32_PQR_ASSOC), original | 1);
+        assert!(collector.poll(true).unwrap().is_none());
+        let changed_cos = (7 << 32) | 1;
+        io.set(1, IA32_PQR_ASSOC, changed_cos);
+        io.writes.borrow_mut().clear();
+        drop(collector);
+        assert_eq!(*io.writes.borrow(), vec![(0, IA32_PQR_ASSOC, original)]);
+        assert_eq!(io.get(1, IA32_PQR_ASSOC), changed_cos);
+    }
+}
+
+#[test]
+fn direct_rmid_scan_rejects_high_and_invalid_associations_before_any_write() {
+    // 768 is outside the reported maximum of 512 but still in its 10-bit field.
+    for (cpu, processor, live) in [(0, 1023, 256), (1, 1023, 256), (1, 512, 768)] {
+        let caps = capabilities_with_limits(processor, 255).unwrap();
+        let io = FakeMsrs::default();
+        let original = (5 << 32) | live;
+        io.set(cpu, IA32_PQR_ASSOC, original);
+        io.set(0, MSR_RMID_SNC_CONFIG, 5);
+        let domains = vec![snc_domain(0, 0), snc_domain(1, 0)];
+        let error = MsrRdtCollector::initialize(caps, domains, &io).unwrap_err();
+        assert!(
+            error.contains(&format!("package 0 CPU {cpu} has RMID {live}")),
+            "{error}"
+        );
+        assert!(error.contains("owner"), "{error}");
+        assert!(io.writes.borrow().is_empty());
+        assert_eq!(io.get(cpu, IA32_PQR_ASSOC), original);
+    }
+}
+
+#[test]
+fn direct_rmid_recheck_rolls_back_only_our_writes_on_a_late_conflict() {
+    let caps = capabilities_with_limits(1023, 255).unwrap();
+    let io = FakeMsrs::default();
+    let original = 0x8000_0005_0000_0400;
+    let foreign = (7 << 32) | 256;
+    io.set(0, IA32_PQR_ASSOC, original);
+    io.set(0, MSR_RMID_SNC_CONFIG, 5);
+    io.association_after_scan.set(Some((1, foreign)));
+    let domains = vec![snc_domain(0, 0), snc_domain(1, 0)];
+    let error = MsrRdtCollector::initialize(caps, domains, &io).unwrap_err();
+    assert!(
+        error.contains("cannot assign CPU 1 RMID 2: found RMID 256"),
+        "{error}"
+    );
+    assert_eq!(io.get(1, IA32_PQR_ASSOC), foreign);
+    assert_eq!(
+        *io.writes.borrow(),
+        vec![
+            (0, MSR_RMID_SNC_CONFIG, 4),
+            (0, IA32_PQR_ASSOC, original | 1),
+            (0, IA32_PQR_ASSOC, original),
+            (0, MSR_RMID_SNC_CONFIG, 5),
+        ]
+    );
+}
+
+#[test]
+fn direct_rmid_poll_and_cleanup_preserve_a_change_above_the_l3_limit() {
+    let caps = capabilities_with_limits(1023, 255).unwrap();
+    let io = FakeMsrs::default();
+    let clos = 0x8000_0005_0000_0000;
+    io.set(0, IA32_PQR_ASSOC, clos);
+    let domain = test_domain(vec![0, 1], test_scope());
+    let mut collector = MsrRdtCollector::initialize(caps, vec![domain], &io).unwrap();
+    assert_eq!(io.get(0, IA32_PQR_ASSOC), clos | 1);
+    assert!(collector.poll(true).unwrap().is_none());
+    io.writes.borrow_mut().clear();
+    io.set(0, IA32_PQR_ASSOC, clos | 257);
+    let error = collector.poll(false).unwrap_err();
+    assert!(error.contains("CPU 0 has RMID 257 (expected 1)"), "{error}");
+    drop(collector);
+    assert_eq!(io.get(0, IA32_PQR_ASSOC), clos | 257);
+    assert_eq!(*io.writes.borrow(), vec![(1, IA32_PQR_ASSOC, 0)]);
 }
 
 #[test]

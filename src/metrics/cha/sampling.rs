@@ -61,10 +61,6 @@ impl SamplingPhase {
         };
     }
 
-    pub fn restart_groups(&mut self) {
-        self.next_group = 0;
-    }
-
     /// Commit one successful sample. Groups advance by one batch, while
     /// physical units rotate once per slice, including repeated rounds.
     pub fn advance(&mut self, group_count: usize, measured_slices: usize) {

@@ -1012,15 +1012,12 @@ mod tests {
         );
     }
 
-    /// The CHA collector's `ChaEventGroup::tor(ChaTorOpcode::ItoM)`, the
-    /// mem-io-itom profile (src/metrics/cha/skx.rs:460-489, 673-674):
-    /// filter0 `ChaFilter0::none()` = 0 (:463); filter1
-    /// `ChaFilter1::total_opcode(0x248)` (:464, :494) with the default
-    /// locality, `value()` (:153-174) = 0x49033, also Intel's FILTER_VALUE of
-    /// UNC_CHA_TOR_INSERTS.IO_MISS_ITOM; counters
-    /// `pmon::counter_control(0x35, umask, true)` (:786) with umasks 0x34,
-    /// 0x24, 0x31, 0x21 (cha/mod.rs:247-257) = 0x523435, 0x522435, 0x523135,
-    /// 0x522135, here without the reset bit (1 << 17).
+    /// Matches the filters of the CHA collector's ItoM transaction groups
+    /// (src/metrics/cha/skx.rs): filter0 `ChaFilter0::none()` = 0 and filter1
+    /// `ChaFilter1::total_opcode(0x248)` = 0x49033, also Intel's FILTER_VALUE
+    /// of UNC_CHA_TOR_INSERTS.IO_MISS_ITOM. The controls are the collector's
+    /// `pmon::counter_control(0x35, umask, true)` with umasks 0x34, 0x24, 0x31
+    /// and 0x21 (`ChaRequestSource`), here without the reset bit (1 << 17).
     #[test]
     fn matches_the_cha_collector_itom_tor_group() {
         let programs = validate_json(pmu(

@@ -14,20 +14,18 @@ use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metal::arch::skx::pmon;
 use crate::metal::msr::Msr;
 use crate::metal::pci;
-use crate::metrics::EventProfile;
 use crate::metrics::cha::{
     CHA_COUNTER_COUNT, ChaEventKind, ChaEventMeasurement, ChaMeasurementAccumulator,
-    ChaRequestLocality, ChaTransactionLabel, LLC_LOOKUP_STATES, event_rate, ha_request_metrics,
-    linux_uncore_unit_ids, llc_lookup_metrics_for_states, llc_victim_metrics, pci_location_for_cpu,
-    request_queue_metrics, required_measurement, sf_eviction_metrics, transaction_metrics,
+    ChaTransactionLabel, event_rate, ha_request_metrics, linux_uncore_unit_ids, llc_lookup_metrics,
+    llc_victim_metrics, pci_location_for_cpu, request_queue_metrics, required_measurement,
+    sf_eviction_metrics, transaction_metrics,
 };
 pub use crate::metrics::cha::{
     ChaCacheState, ChaEvictionMetrics, ChaHaRequestLocality, ChaHaRequestMetrics,
     ChaLlcLookupMetrics, ChaLlcVictimMetrics, ChaLookupOperation, ChaMultiplexMode,
     ChaNoCreditDirection, ChaNoCreditMetrics, ChaRequestOperation, ChaRequestQueueMetrics,
     ChaRequestSource, ChaRxcMetrics, ChaRxcQueue, ChaScopeMetrics, ChaSfEvictionMetrics,
-    ChaTorInsertMetrics, ChaTorOpcode, ChaTorResult, ChaTransactionMetrics, ChaTransactionResult,
-    ChaTransactionResultMetrics,
+    ChaTransactionMetrics, ChaTransactionResult, ChaTransactionResultMetrics,
 };
 use crate::metrics::common::{BYTES_PER_CACHE_LINE, ratio_f64, topology_label};
 use crate::metrics::uncore;
@@ -38,6 +36,7 @@ use crate::pmu_config::types::{
 };
 
 const SKX_CHA_EVENT_GROUP_COUNT: usize = 37;
+pub(crate) const EVENT_GROUP_COUNT: usize = SKX_CHA_EVENT_GROUP_COUNT;
 const SKX_CAPID6_OFFSET: u64 = 0x9c;
 const SKX_CAPID_DEVICE_ID: u16 = 0x2083;
 const SKX_CHA_CAPID6_MASK: u32 = (1_u32 << SKX_MAX_CHA_COUNT) - 1;
@@ -115,57 +114,34 @@ impl ChaFilter0 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChaFilter1 {
-    local: bool,
     opcode0: u16,
     opcode1: u16,
-    remote: bool,
 }
 
 impl ChaFilter1 {
     const fn total_all_opcodes() -> Self {
         Self {
-            local: true,
             opcode0: 0,
             opcode1: 0,
-            remote: true,
         }
     }
 
     const fn total_opcode(opcode0: u16) -> Self {
         Self {
-            local: true,
             opcode0,
             opcode1: 0,
-            remote: true,
-        }
-    }
-
-    const fn with_locality(self, locality: ChaRequestLocality) -> Self {
-        match locality {
-            ChaRequestLocality::All => self,
-            ChaRequestLocality::Local => Self {
-                local: true,
-                remote: false,
-                ..self
-            },
         }
     }
 
     const fn value(self) -> u32 {
-        let remote = if self.remote {
-            CHA_FILTER1_REMOTE_BIT
-        } else {
-            0
-        };
-        let local = if self.local { CHA_FILTER1_LOCAL_BIT } else { 0 };
         let all_opcodes = if self.opcode0 == 0 && self.opcode1 == 0 {
             CHA_FILTER1_ALL_OPCODE_BIT
         } else {
             0
         };
 
-        remote
-            | local
+        CHA_FILTER1_REMOTE_BIT
+            | CHA_FILTER1_LOCAL_BIT
             | all_opcodes
             | CHA_FILTER1_NEAR_MEMORY_BIT
             | CHA_FILTER1_NOT_NEAR_MEMORY_BIT
@@ -202,12 +178,10 @@ enum ChaGroupId {
     HaRequests,
     LlcLookup(ChaCacheState),
     LlcVictims,
-    LlcVictimsLocal,
     NoCredits,
     RequestQueue(ChaRequestSource),
     Rxc(ChaRxcQueue),
     SfEvictions,
-    Tor(ChaTorOpcode),
     Transaction(ChaTransactionKind, ChaTransactionResult),
 }
 
@@ -218,12 +192,10 @@ impl ChaGroupId {
             Self::HaRequests => "ha_requests".to_string(),
             Self::LlcLookup(state) => format!("llc_lookup_{}", state.label()),
             Self::LlcVictims => "llc_victims".to_string(),
-            Self::LlcVictimsLocal => "llc_victims_local".to_string(),
             Self::NoCredits => "no_credits".to_string(),
             Self::RequestQueue(source) => format!("request_queue_{}", source.label()),
             Self::Rxc(queue) => format!("rxc_{}", queue.label()),
             Self::SfEvictions => "sf_evictions".to_string(),
-            Self::Tor(opcode) => format!("tor_{}", opcode.label()),
             Self::Transaction(transaction, result) => {
                 format!("trx_{}_{}", transaction.label().as_str(), result.label())
             }
@@ -337,21 +309,6 @@ impl ChaEventGroup {
         }
     }
 
-    /// LLC victims of local lines (LOCAL_M/E/S/F), as peacock counted them.
-    const fn llc_victims_local() -> Self {
-        Self {
-            id: ChaGroupId::LlcVictimsLocal,
-            filter0: ChaFilter0::none(),
-            filter1: ChaFilter1::total_all_opcodes(),
-            events: [
-                ChaEventSpec::sum(ChaEventKind::LlcVictim(ChaCacheState::M), 0x37, 0x21),
-                ChaEventSpec::sum(ChaEventKind::LlcVictim(ChaCacheState::E), 0x37, 0x22),
-                ChaEventSpec::sum(ChaEventKind::LlcVictim(ChaCacheState::S), 0x37, 0x24),
-                ChaEventSpec::sum(ChaEventKind::LlcVictim(ChaCacheState::F), 0x37, 0x28),
-            ],
-        }
-    }
-
     const fn no_credits() -> Self {
         Self {
             id: ChaGroupId::NoCredits,
@@ -456,55 +413,7 @@ impl ChaEventGroup {
             ],
         }
     }
-
-    /// TOR inserts of one opcode: IO and IA, all and misses, in one time slice.
-    const fn tor(opcode: ChaTorOpcode) -> Self {
-        Self {
-            id: ChaGroupId::Tor(opcode),
-            filter0: ChaFilter0::none(),
-            filter1: ChaFilter1::total_opcode(skx_tor_opcode(opcode)),
-            events: [
-                ChaEventSpec::sum(
-                    ChaEventKind::TorInsert(opcode, ChaRequestSource::Io, ChaTorResult::All),
-                    0x35,
-                    ChaRequestSource::Io.all_umask(),
-                ),
-                ChaEventSpec::sum(
-                    ChaEventKind::TorInsert(opcode, ChaRequestSource::Io, ChaTorResult::Miss),
-                    0x35,
-                    ChaRequestSource::Io.result_umask(ChaTransactionResult::Miss),
-                ),
-                ChaEventSpec::sum(
-                    ChaEventKind::TorInsert(opcode, ChaRequestSource::Ia, ChaTorResult::All),
-                    0x35,
-                    ChaRequestSource::Ia.all_umask(),
-                ),
-                ChaEventSpec::sum(
-                    ChaEventKind::TorInsert(opcode, ChaRequestSource::Ia, ChaTorResult::Miss),
-                    0x35,
-                    ChaRequestSource::Ia.result_umask(ChaTransactionResult::Miss),
-                ),
-            ],
-        }
-    }
 }
-
-/// Skylake-SP IDI opcodes (uncore guide table 3-1) for the TOR insert groups.
-const fn skx_tor_opcode(opcode: ChaTorOpcode) -> u16 {
-    match opcode {
-        ChaTorOpcode::ItoM => 0x248,
-        ChaTorOpcode::RdCur => 0x21e,
-        ChaTorOpcode::Rfo => 0x200,
-        ChaTorOpcode::WbMtoI => 0x244,
-    }
-}
-
-const CHA_TOR_OPCODES: [ChaTorOpcode; 4] = [
-    ChaTorOpcode::ItoM,
-    ChaTorOpcode::Rfo,
-    ChaTorOpcode::RdCur,
-    ChaTorOpcode::WbMtoI,
-];
 
 const CHA_TRANSACTIONS: [ChaTransactionKind; 10] = [
     ChaTransactionKind::IoPciRdCur,
@@ -659,96 +568,6 @@ const SKX_CHA_EVENT_GROUPS: [ChaEventGroup; SKX_CHA_EVENT_GROUP_COUNT] = [
     ChaEventGroup::sf_evictions(),
 ];
 
-/// mem-io two-type write hit (E1): one TOR insert group per opcode the
-/// `ItoM_M`/`ItoM_SF_E` subtractions use, plus the M and SF_E lookups.
-const SKX_MEM_IO_2HIT_CHA_EVENT_GROUPS: [ChaEventGroup; 6] = [
-    ChaEventGroup::tor(ChaTorOpcode::ItoM),
-    ChaEventGroup::tor(ChaTorOpcode::Rfo),
-    ChaEventGroup::tor(ChaTorOpcode::RdCur),
-    ChaEventGroup::tor(ChaTorOpcode::WbMtoI),
-    ChaEventGroup::llc_lookup(ChaCacheState::M),
-    ChaEventGroup::llc_lookup(ChaCacheState::SfE),
-];
-
-/// mem-io limited/special way experiments (E2, E3): ItoM hit rate only.
-const SKX_MEM_IO_ITOM_CHA_EVENT_GROUPS: [ChaEventGroup; 1] =
-    [ChaEventGroup::tor(ChaTorOpcode::ItoM)];
-
-/// mem-io BASIC metric list (E6-E10): the twelve groups of peacock 3565bd2,
-/// in its order, so each group gets the same time slice as the original.
-const SKX_MEM_IO_BASIC_CHA_EVENT_GROUPS: [ChaEventGroup; 12] = [
-    ChaEventGroup::eviction(),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoPciRdCur,
-        ChaTransactionResult::Hit,
-        ChaRequestSource::Io,
-        0x21e,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoPciRdCur,
-        ChaTransactionResult::Miss,
-        ChaRequestSource::Io,
-        0x21e,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoItoM,
-        ChaTransactionResult::Hit,
-        ChaRequestSource::Io,
-        0x248,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoItoM,
-        ChaTransactionResult::Miss,
-        ChaRequestSource::Io,
-        0x248,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoWbMtoI,
-        ChaTransactionResult::Hit,
-        ChaRequestSource::Io,
-        0x244,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoItoMCacheNear,
-        ChaTransactionResult::Hit,
-        ChaRequestSource::Io,
-        0x200,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IoItoMCacheNear,
-        ChaTransactionResult::Miss,
-        ChaRequestSource::Io,
-        0x200,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IaDrd,
-        ChaTransactionResult::Hit,
-        ChaRequestSource::Ia,
-        0x202,
-    ),
-    ChaEventGroup::transaction(
-        ChaTransactionKind::IaDrd,
-        ChaTransactionResult::Miss,
-        ChaRequestSource::Ia,
-        0x202,
-    ),
-    ChaEventGroup::llc_victims_local(),
-    ChaEventGroup::ha_requests(),
-];
-
-fn skx_cha_event_groups(profile: EventProfile) -> &'static [ChaEventGroup] {
-    match profile {
-        EventProfile::Default => &SKX_CHA_EVENT_GROUPS,
-        EventProfile::MemIo2Hit => &SKX_MEM_IO_2HIT_CHA_EVENT_GROUPS,
-        EventProfile::MemIoBasic => &SKX_MEM_IO_BASIC_CHA_EVENT_GROUPS,
-        EventProfile::MemIoItom => &SKX_MEM_IO_ITOM_CHA_EVENT_GROUPS,
-    }
-}
-
-pub(crate) fn event_group_count(profile: EventProfile) -> usize {
-    skx_cha_event_groups(profile).len()
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ChaUnit {
     cpu: u32,
@@ -764,10 +583,10 @@ impl ChaUnit {
         self.write_unit_control(u64::from(pmon::UNIT_FREEZE_AND_RESET))
     }
 
-    fn program(self, group: ChaEventGroup, locality: ChaRequestLocality) -> Result<(), String> {
+    fn program(self, group: ChaEventGroup) -> Result<(), String> {
         let filters = ChaFilters {
             filter0: u64::from(group.filter0.value()),
-            filter1: u64::from(programmed_filter1(group, locality)),
+            filter1: u64::from(group.filter1.value()),
         };
         let controls = group
             .events
@@ -826,47 +645,16 @@ pub struct SkxChaMetrics {
     pub sample_window_seconds: f64,
     pub scopes: Vec<ChaScopeMetrics>,
     pub sf_evictions: Vec<ChaSfEvictionMetrics>,
-    pub tor_inserts: Vec<ChaTorInsertMetrics>,
     pub transaction_results: Vec<ChaTransactionResultMetrics>,
     pub transactions: Vec<ChaTransactionMetrics>,
 }
 
 impl SkxChaMetrics {
-    /// Derives the metrics of the event groups in `groups`. Metrics whose
-    /// groups are not in the profile are omitted; a measurement missing from
-    /// a group that is in the profile is still an error.
     fn from_measurements(
-        groups: &[ChaEventGroup],
         measurements: BTreeMap<UncoreScope, BTreeMap<ChaEventKind, ChaEventMeasurement>>,
         event_groups: Vec<ChaEventGroupTiming>,
         sample_window: Duration,
     ) -> Result<Self, String> {
-        let measured = measured_event_kinds(groups);
-        let lookup_states = LLC_LOOKUP_STATES
-            .into_iter()
-            .filter(|&state| {
-                measured.contains(&ChaEventKind::LlcLookup(state, ChaLookupOperation::Any))
-            })
-            .collect::<Vec<_>>();
-        let request_queue_sources = [ChaRequestSource::Ia, ChaRequestSource::Io]
-            .into_iter()
-            .filter(|&source| measured.contains(&ChaEventKind::RequestQueueOccupancy(source)))
-            .collect::<Vec<_>>();
-        let rxc_queues = [ChaRxcQueue::Irq, ChaRxcQueue::Prq]
-            .into_iter()
-            .filter(|&queue| measured.contains(&ChaEventKind::RxcOccupancy(queue)))
-            .collect::<Vec<_>>();
-        let tor_opcodes = CHA_TOR_OPCODES
-            .into_iter()
-            .filter(|&opcode| {
-                measured.contains(&ChaEventKind::TorInsert(
-                    opcode,
-                    ChaRequestSource::Io,
-                    ChaTorResult::All,
-                ))
-            })
-            .collect::<Vec<_>>();
-
         let mut evictions = Vec::new();
         let mut ha_requests = Vec::new();
         let mut llc_lookups = Vec::new();
@@ -876,61 +664,33 @@ impl SkxChaMetrics {
         let mut rxc = Vec::new();
         let mut scopes = Vec::with_capacity(measurements.len());
         let mut sf_evictions = Vec::new();
-        let mut tor_inserts = Vec::new();
         let mut transaction_results = Vec::new();
         let mut transactions = Vec::new();
 
         for (scope, scope_measurements) in measurements {
-            if measured.contains(&ChaEventKind::EvictionClockticks) {
-                scopes.push(super::scope_metrics(scope, &scope_measurements)?);
-                evictions.push(eviction_metrics(scope, &scope_measurements)?);
-            }
-            if measured.contains(&ChaEventKind::HaRequest(
-                ChaHaRequestLocality::Local,
-                ChaRequestOperation::Read,
-            )) {
-                ha_requests.push(ha_request_metrics(scope, &scope_measurements)?);
-            }
-            llc_lookups.extend(llc_lookup_metrics_for_states(
+            scopes.push(super::scope_metrics(scope, &scope_measurements)?);
+            evictions.push(eviction_metrics(scope, &scope_measurements)?);
+            ha_requests.push(ha_request_metrics(scope, &scope_measurements)?);
+            llc_lookups.extend(llc_lookup_metrics(scope, &scope_measurements)?);
+            llc_victims.extend(llc_victim_metrics(
                 scope,
                 &scope_measurements,
-                &lookup_states,
+                &[
+                    ChaCacheState::M,
+                    ChaCacheState::E,
+                    ChaCacheState::S,
+                    ChaCacheState::F,
+                ],
             )?);
-            if measured.contains(&ChaEventKind::LlcVictim(ChaCacheState::M)) {
-                llc_victims.extend(llc_victim_metrics(
-                    scope,
-                    &scope_measurements,
-                    &[
-                        ChaCacheState::M,
-                        ChaCacheState::E,
-                        ChaCacheState::S,
-                        ChaCacheState::F,
-                    ],
-                )?);
-            }
-            if measured.contains(&ChaEventKind::NoCreditsClockticks) {
-                no_credits.extend(no_credit_metrics(scope, &scope_measurements)?);
-            }
-            request_queues.extend(request_queue_metrics(
-                scope,
-                &scope_measurements,
-                &request_queue_sources,
-            )?);
-            rxc.extend(rxc_metrics(scope, &scope_measurements, &rxc_queues)?);
-            if measured.contains(&ChaEventKind::SfEviction(ChaCacheState::M)) {
-                sf_evictions.extend(sf_eviction_metrics(scope, &scope_measurements)?);
-            }
-            tor_inserts.extend(tor_insert_metrics(
-                scope,
-                &scope_measurements,
-                &tor_opcodes,
-            )?);
+            no_credits.extend(no_credit_metrics(scope, &scope_measurements)?);
+            request_queues.extend(request_queue_metrics(scope, &scope_measurements)?);
+            rxc.extend(rxc_metrics(scope, &scope_measurements)?);
+            sf_evictions.extend(sf_eviction_metrics(scope, &scope_measurements)?);
 
             let transaction_scope_metrics = transaction_metrics(
                 scope,
                 &scope_measurements,
                 CHA_TRANSACTIONS.map(ChaTransactionKind::label),
-                Some(&measured),
             )?;
             transaction_results.extend(transaction_scope_metrics.results);
             transactions.extend(transaction_scope_metrics.totals);
@@ -948,20 +708,10 @@ impl SkxChaMetrics {
             sample_window_seconds: sample_window.as_secs_f64(),
             scopes,
             sf_evictions,
-            tor_inserts,
             transaction_results,
             transactions,
         })
     }
-}
-
-fn measured_event_kinds(groups: &[ChaEventGroup]) -> BTreeSet<ChaEventKind> {
-    groups
-        .iter()
-        .flat_map(|group| group.events)
-        .map(|event| event.kind)
-        .filter(|&kind| kind != ChaEventKind::Unused)
-        .collect()
 }
 
 fn record_slice(
@@ -983,11 +733,8 @@ fn record_slice(
     }
 }
 
-fn event_group_timings(
-    groups: &[ChaEventGroup],
-    group_running: &BTreeMap<ChaGroupId, f64>,
-) -> Vec<ChaEventGroupTiming> {
-    groups
+fn event_group_timings(group_running: &BTreeMap<ChaGroupId, f64>) -> Vec<ChaEventGroupTiming> {
+    SKX_CHA_EVENT_GROUPS
         .iter()
         .map(|group| ChaEventGroupTiming {
             group: group.id.label(),
@@ -998,12 +745,10 @@ fn event_group_timings(
 
 #[derive(Debug)]
 pub struct SkxChaCollector {
-    /// The PMU config counted instead of `groups`, with its counts so far.
+    /// The PMU config counted instead of the default groups, with its counts so far.
     config: Option<CountAccumulator>,
-    groups: &'static [ChaEventGroup],
     phase: SamplingPhase,
     packages: Vec<ChaPackage>,
-    request_locality: ChaRequestLocality,
     topology: config::ConfigTopology<ChaUnit>,
 }
 
@@ -1057,10 +802,8 @@ impl SkxChaCollector {
         )?;
         Ok(Self {
             config: None,
-            groups: &SKX_CHA_EVENT_GROUPS,
             phase: SamplingPhase::default(),
             packages,
-            request_locality: ChaRequestLocality::default(),
             topology,
         })
     }
@@ -1071,15 +814,6 @@ impl SkxChaCollector {
             architecture.intel_server_model(),
             IntelServerCpuModel::SkylakeXeon
         )
-    }
-
-    pub fn set_event_profile(&mut self, profile: EventProfile) {
-        self.groups = skx_cha_event_groups(profile);
-        self.phase.restart_groups();
-    }
-
-    pub fn set_request_locality(&mut self, locality: ChaRequestLocality) {
-        self.request_locality = locality;
     }
 
     pub fn set_multiplex_mode(&mut self, mode: ChaMultiplexMode) {
@@ -1109,7 +843,7 @@ impl SkxChaCollector {
                         .iter()
                         .map(|package| (package.scope, package.units.as_slice())),
                     ChaUnit::freeze_and_reset,
-                    |unit, group| unit.program(group, self.request_locality),
+                    ChaUnit::program,
                 )
                 .await?;
             record_slice(&partitions, &mut measurements, &mut group_running);
@@ -1117,17 +851,17 @@ impl SkxChaCollector {
 
         let sample_window = window_started_at.elapsed();
         let metrics = SkxChaMetrics::from_measurements(
-            self.groups,
             measurements.scopes,
-            event_group_timings(self.groups, &group_running),
+            event_group_timings(&group_running),
             sample_window,
         )?;
-        self.phase.advance(self.groups.len(), measured_slice_count);
+        self.phase
+            .advance(SKX_CHA_EVENT_GROUPS.len(), measured_slice_count);
         Ok(metrics)
     }
 
     fn schedule(&self, interval: Duration) -> Vec<ChaMeasurementSlice> {
-        self.phase.schedule(self.groups, interval)
+        self.phase.schedule(&SKX_CHA_EVENT_GROUPS, interval)
     }
 }
 
@@ -1174,29 +908,6 @@ struct ChaEventGroupLabels {
     group: String,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
-struct ChaTorInsertLabels {
-    die: String,
-    die_group: String,
-    opcode: String,
-    package: String,
-    result: String,
-    source: String,
-}
-
-impl ChaTorInsertLabels {
-    fn from_metric(metric: ChaTorInsertMetrics) -> Self {
-        Self {
-            die: topology_label(metric.scope.die_id),
-            die_group: topology_label(metric.scope.die_group_id),
-            opcode: metric.opcode.label().to_string(),
-            package: metric.scope.package_id.to_string(),
-            result: metric.result.label().to_string(),
-            source: metric.source.label().to_string(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct SkxChaPrometheusMetrics {
     cha: prometheus::Metrics,
@@ -1209,7 +920,6 @@ pub struct SkxChaPrometheusMetrics {
     rxc_latency_seconds: Family<ChaRxcLabels, Gauge<f64, AtomicU64>>,
     rxc_occupancy_entries: Family<ChaRxcLabels, Gauge<f64, AtomicU64>>,
     sample_window_seconds: Gauge<f64, AtomicU64>,
-    tor_inserts_per_second: Family<ChaTorInsertLabels, Gauge<f64, AtomicU64>>,
 }
 
 impl SkxChaPrometheusMetrics {
@@ -1217,7 +927,7 @@ impl SkxChaPrometheusMetrics {
         let metrics = Self {
             cha: prometheus::Metrics::register(
                 registry,
-                "Skylake-SP LLC victims per second by state (M, E, S or F). The default profile counts local and remote lines unless restricted to local requests. The mem-io-basic profile selects local lines only",
+                "Skylake-SP LLC victims per second by state (M, E, S or F). Counts local and remote lines",
                 prometheus::SF_COMPONENTS_HELP,
             ),
             eviction_bandwidth_bytes_per_second: Family::default(),
@@ -1229,7 +939,6 @@ impl SkxChaPrometheusMetrics {
             rxc_latency_seconds: Family::default(),
             rxc_occupancy_entries: Family::default(),
             sample_window_seconds: Gauge::default(),
-            tor_inserts_per_second: Family::default(),
         };
 
         registry.register(
@@ -1277,11 +986,6 @@ impl SkxChaPrometheusMetrics {
             "Wall time in seconds of the last CHA sample including programming and reads, independent of scrape cadence",
             metrics.sample_window_seconds.clone(),
         );
-        registry.register(
-            "ocellus_cha_tor_inserts_per_second",
-            "CHA TOR inserts per second by opcode. The four counts of one opcode share a slice. All includes misses",
-            metrics.tor_inserts_per_second.clone(),
-        );
 
         metrics
     }
@@ -1296,12 +1000,6 @@ impl SkxChaPrometheusMetrics {
         }
         self.sample_window_seconds
             .set(metrics.sample_window_seconds);
-
-        for metric in metrics.tor_inserts {
-            self.tor_inserts_per_second
-                .get_or_create(&ChaTorInsertLabels::from_metric(metric))
-                .set(metric.inserts_per_second);
-        }
 
         self.cha.update(super::ChaSample {
             scopes: metrics.scopes,
@@ -1482,11 +1180,10 @@ fn no_credit_metrics(
 fn rxc_metrics(
     scope: UncoreScope,
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    queues: &[ChaRxcQueue],
 ) -> Result<Vec<ChaRxcMetrics>, String> {
     let mut metrics = Vec::new();
 
-    for &queue in queues {
+    for queue in [ChaRxcQueue::Irq, ChaRxcQueue::Prq] {
         let values = super::queue_metrics(
             measurements,
             ChaEventKind::RxcClockticks(queue),
@@ -1504,45 +1201,12 @@ fn rxc_metrics(
     Ok(metrics)
 }
 
-fn tor_insert_metrics(
-    scope: UncoreScope,
-    measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    opcodes: &[ChaTorOpcode],
-) -> Result<Vec<ChaTorInsertMetrics>, String> {
-    let mut metrics = Vec::new();
-
-    for &opcode in opcodes {
-        for source in [ChaRequestSource::Io, ChaRequestSource::Ia] {
-            for result in [ChaTorResult::All, ChaTorResult::Miss] {
-                metrics.push(ChaTorInsertMetrics {
-                    inserts_per_second: event_rate(required_measurement(
-                        measurements,
-                        ChaEventKind::TorInsert(opcode, source, result),
-                    )?),
-                    opcode,
-                    result,
-                    scope,
-                    source,
-                });
-            }
-        }
-    }
-
-    Ok(metrics)
-}
-
 fn probe_writable_msrs(packages: &[ChaPackage]) -> Result<(), String> {
     for package in packages {
         Msr::open(package.cpu())?;
     }
 
     Ok(())
-}
-
-/// The filter1 value programmed for `group`. Locality applies to every group,
-/// so one setting covers the TOR and LLC lookup events alike.
-fn programmed_filter1(group: ChaEventGroup, locality: ChaRequestLocality) -> u32 {
-    group.filter1.with_locality(locality).value()
 }
 
 impl ConfigBox for ChaUnit {
@@ -1566,6 +1230,7 @@ impl ConfigBox for ChaUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::cha::LLC_LOOKUP_STATES;
     use crate::metrics::uncore::config::{
         ConfigSlice, UnitReading, config_schedule, config_targets, fold_timed_readings,
     };
@@ -1597,16 +1262,9 @@ mod tests {
 
     #[test]
     fn normalizes_each_cha_before_extrapolating_queue_and_no_credit_metrics() {
-        let groups = [
-            ChaEventGroup::eviction(),
-            ChaEventGroup::no_credits(),
-            ChaEventGroup::rxc(ChaRxcQueue::Irq),
-            ChaEventGroup::request_queue(ChaRequestSource::Ia),
-            ChaEventGroup::ha_requests(),
-        ];
         let mut measurements = ChaMeasurementAccumulator::default();
         let mut times = BTreeMap::new();
-        for group in groups {
+        for group in SKX_CHA_EVENT_GROUPS {
             // This partition samples two of three CHAs. One tick in 2 ms
             // and three in 4 ms give a mean frequency of 625 Hz.
             let mut partition = Partition::new(test_scope(), group, 3);
@@ -1620,9 +1278,8 @@ mod tests {
             record_slice(&[partition], &mut measurements, &mut times);
         }
         let sample = SkxChaMetrics::from_measurements(
-            &groups,
             measurements.scopes,
-            event_group_timings(&groups, &times),
+            event_group_timings(&times),
             Duration::from_millis(30),
         )
         .unwrap();
@@ -1676,7 +1333,6 @@ mod tests {
     fn computes_cha_metrics() {
         let scope = test_scope();
         let metrics = SkxChaMetrics::from_measurements(
-            &SKX_CHA_EVENT_GROUPS,
             BTreeMap::from([(scope, test_measurements())]),
             Vec::new(),
             Duration::from_secs(1),
@@ -1976,231 +1632,20 @@ mod tests {
         assert_eq!(SKX_CHA_EVENT_GROUPS.len(), SKX_CHA_EVENT_GROUP_COUNT);
     }
 
-    const PROFILES: [EventProfile; 4] = [
-        EventProfile::Default,
-        EventProfile::MemIo2Hit,
-        EventProfile::MemIoBasic,
-        EventProfile::MemIoItom,
-    ];
-
     #[test]
-    fn sizes_event_profiles() {
-        assert_eq!(event_group_count(EventProfile::Default), 37);
-        assert_eq!(event_group_count(EventProfile::MemIo2Hit), 6);
-        assert_eq!(event_group_count(EventProfile::MemIoBasic), 12);
-        assert_eq!(event_group_count(EventProfile::MemIoItom), 1);
+    fn gives_every_group_a_unique_id() {
+        let ids = SKX_CHA_EVENT_GROUPS.map(|group| group.id);
+
+        assert_eq!(BTreeSet::from(ids).len(), SKX_CHA_EVENT_GROUPS.len());
     }
 
     #[test]
-    fn gives_every_group_of_a_profile_a_unique_id() {
-        for profile in PROFILES {
-            let groups = skx_cha_event_groups(profile);
-            let ids = groups.iter().map(|group| group.id).collect::<BTreeSet<_>>();
-
-            assert_eq!(ids.len(), groups.len(), "{profile:?}");
-        }
-    }
-
-    #[test]
-    fn orders_mem_io_groups_like_the_spec() {
-        let ids = |profile| {
-            skx_cha_event_groups(profile)
-                .iter()
-                .map(|group| group.id.label())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(
-            ids(EventProfile::MemIo2Hit),
-            [
-                "tor_itom",
-                "tor_rfo",
-                "tor_rdcur",
-                "tor_wbmtoi",
-                "llc_lookup_m",
-                "llc_lookup_sf_e",
-            ]
-        );
-        assert_eq!(ids(EventProfile::MemIoItom), ["tor_itom"]);
-        // peacock 3565bd2 order: Eviction, PCIe Read Hit/Miss, Full Write
-        // Hit/Miss, Writeback, Partial Write Hit/Miss, DRD Hit/Miss, LLC
-        // Victims, HA Request.
-        assert_eq!(
-            ids(EventProfile::MemIoBasic),
-            [
-                "eviction",
-                "trx_io_pcirdcur_hit",
-                "trx_io_pcirdcur_miss",
-                "trx_io_itom_hit",
-                "trx_io_itom_miss",
-                "trx_io_wbmtoi_hit",
-                "trx_io_itomcachenear_hit",
-                "trx_io_itomcachenear_miss",
-                "trx_ia_drd_hit",
-                "trx_ia_drd_miss",
-                "llc_victims_local",
-                "ha_requests",
-            ]
-        );
-    }
-
-    #[test]
-    fn counts_local_llc_victims_in_mem_io_basic() {
-        let victims = skx_cha_event_groups(EventProfile::MemIoBasic)
-            .iter()
-            .find(|group| group.id == ChaGroupId::LlcVictimsLocal)
-            .unwrap();
-
-        // peacock 3565bd2 "LLC Victims": UNC_CHA_LLC_VICTIMS.LOCAL_{M,E,S,F}.
-        assert_eq!(
-            victims.events.map(|event| (event.event, event.umask)),
-            [(0x37, 0x21), (0x37, 0x22), (0x37, 0x24), (0x37, 0x28)]
-        );
-        assert_eq!(victims.filter1, ChaFilter1::total_all_opcodes());
-    }
-
-    #[test]
-    fn encodes_tor_insert_groups() {
-        for (opcode, value) in [
-            (ChaTorOpcode::ItoM, 0x248),
-            (ChaTorOpcode::Rfo, 0x200),
-            (ChaTorOpcode::RdCur, 0x21e),
-            (ChaTorOpcode::WbMtoI, 0x244),
-        ] {
-            let group = ChaEventGroup::tor(opcode);
-
-            assert_eq!(group.filter0, ChaFilter0::none());
-            assert_eq!(group.filter1, ChaFilter1::total_opcode(value));
-            assert_eq!(
-                group.events.map(|event| (event.event, event.umask)),
-                [(0x35, 0x34), (0x35, 0x24), (0x35, 0x31), (0x35, 0x21)]
-            );
-        }
-
-        // peacock programs TOR groups with filter1 (opc << 9) | 0x32.
-        assert_eq!(
-            programmed_filter1(
-                ChaEventGroup::tor(ChaTorOpcode::ItoM),
-                ChaRequestLocality::Local
-            ),
-            (0x248 << 9) | 0x32
-        );
-    }
-
-    #[test]
-    fn schedules_every_mem_io_group_equally_within_one_second() {
-        for (profile, rounds) in [
-            (EventProfile::MemIo2Hit, 2),
-            (EventProfile::MemIoBasic, 1),
-            (EventProfile::MemIoItom, 10),
-        ] {
-            let mut collector = test_collector();
-            collector.set_event_profile(profile);
-            let groups = skx_cha_event_groups(profile);
-            let slices = collector.schedule(Duration::from_secs(1));
-            let slice_duration = Duration::from_secs(1).div_f64(slices.len() as f64);
-
-            assert_eq!(slices.len(), groups.len() * rounds, "{profile:?}");
-            assert!(slices.iter().all(|slice| slice.duration == slice_duration));
-            let scheduled = slice_groups(slices);
-            for group in groups {
-                assert_eq!(
-                    scheduled
-                        .iter()
-                        .filter(|slice| slice.id == group.id)
-                        .count(),
-                    rounds,
-                    "{profile:?} {:?}",
-                    group.id
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn computes_only_mem_io_2hit_metrics() {
-        let groups = skx_cha_event_groups(EventProfile::MemIo2Hit);
-        let metrics = SkxChaMetrics::from_measurements(
-            groups,
-            BTreeMap::from([(test_scope(), measurements_for(groups))]),
-            event_group_timings(groups, &BTreeMap::new()),
-            Duration::from_secs(1),
-        )
-        .unwrap();
-
-        assert_eq!(metrics.tor_inserts.len(), 4 * 2 * 2);
-        assert!(
-            metrics
-                .tor_inserts
-                .iter()
-                .all(|metric| metric.inserts_per_second == 1_000.0)
-        );
-        assert_eq!(metrics.llc_lookups.len(), 2 * 4);
-        assert!(
-            metrics
-                .llc_lookups
-                .iter()
-                .all(|metric| matches!(metric.state, ChaCacheState::M | ChaCacheState::SfE))
-        );
-        assert_eq!(metrics.event_groups.len(), 6);
-        assert!(metrics.scopes.is_empty());
-        assert!(metrics.evictions.is_empty());
-        assert!(metrics.ha_requests.is_empty());
-        assert!(metrics.llc_victims.is_empty());
-        assert!(metrics.no_credits.is_empty());
-        assert!(metrics.request_queues.is_empty());
-        assert!(metrics.rxc.is_empty());
-        assert!(metrics.sf_evictions.is_empty());
-        assert!(metrics.transaction_results.is_empty());
-        assert!(metrics.transactions.is_empty());
-    }
-
-    #[test]
-    fn computes_mem_io_basic_metrics() {
-        let groups = skx_cha_event_groups(EventProfile::MemIoBasic);
-        let metrics = SkxChaMetrics::from_measurements(
-            groups,
-            BTreeMap::from([(test_scope(), measurements_for(groups))]),
-            Vec::new(),
-            Duration::from_secs(1),
-        )
-        .unwrap();
-
-        assert_eq!(metrics.scopes.len(), 1);
-        assert_eq!(metrics.evictions.len(), 1);
-        assert_eq!(metrics.ha_requests.len(), 1);
-        assert_eq!(metrics.llc_victims.len(), 4);
-        // Writeback measures only its hit group, so it has no total.
-        assert_eq!(metrics.transaction_results.len(), 9);
-        assert_eq!(
-            metrics
-                .transactions
-                .iter()
-                .map(|metric| metric.transaction.as_str())
-                .collect::<Vec<_>>(),
-            ["io_pcirdcur", "io_itom", "io_itomcachenear", "ia_drd"]
-        );
-        assert!(metrics.tor_inserts.is_empty());
-        assert!(metrics.llc_lookups.is_empty());
-        assert!(metrics.no_credits.is_empty());
-        assert!(metrics.request_queues.is_empty());
-        assert!(metrics.rxc.is_empty());
-        assert!(metrics.sf_evictions.is_empty());
-    }
-
-    #[test]
-    fn rejects_missing_measurement_of_a_profile_group() {
-        let groups = skx_cha_event_groups(EventProfile::MemIoItom);
-        let mut measurements = measurements_for(groups);
-        measurements.remove(&ChaEventKind::TorInsert(
-            ChaTorOpcode::ItoM,
-            ChaRequestSource::Io,
-            ChaTorResult::Miss,
-        ));
+    fn rejects_missing_measurement_of_a_group() {
+        let mut measurements = test_measurements();
+        measurements.remove(&ChaEventKind::LlcVictim(ChaCacheState::E));
 
         assert!(
             SkxChaMetrics::from_measurements(
-                groups,
                 BTreeMap::from([(test_scope(), measurements)]),
                 Vec::new(),
                 Duration::from_secs(1),
@@ -2210,14 +1655,11 @@ mod tests {
     }
 
     #[test]
-    fn reports_running_time_of_every_profile_group() {
-        let timings = event_group_timings(
-            skx_cha_event_groups(EventProfile::MemIo2Hit),
-            &BTreeMap::from([(ChaGroupId::Tor(ChaTorOpcode::ItoM), 0.16)]),
-        );
+    fn reports_running_time_of_every_group() {
+        let timings = event_group_timings(&BTreeMap::from([(ChaGroupId::Eviction, 0.16)]));
 
-        assert_eq!(timings.len(), 6);
-        assert_eq!(timings[0].group, "tor_itom");
+        assert_eq!(timings.len(), SKX_CHA_EVENT_GROUP_COUNT);
+        assert_eq!(timings[0].group, "eviction");
         assert_eq!(timings[0].running_seconds, 0.16);
         assert!(
             timings[1..]
@@ -2237,44 +1679,8 @@ mod tests {
         let lookup = ChaEventGroup::llc_lookup(ChaCacheState::M);
 
         // 0x49033 is the Filter1 value perfmon lists for UNC_CHA_TOR_INSERTS.IO_MISS_ITOM.
-        assert_eq!(programmed_filter1(itom, ChaRequestLocality::All), 0x49033);
-        assert_eq!(programmed_filter1(lookup, ChaRequestLocality::All), 0x3b);
-        assert_eq!(test_collector().request_locality, ChaRequestLocality::All);
-    }
-
-    #[test]
-    fn filters_only_local_requests_when_requested() {
-        let itom = ChaEventGroup::transaction(
-            ChaTransactionKind::IoItoM,
-            ChaTransactionResult::Miss,
-            ChaRequestSource::Io,
-            0x248,
-        );
-        let lookup = ChaEventGroup::llc_lookup(ChaCacheState::M);
-
-        assert_eq!(programmed_filter1(itom, ChaRequestLocality::Local), 0x49032);
-        assert_eq!(programmed_filter1(lookup, ChaRequestLocality::Local), 0x3a);
-    }
-
-    #[test]
-    fn local_request_locality_clears_only_the_remote_bit_of_every_group() {
-        for group in SKX_CHA_EVENT_GROUPS {
-            let all = programmed_filter1(group, ChaRequestLocality::All);
-            let local = programmed_filter1(group, ChaRequestLocality::Local);
-
-            assert_ne!(all & CHA_FILTER1_REMOTE_BIT, 0);
-            assert_eq!(local, all & !CHA_FILTER1_REMOTE_BIT);
-            assert_ne!(local & CHA_FILTER1_LOCAL_BIT, 0);
-        }
-    }
-
-    #[test]
-    fn stores_requested_locality() {
-        let mut collector = test_collector();
-
-        collector.set_request_locality(ChaRequestLocality::Local);
-
-        assert_eq!(collector.request_locality, ChaRequestLocality::Local);
+        assert_eq!(itom.filter1.value(), 0x49033);
+        assert_eq!(lookup.filter1.value(), 0x3b);
     }
 
     #[test]
@@ -2329,7 +1735,7 @@ mod tests {
             SKX_CHA_EVENT_GROUPS.to_vec()
         );
 
-        collector.phase.advance(collector.groups.len(), 1);
+        collector.phase.advance(SKX_CHA_EVENT_GROUPS.len(), 1);
         let mut expected = SKX_CHA_EVENT_GROUPS.to_vec();
         expected.rotate_left(1);
         assert_eq!(
@@ -2350,7 +1756,7 @@ mod tests {
             SKX_CHA_EVENT_GROUPS[0..4].to_vec()
         );
 
-        collector.phase.advance(collector.groups.len(), 1);
+        collector.phase.advance(SKX_CHA_EVENT_GROUPS.len(), 1);
         let rotated_groups = slice_group_partitions(collector.schedule(Duration::from_millis(100)));
         let flattened_groups: Vec<ChaEventGroup> =
             rotated_groups.iter().flatten().copied().collect();
@@ -2384,14 +1790,14 @@ mod tests {
             sampled_units.push(sampled_units_for_group(&slices, group, SKX_MAX_CHA_COUNT));
             collector
                 .phase
-                .advance(collector.groups.len(), slices.len());
+                .advance(SKX_CHA_EVENT_GROUPS.len(), slices.len());
         }
 
         assert_ne!(sampled_units[1], sampled_units[2]);
     }
 
     #[tokio::test]
-    async fn spatial_phase_tracks_each_die_and_the_selected_profile() {
+    async fn spatial_phase_tracks_each_die() {
         let mut packages = test_collector_with_units(5).packages;
         packages.push(ChaPackage::new(
             UncoreScope {
@@ -2409,26 +1815,8 @@ mod tests {
         assert_eq!(collector.schedule(interval), spatial);
         collector
             .phase
-            .advance(collector.groups.len(), spatial.len());
-
-        // Changing profile restarts the group order but retains the unit offset.
-        collector.set_multiplex_mode(ChaMultiplexMode::Temporal);
-        collector.set_event_profile(EventProfile::MemIo2Hit);
-        let groups = skx_cha_event_groups(EventProfile::MemIo2Hit);
-        for (round, start) in [0, 1, 2, 3, 4, 5, 0].into_iter().enumerate() {
-            let slices = collector.schedule(interval);
-            assert_eq!(slices.len(), 6);
-            assert_eq!(slices[0].partition_offset, 10 + round * 6);
-            assert_eq!(slices[0].groups[0], Some(groups[start]));
-            collector
-                .phase
-                .advance(collector.groups.len(), slices.len());
-        }
-        collector.set_event_profile(EventProfile::MemIoItom);
-        let slices = collector.schedule(interval);
-        assert_eq!(slices[0].partition_offset, 52);
-        assert_eq!(slices[0].groups[0].unwrap().id.label(), "tor_itom");
-        assert_eq!(slices[0].groups[1..], [None; 3]);
+            .advance(SKX_CHA_EVENT_GROUPS.len(), spatial.len());
+        assert_eq!(collector.schedule(interval)[0].partition_offset, 10);
     }
 
     #[test]
@@ -2989,13 +2377,6 @@ mod tests {
                 value: value as f64,
             },
         )
-    }
-
-    fn measurements_for(groups: &[ChaEventGroup]) -> BTreeMap<ChaEventKind, ChaEventMeasurement> {
-        measured_event_kinds(groups)
-            .into_iter()
-            .map(|kind| measurement(kind, 100, 100))
-            .collect()
     }
 
     fn slice_groups(slices: Vec<ChaMeasurementSlice>) -> Vec<ChaEventGroup> {

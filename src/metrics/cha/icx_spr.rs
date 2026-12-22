@@ -248,7 +248,6 @@ pub(super) fn from_measurements(
     sf_evictions: fn(UncoreScope, &ScopeMeasurements) -> Result<Vec<ChaSfEvictionMetrics>, String>,
 ) -> Result<ChaSample, String> {
     use ChaCacheState::{All, E, M, S};
-    use ChaRequestSource::{Ia, Io};
 
     let mut sample = ChaSample {
         scopes: Vec::with_capacity(measurements.scopes.len()),
@@ -263,10 +262,10 @@ pub(super) fn from_measurements(
             .extend(llc_victim_metrics(scope, &events, &[All, M, E, S])?);
         sample
             .request_queues
-            .extend(request_queue_metrics(scope, &events, &[Ia, Io])?);
+            .extend(request_queue_metrics(scope, &events)?);
         sample.sf_evictions.extend(sf_evictions(scope, &events)?);
         let transactions =
-            transaction_metrics(scope, &events, TRANSACTIONS.map(Transaction::label), None)?;
+            transaction_metrics(scope, &events, TRANSACTIONS.map(Transaction::label))?;
         sample.transaction_results.extend(transactions.results);
         sample.transactions.extend(transactions.totals);
     }

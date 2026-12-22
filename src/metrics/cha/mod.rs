@@ -31,8 +31,7 @@ use crate::metrics::uncore::config::ConfigTopology;
 use crate::metrics::uncore::skx::UncoreScope;
 use crate::metrics::uncore::spr::scope_from_local_cpus;
 use crate::metrics::{
-    ConfigurableCollector, EventProfile, InfoMetadata, MetricEvent, MetricUpdate,
-    run_configurable_collector,
+    ConfigurableCollector, InfoMetadata, MetricEvent, MetricUpdate, run_configurable_collector,
 };
 use crate::pmu_config::types::{CountAccumulator, PmuConfig, UncoreCounts};
 use crate::runtime::pmu_control::ConfigRequests;
@@ -395,44 +394,6 @@ impl ChaTransactionResult {
     }
 }
 
-/// The request opcode a TOR insert group matches, for both IA and IO.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChaTorOpcode {
-    ItoM,
-    RdCur,
-    Rfo,
-    WbMtoI,
-}
-
-impl ChaTorOpcode {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::ItoM => "itom",
-            Self::RdCur => "rdcur",
-            Self::Rfo => "rfo",
-            Self::WbMtoI => "wbmtoi",
-        }
-    }
-}
-
-/// Whether a TOR insert count covers all lookups of an opcode or only misses.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChaTorResult {
-    All,
-    Miss,
-}
-
-impl ChaTorResult {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Miss => "miss",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ChaTransactionLabel(&'static str);
 
@@ -472,7 +433,6 @@ pub(crate) enum ChaEventKind {
     RxcInsert(ChaRxcQueue),
     RxcOccupancy(ChaRxcQueue),
     SfEviction(ChaCacheState),
-    TorInsert(ChaTorOpcode, ChaRequestSource, ChaTorResult),
     TransactionClockticks(ChaTransactionLabel, ChaTransactionResult),
     TransactionInsert(ChaTransactionLabel, ChaTransactionResult),
     TransactionOccupancy(ChaTransactionLabel, ChaTransactionResult),
@@ -674,16 +634,6 @@ pub struct ChaTransactionMetrics {
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
-pub struct ChaTorInsertMetrics {
-    pub inserts_per_second: f64,
-    pub opcode: ChaTorOpcode,
-    pub result: ChaTorResult,
-    #[serde(flatten)]
-    pub scope: UncoreScope,
-    pub source: ChaRequestSource,
-}
-
-#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct ChaTransactionResultMetrics {
     pub bandwidth_bytes_per_second: f64,
     pub inserts_per_second: f64,
@@ -706,7 +656,7 @@ pub struct CommonSample {
 }
 
 /// ICX and SPR/EMR export these fields in the same order. SKX also updates
-/// these gauges, alongside its profile-specific metrics.
+/// these gauges, alongside its own metrics.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ChaSample {
     pub(crate) ha_requests: Vec<ChaHaRequestMetrics>,
@@ -744,29 +694,6 @@ impl ChaMultiplexMode {
         match self {
             Self::Temporal => 1,
             Self::Spatial { partitions } => partitions,
-        }
-    }
-}
-
-/// Which home node the CHA filter matches for the requested address.
-///
-/// Skylake-SP CHA filter1 `loc`/`rem` match the target (home) node of the
-/// request's address, not the requester (uncore guide table 2-55). `All`
-/// counts requests to local and remote memory; `Local` counts only requests
-/// whose address is homed on the CHA's own socket, from any requester. Only
-/// Skylake-SP CHA filters expose this field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ChaRequestLocality {
-    #[default]
-    All,
-    Local,
-}
-
-impl ChaRequestLocality {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Local => "local",
         }
     }
 }
@@ -816,10 +743,9 @@ fn ha_request_metrics(
 fn request_queue_metrics(
     scope: UncoreScope,
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
-    sources: &[ChaRequestSource],
 ) -> Result<Vec<ChaRequestQueueMetrics>, String> {
     let mut metrics = Vec::new();
-    for &source in sources {
+    for source in [ChaRequestSource::Ia, ChaRequestSource::Io] {
         let occupancy =
             required_measurement(measurements, ChaEventKind::RequestQueueOccupancy(source))?;
         let clockticks =
@@ -885,30 +811,22 @@ struct ChaTransactionScopeMetrics {
     totals: Vec<ChaTransactionMetrics>,
 }
 
-/// SKX profiles may select only one result. A selected event missing from
-/// the sample is still an error. Only complete pairs contribute totals.
 fn transaction_metrics(
     scope: UncoreScope,
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
     transactions: impl IntoIterator<Item = ChaTransactionLabel>,
-    selected: Option<&BTreeSet<ChaEventKind>>,
 ) -> Result<ChaTransactionScopeMetrics, String> {
     let mut results = Vec::new();
     let mut totals = Vec::new();
     for transaction in transactions {
-        let first = results.len();
-        for result in [ChaTransactionResult::Hit, ChaTransactionResult::Miss] {
-            let inserts = ChaEventKind::TransactionInsert(transaction, result);
-            if selected.is_some_and(|events| !events.contains(&inserts)) {
-                continue;
-            }
+        let measure = |result| {
             let queue = queue_metrics(
                 measurements,
                 ChaEventKind::TransactionClockticks(transaction, result),
-                inserts,
+                ChaEventKind::TransactionInsert(transaction, result),
                 ChaEventKind::TransactionOccupancy(transaction, result),
             )?;
-            results.push(ChaTransactionResultMetrics {
+            Ok::<_, String>(ChaTransactionResultMetrics {
                 bandwidth_bytes_per_second: queue.inserts_per_second * BYTES_PER_CACHE_LINE,
                 inserts_per_second: queue.inserts_per_second,
                 latency_seconds: queue.latency_seconds,
@@ -916,22 +834,23 @@ fn transaction_metrics(
                 result,
                 scope,
                 transaction,
-            });
-        }
-        if let [hit, miss] = &results[first..] {
-            let total = hit.inserts_per_second + miss.inserts_per_second;
-            totals.push(ChaTransactionMetrics {
-                bandwidth_bytes_per_second: total * BYTES_PER_CACHE_LINE,
-                hit_rate: ratio_f64(hit.inserts_per_second, total),
-                latency_seconds: ratio_f64(
-                    hit.latency_seconds * hit.inserts_per_second
-                        + miss.latency_seconds * miss.inserts_per_second,
-                    total,
-                ),
-                scope,
-                transaction,
-            });
-        }
+            })
+        };
+        let hit = measure(ChaTransactionResult::Hit)?;
+        let miss = measure(ChaTransactionResult::Miss)?;
+        results.extend([hit, miss]);
+        let total = hit.inserts_per_second + miss.inserts_per_second;
+        totals.push(ChaTransactionMetrics {
+            bandwidth_bytes_per_second: total * BYTES_PER_CACHE_LINE,
+            hit_rate: ratio_f64(hit.inserts_per_second, total),
+            latency_seconds: ratio_f64(
+                hit.latency_seconds * hit.inserts_per_second
+                    + miss.latency_seconds * miss.inserts_per_second,
+                total,
+            ),
+            scope,
+            transaction,
+        });
     }
     Ok(ChaTransactionScopeMetrics { results, totals })
 }
@@ -972,7 +891,12 @@ pub(crate) fn llc_lookup_metrics(
     scope: UncoreScope,
     measurements: &BTreeMap<ChaEventKind, ChaEventMeasurement>,
 ) -> Result<Vec<ChaLlcLookupMetrics>, String> {
-    llc_lookup_metrics_for_states(scope, measurements, &LLC_LOOKUP_STATES)
+    lookup_metrics(
+        scope,
+        measurements,
+        &LLC_LOOKUP_STATES,
+        &LLC_LOOKUP_OPERATIONS,
+    )
 }
 
 const LLC_LOOKUP_OPERATIONS: [ChaLookupOperation; 4] = [
@@ -981,14 +905,6 @@ const LLC_LOOKUP_OPERATIONS: [ChaLookupOperation; 4] = [
     ChaLookupOperation::RemoteSnoop,
     ChaLookupOperation::Any,
 ];
-
-pub(crate) fn llc_lookup_metrics_for_states(
-    scope: UncoreScope,
-    measurements: &ScopeMeasurements,
-    states: &[ChaCacheState],
-) -> Result<Vec<ChaLlcLookupMetrics>, String> {
-    lookup_metrics(scope, measurements, states, &LLC_LOOKUP_OPERATIONS)
-}
 
 fn lookup_metrics(
     scope: UncoreScope,
@@ -1084,30 +1000,10 @@ impl ChaCollector {
         )
     }
 
-    /// The locality the CHA collector will actually program for `requested`.
-    pub fn effective_request_locality(
-        architecture: &Architecture,
-        requested: ChaRequestLocality,
-    ) -> ChaRequestLocality {
-        if Self::supports_request_locality(architecture) {
-            requested
-        } else {
-            ChaRequestLocality::All
-        }
-    }
-
-    fn supports_request_locality(architecture: &Architecture) -> bool {
-        matches!(
-            IntelServerCpuModel::from_family_model(architecture.family, architecture.model),
-            Some(IntelServerCpuModel::SkylakeXeon)
-        )
-    }
-
-    /// How many CHA event groups the collector cycles through for `profile`.
-    pub fn event_group_count(architecture: &Architecture, profile: EventProfile) -> Option<usize> {
+    /// How many CHA event groups the collector cycles through.
+    pub fn event_group_count(architecture: &Architecture) -> Option<usize> {
         match IntelServerCpuModel::from_family_model(architecture.family, architecture.model)? {
-            IntelServerCpuModel::SkylakeXeon => Some(skx::event_group_count(profile)),
-            _ if profile != EventProfile::Default => None,
+            IntelServerCpuModel::SkylakeXeon => Some(skx::EVENT_GROUP_COUNT),
             IntelServerCpuModel::SandyBridgeEp | IntelServerCpuModel::IvyTown => {
                 Some(snb::EVENT_GROUP_COUNT)
             }
@@ -1119,35 +1015,6 @@ impl ChaCollector {
                 Some(spr::EVENT_GROUP_COUNT)
             }
             _ => None,
-        }
-    }
-
-    /// Selects the CHA event groups to measure. Only Skylake-SP has more than
-    /// the default profile; `EventProfile::validate` rejects the rest at startup.
-    pub fn set_event_profile(&mut self, profile: EventProfile) -> Result<(), String> {
-        match self {
-            Self::Skx(collector) => {
-                collector.set_event_profile(profile);
-                Ok(())
-            }
-            _ if profile == EventProfile::Default => Ok(()),
-            _ => Err(format!(
-                "CHA event profile {} is only supported on Skylake-SP",
-                profile.label()
-            )),
-        }
-    }
-
-    pub fn set_request_locality(&mut self, locality: ChaRequestLocality) {
-        match self {
-            Self::Skx(collector) => collector.set_request_locality(locality),
-            _ if locality != ChaRequestLocality::All => {
-                eprintln!(
-                    "ocellus: CHA request locality {} is only supported on Skylake-SP; counting all requests",
-                    locality.label()
-                );
-            }
-            _ => {}
         }
     }
 
@@ -1639,39 +1506,11 @@ mod tests {
     }
 
     #[test]
-    fn counts_event_groups_per_profile() {
-        let skx = test_architecture(0x55);
-
-        assert_eq!(
-            ChaCollector::event_group_count(&skx, EventProfile::Default),
-            Some(37)
-        );
-        assert_eq!(
-            ChaCollector::event_group_count(&skx, EventProfile::MemIoBasic),
-            Some(12)
-        );
-        assert_eq!(
-            ChaCollector::event_group_count(&test_architecture(0x4f), EventProfile::Default),
-            Some(21)
-        );
-        assert_eq!(
-            ChaCollector::event_group_count(&test_architecture(0x4f), EventProfile::MemIoItom),
-            None
-        );
-    }
-
-    #[test]
-    fn applies_local_request_locality_only_on_skylake_sp() {
-        let local = ChaRequestLocality::Local;
-
-        assert_eq!(
-            ChaCollector::effective_request_locality(&test_architecture(0x55), local),
-            ChaRequestLocality::Local
-        );
-        for model in [0x2d, 0x3e, 0x3f, 0x4f, 0x6a, 0x8f, 0xcf] {
+    fn counts_event_groups() {
+        for (model, count) in [(0x55, 37), (0x4f, 21)] {
             assert_eq!(
-                ChaCollector::effective_request_locality(&test_architecture(model), local),
-                ChaRequestLocality::All
+                ChaCollector::event_group_count(&test_architecture(model)),
+                Some(count)
             );
         }
     }

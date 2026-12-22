@@ -14,10 +14,8 @@ use crate::pmu_config::types::{
 pub fn info_metadata() -> crate::metrics::InfoMetadata {
     crate::metrics::InfoMetadata {
         collectors: crate::metrics::CollectorMetadata {
-            event_profile: crate::metrics::EventProfile::Default,
             cha_group_count: None,
             cha_multiplex_mode: crate::metrics::cha::ChaMultiplexMode::Temporal,
-            cha_request_locality: crate::metrics::cha::ChaRequestLocality::All,
             cha_supported: true,
             ha_supported: true,
             iio_supported: true,

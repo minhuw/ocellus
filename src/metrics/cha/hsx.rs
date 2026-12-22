@@ -784,13 +784,9 @@ mod tests {
             );
         }
         let exported = export_measurements(measurements);
-        let metrics = transaction_metrics(
-            UncoreScope::from(scope),
-            &exported[&scope],
-            [IaRfo.label()],
-            None,
-        )
-        .unwrap();
+        let metrics =
+            transaction_metrics(UncoreScope::from(scope), &exported[&scope], [IaRfo.label()])
+                .unwrap();
         // (1000 - 250) inserts/s in total and (500 - 125) misses/s.
         assert_eq!(metrics.totals[0].hit_rate, 0.5);
         assert_eq!(metrics.totals[0].bandwidth_bytes_per_second, 48_000.0);

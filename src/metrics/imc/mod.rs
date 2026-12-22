@@ -1,5 +1,5 @@
 //! Default IMC command rates sum channel rates using each event's measured
-//! running time. SKX (default profile), ICX and SPR/EMR divide the summed
+//! running time. SKX, ICX and SPR/EMR divide the summed
 //! queue occupancy count rate by mean channel DCLK to get total entries in
 //! the scope. Residency divides those entries by the total insert rate, which
 //! can come from a different group. SNB/IVB and HSX/BDX report the package's
@@ -37,8 +37,7 @@ use tokio::sync::mpsc;
 
 use crate::arch::{Architecture, IntelServerCpuModel};
 use crate::metrics::{
-    ConfigurableCollector, EventProfile, InfoMetadata, MetricEvent, MetricUpdate,
-    run_configurable_collector,
+    ConfigurableCollector, InfoMetadata, MetricEvent, MetricUpdate, run_configurable_collector,
 };
 use crate::pmu_config::types::{PmuConfig, UncoreCounts};
 use crate::runtime::pmu_control::ConfigRequests;
@@ -102,22 +101,6 @@ impl ImcCollector {
                     | IntelServerCpuModel::EmeraldRapids
             )
         )
-    }
-
-    /// Only Skylake-SP has more than the default profile;
-    /// `EventProfile::validate` rejects the rest at startup.
-    pub fn set_event_profile(&mut self, profile: EventProfile) -> Result<(), String> {
-        match self {
-            Self::Skx(collector) => {
-                collector.set_event_profile(profile);
-                Ok(())
-            }
-            _ if profile == EventProfile::Default => Ok(()),
-            _ => Err(format!(
-                "IMC event profile {} is only supported on Skylake-SP",
-                profile.label()
-            )),
-        }
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<ImcMetrics, String> {
@@ -445,12 +428,12 @@ mod tests {
                 page_miss_precharge_commands_per_second: 3.0,
                 read_cas_commands_per_second: 4.0,
                 read_bytes_per_second: 256.0,
-                rpq_residency_seconds: Some(0.1),
-                rpq_occupancy_entries: Some(6.0),
+                rpq_residency_seconds: 0.1,
+                rpq_occupancy_entries: 6.0,
                 write_cas_commands_per_second: 5.0,
                 write_bytes_per_second: 320.0,
-                wpq_residency_seconds: Some(0.2),
-                wpq_occupancy_entries: Some(7.0),
+                wpq_residency_seconds: 0.2,
+                wpq_occupancy_entries: 7.0,
             }],
         });
 

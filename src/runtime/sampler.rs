@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::arch::Architecture;
-use crate::metrics::cha::{ChaCollector, ChaMultiplexMode, ChaRequestLocality, ChaTask};
+use crate::metrics::cha::{ChaCollector, ChaMultiplexMode, ChaTask};
 use crate::metrics::ha::{HaCollector, HaTask};
 use crate::metrics::iio::{IioCollector, IioTask};
 use crate::metrics::imc::{ImcCollector, ImcTask};
@@ -17,8 +17,8 @@ use crate::metrics::rapl::{RaplCollector, RaplTask};
 use crate::metrics::rdt::{RdtCollector, RdtTask};
 use crate::metrics::tsc::{TscCollector, TscTask};
 use crate::metrics::{
-    CollectorMetadata, ConfigurableCollector, EventProfile, InfoMetadata, MetricEvent,
-    MetricUpdate, MetricsState, SampleMetadata, SampleWindow, SampledUpdate,
+    CollectorMetadata, ConfigurableCollector, InfoMetadata, MetricEvent, MetricUpdate,
+    MetricsState, SampleMetadata, SampleWindow, SampledUpdate,
 };
 use crate::pmu_config::types::BoxType;
 use crate::runtime::pmu_control::PmuControl;
@@ -203,9 +203,7 @@ impl Sampler {
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerConfig {
     pub measure_interval: Duration,
-    pub event_profile: EventProfile,
     pub cha_multiplex_mode: ChaMultiplexMode,
-    pub cha_request_locality: ChaRequestLocality,
 }
 
 pub fn spawn(config: SamplerConfig, architecture: Architecture) -> Sampler {
@@ -216,7 +214,7 @@ pub fn spawn(config: SamplerConfig, architecture: Architecture) -> Sampler {
 
     spawn_cha_collector(&architecture, config, &event_tx, &mut control);
     spawn_rapl_collector(&architecture, measure_interval, &event_tx);
-    spawn_imc_collector(&architecture, config, &event_tx, &mut control);
+    spawn_imc_collector(&architecture, measure_interval, &event_tx, &mut control);
     spawn_ha_collector(&architecture, measure_interval, &event_tx, &mut control);
     spawn_iio_collector(&architecture, measure_interval, &event_tx, &mut control);
     spawn_irp_collector(&architecture, measure_interval, &event_tx, &mut control);
@@ -237,16 +235,8 @@ fn sampler_metadata(config: SamplerConfig, architecture: &Architecture) -> Sampl
         measure_interval: config.measure_interval,
         info: InfoMetadata {
             collectors: CollectorMetadata {
-                event_profile: config.event_profile,
-                cha_group_count: ChaCollector::event_group_count(
-                    architecture,
-                    config.event_profile,
-                ),
+                cha_group_count: ChaCollector::event_group_count(architecture),
                 cha_multiplex_mode: config.cha_multiplex_mode,
-                cha_request_locality: ChaCollector::effective_request_locality(
-                    architecture,
-                    config.cha_request_locality,
-                ),
                 cha_supported: ChaCollector::is_supported(architecture),
                 ha_supported: HaCollector::is_supported(architecture),
                 iio_supported: IioCollector::is_supported(architecture),
@@ -276,13 +266,9 @@ fn spawn_cha_collector(
 ) {
     let measure_interval = config.measure_interval;
 
-    match ChaCollector::new(architecture).and_then(|mut cha| {
-        cha.set_event_profile(config.event_profile)?;
-        cha.set_multiplex_mode(config.cha_multiplex_mode);
-        cha.set_request_locality(config.cha_request_locality);
-        Ok(cha)
-    }) {
-        Ok(cha) => {
+    match ChaCollector::new(architecture) {
+        Ok(mut cha) => {
+            cha.set_multiplex_mode(config.cha_multiplex_mode);
             eprintln!("ocellus: starting CHA collector");
             let requests = control.register(BoxType::Cha, cha.config_units());
             spawn_collector(
@@ -321,16 +307,11 @@ fn spawn_iio_collector(
 
 fn spawn_imc_collector(
     architecture: &Architecture,
-    config: SamplerConfig,
+    measure_interval: Duration,
     events: &mpsc::Sender<MetricEvent>,
     control: &mut PmuControl,
 ) {
-    let measure_interval = config.measure_interval;
-
-    match ImcCollector::new(architecture).and_then(|mut imc| {
-        imc.set_event_profile(config.event_profile)?;
-        Ok(imc)
-    }) {
+    match ImcCollector::new(architecture) {
         Ok(imc) => {
             eprintln!("ocellus: starting IMC collector");
             let requests = control.register(BoxType::Imc, imc.config_units());

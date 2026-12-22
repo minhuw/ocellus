@@ -42,7 +42,7 @@ pub(super) fn from_measurements(
         sample
             .llc_victims
             .extend(llc_victim_metrics(scope, &events, victim_states)?);
-        let metrics = transaction_metrics(scope, &events, transactions.iter().copied(), None)?;
+        let metrics = transaction_metrics(scope, &events, transactions.iter().copied())?;
         sample.transaction_results.extend(metrics.results);
         sample.transactions.extend(metrics.totals);
     }
@@ -147,7 +147,7 @@ impl<T: Copy + Ord> Measurements<T> {
                     Some((miss_ticks, miss_inserts, miss_occupancy)),
                 ) = (window(Total), window(Miss))
                 else {
-                    // The profile checks for missing transactions when deriving metrics.
+                    // `transaction_metrics` reports the missing transactions.
                     continue;
                 };
                 for (result, ticks, inserts, occupancy) in [

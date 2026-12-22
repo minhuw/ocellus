@@ -84,7 +84,7 @@ Later jitter and missed targets still show in the timestamps even with
 
 ### Coverage and failures
 
-Architecture, TSC access, profile and CPU pinning preflight errors stop startup.
+Architecture, TSC access and CPU pinning preflight errors stop startup.
 Individual collector initialization errors log `skipping ... collector` and
 allow the rest to run. Check the reason even on supported CPUs. For example,
 RAPL can omit an unreadable domain and interconnect can skip a link without
@@ -108,24 +108,17 @@ and window, including its JSONL entry. The completed sample count remains.
 A startup skip does not set this flag. A stopped collector needs a restart
 once the cause is resolved. Individual RDT scopes can recover while it runs.
 
-### Default measurements and profiles
+### Default measurements
 
-`--event-profile default` uses each platform's built-in groups. CHA/CBo
+Collectors measure each platform's built-in groups. CHA/CBo
 sampling defaults to `--cha-multiplex-mode spatial` with
 `--cha-spatial-partitions 4` (1–4). Spatial sampling rotates subsets of boxes
 and extrapolates their rates to the represented scope. Temporal sampling takes
 turns on all boxes. Skew across boxes or bursts within a sample can affect
 these estimates.
 
-On Skylake-SP and Cascade Lake (model 0x55), `--cha-request-locality all`
-includes local and remote homes in the default profile, including LLC victims.
-`local` selects addresses homed on the CHA's socket regardless of requester.
-Other models use `all`. The `mem-io-basic`,
-`mem-io-2hit` and `mem-io-itom` profiles require model 0x55 and
-`--cha-multiplex-mode temporal`. All three keep the IMC command group and
-omit IMC queue measurements. Of these, only `mem-io-basic` includes LLC
-victims, always local lines, even with `all`. `mem-io-2hit` selects TOR and
-lookup groups and `mem-io-itom` selects just the ItoM TOR group.
+On Skylake-SP and Cascade Lake (model 0x55), the built-in CHA groups count
+local and remote homes, including LLC victims.
 
 - CHA/CBo `*_occupancy_entries` gauges give time-averaged **total entries**
   across represented boxes. For a per-box mean divide by the represented box
@@ -343,7 +336,7 @@ that collector rejects the switch. Cancelled work publishes no counts. On
 rejection, the previous config stays active. If sampling restarts off grid,
 the next completed sample is marked `partial` even though the config ID is
 unchanged. A successful switch removes the previous series and window until a
-new sample arrives. After DELETE, built-in groups resume with the selected profile.
+new sample arrives. After DELETE, built-in groups resume.
 Free-running IIO PCIe gauges clear until two fresh readings give a delta.
 
 Compare samples from the same run only when **both** `ocellus_uncore_config_id`

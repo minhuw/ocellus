@@ -31,43 +31,6 @@ impl ChaMultiplexModeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum ChaRequestLocalityConfig {
-    All,
-    Local,
-}
-
-impl ChaRequestLocalityConfig {
-    fn to_metric_locality(self) -> metrics::cha::ChaRequestLocality {
-        match self {
-            Self::All => metrics::cha::ChaRequestLocality::All,
-            Self::Local => metrics::cha::ChaRequestLocality::Local,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum EventProfileConfig {
-    Default,
-    #[value(name = "mem-io-2hit")]
-    MemIo2Hit,
-    #[value(name = "mem-io-basic")]
-    MemIoBasic,
-    #[value(name = "mem-io-itom")]
-    MemIoItom,
-}
-
-impl EventProfileConfig {
-    fn to_metric_profile(self) -> metrics::EventProfile {
-        match self {
-            Self::Default => metrics::EventProfile::Default,
-            Self::MemIo2Hit => metrics::EventProfile::MemIo2Hit,
-            Self::MemIoBasic => metrics::EventProfile::MemIoBasic,
-            Self::MemIoItom => metrics::EventProfile::MemIoItom,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Parser)]
 #[command(version, about, long_about = None)]
 struct Config {
@@ -110,22 +73,6 @@ struct Config {
         help = "CHA spatial multiplex partitions"
     )]
     cha_spatial_partitions: u8,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = ChaRequestLocalityConfig::All,
-        help = "Count CHA requests whose address is homed on the local node only, or all (Skylake-SP only)"
-    )]
-    cha_request_locality: ChaRequestLocalityConfig,
-
-    #[arg(
-        long,
-        value_enum,
-        default_value_t = EventProfileConfig::Default,
-        help = "CHA and IMC event groups to measure; mem-io profiles need Skylake-SP and temporal CHA multiplexing"
-    )]
-    event_profile: EventProfileConfig,
 }
 
 impl Config {
@@ -150,20 +97,10 @@ impl Config {
             .to_metric_mode(usize::from(self.cha_spatial_partitions))
     }
 
-    fn cha_request_locality(&self) -> metrics::cha::ChaRequestLocality {
-        self.cha_request_locality.to_metric_locality()
-    }
-
-    fn event_profile(&self) -> metrics::EventProfile {
-        self.event_profile.to_metric_profile()
-    }
-
     fn sampler_config(&self) -> runtime::sampler::SamplerConfig {
         runtime::sampler::SamplerConfig {
             measure_interval: self.measure_interval(),
-            event_profile: self.event_profile(),
             cha_multiplex_mode: self.cha_multiplex_mode(),
-            cha_request_locality: self.cha_request_locality(),
         }
     }
 }
@@ -177,9 +114,6 @@ async fn run(config: Config) -> Result<(), String> {
     let architecture = arch::Architecture::detect()?;
     metrics::tsc::preflight_permissions(&architecture)?;
 
-    config
-        .event_profile()
-        .validate(&architecture, config.cha_multiplex_mode())?;
     // A collector that fails to start is only skipped, so check here that
     // every online CPU can be pinned rather than run without some packages.
     metal::topology::cpu_topologies()?;
@@ -216,46 +150,5 @@ mod tests {
             config.cha_multiplex_mode(),
             metrics::cha::ChaMultiplexMode::spatial(4)
         );
-    }
-
-    #[test]
-    fn defaults_to_all_cha_request_locality() {
-        let config = Config::parse_from(["ocellus"]);
-
-        assert_eq!(
-            config.cha_request_locality(),
-            metrics::cha::ChaRequestLocality::All
-        );
-    }
-
-    #[test]
-    fn parses_local_cha_request_locality() {
-        let config = Config::parse_from(["ocellus", "--cha-request-locality", "local"]);
-
-        assert_eq!(
-            config.cha_request_locality(),
-            metrics::cha::ChaRequestLocality::Local
-        );
-    }
-
-    #[test]
-    fn defaults_to_default_event_profile() {
-        let config = Config::parse_from(["ocellus"]);
-
-        assert_eq!(config.event_profile(), metrics::EventProfile::Default);
-    }
-
-    #[test]
-    fn parses_mem_io_event_profiles() {
-        for (name, profile) in [
-            ("mem-io-2hit", metrics::EventProfile::MemIo2Hit),
-            ("mem-io-basic", metrics::EventProfile::MemIoBasic),
-            ("mem-io-itom", metrics::EventProfile::MemIoItom),
-        ] {
-            let config = Config::parse_from(["ocellus", "--event-profile", name]);
-
-            assert_eq!(config.event_profile(), profile);
-            assert_eq!(profile.label(), name);
-        }
     }
 }

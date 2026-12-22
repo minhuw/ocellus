@@ -13,7 +13,6 @@ use crate::metal::arch::skx::pmon;
 use crate::metal::pci::PciDevice;
 use crate::metal::topology::{CpuTopology, TopologyLevelKind};
 use crate::metal::ubox::UboxNodeMap;
-use crate::metrics::EventProfile;
 use crate::metrics::common::{measurement_schedule, topology_label};
 use crate::metrics::uncore::config::{self, ConfigBox};
 use crate::metrics::uncore::hsx::{
@@ -45,19 +44,6 @@ const SKX_IMC_COMMAND_GROUP: ImcEventGroup = ImcEventGroup::commands(
 
 const SKX_IMC_EVENT_GROUPS: [ImcEventGroup; 2] = [SKX_IMC_QUEUE_GROUP, SKX_IMC_COMMAND_GROUP];
 
-/// The mem-io profiles need only memory bandwidth, so the CAS group counts
-/// for the whole interval, as peacock measured it.
-const SKX_IMC_COMMAND_EVENT_GROUPS: [ImcEventGroup; 1] = [SKX_IMC_COMMAND_GROUP];
-
-fn skx_imc_event_groups(profile: EventProfile) -> &'static [ImcEventGroup] {
-    match profile {
-        EventProfile::Default => &SKX_IMC_EVENT_GROUPS,
-        EventProfile::MemIo2Hit | EventProfile::MemIoBasic | EventProfile::MemIoItom => {
-            &SKX_IMC_COMMAND_EVENT_GROUPS
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct ImcScope {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,35 +74,23 @@ pub struct ImcScopeMetrics {
     pub page_miss_precharge_commands_per_second: f64,
     pub read_cas_commands_per_second: f64,
     pub read_bytes_per_second: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rpq_residency_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rpq_occupancy_entries: Option<f64>,
+    pub rpq_residency_seconds: f64,
+    pub rpq_occupancy_entries: f64,
     pub write_cas_commands_per_second: f64,
     pub write_bytes_per_second: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wpq_residency_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wpq_occupancy_entries: Option<f64>,
+    pub wpq_residency_seconds: f64,
+    pub wpq_occupancy_entries: f64,
 }
 
 impl ImcScopeMetrics {
-    /// Queue metrics come only from profiles that measure the queue group.
     fn from_measurements(
         scope: ImcScope,
         measurements: &BTreeMap<ImcEventKind, EventMeasurement>,
-        measures_queues: bool,
     ) -> Result<Self, String> {
-        let queues = if measures_queues {
-            Some(ImcQueueMeasurements {
-                read_insert: required_measurement(measurements, ImcEventKind::ReadInsert)?,
-                read_occupancy: required_measurement(measurements, ImcEventKind::ReadOccupancy)?,
-                write_insert: required_measurement(measurements, ImcEventKind::WriteInsert)?,
-                write_occupancy: required_measurement(measurements, ImcEventKind::WriteOccupancy)?,
-            })
-        } else {
-            None
-        };
+        let read_insert = required_measurement(measurements, ImcEventKind::ReadInsert)?;
+        let read_occupancy = required_measurement(measurements, ImcEventKind::ReadOccupancy)?;
+        let write_insert = required_measurement(measurements, ImcEventKind::WriteInsert)?;
+        let write_occupancy = required_measurement(measurements, ImcEventKind::WriteOccupancy)?;
         let activate = required_measurement(measurements, ImcEventKind::Activate)?;
         let page_miss_precharge =
             required_measurement(measurements, ImcEventKind::PageMissPrecharge)?;
@@ -126,38 +100,18 @@ impl ImcScopeMetrics {
         Ok(Self {
             scope,
             activate_commands_per_second: activate.rate(),
-            frequency_hz: queues
-                .as_ref()
-                .map_or(read_cas, |queues| queues.read_insert)
-                .frequency_hz(),
+            frequency_hz: read_insert.frequency_hz(),
             page_miss_precharge_commands_per_second: page_miss_precharge.rate(),
             read_cas_commands_per_second: read_cas.rate(),
             read_bytes_per_second: read_cas.bytes_per_second(),
-            rpq_residency_seconds: queues
-                .as_ref()
-                .map(|queues| queues.read_occupancy.residency_seconds(queues.read_insert)),
-            rpq_occupancy_entries: queues
-                .as_ref()
-                .map(|queues| queues.read_occupancy.per_cycle()),
+            rpq_residency_seconds: read_occupancy.residency_seconds(read_insert),
+            rpq_occupancy_entries: read_occupancy.per_cycle(),
             write_cas_commands_per_second: write_cas.rate(),
             write_bytes_per_second: write_cas.bytes_per_second(),
-            wpq_residency_seconds: queues.as_ref().map(|queues| {
-                queues
-                    .write_occupancy
-                    .residency_seconds(queues.write_insert)
-            }),
-            wpq_occupancy_entries: queues
-                .as_ref()
-                .map(|queues| queues.write_occupancy.per_cycle()),
+            wpq_residency_seconds: write_occupancy.residency_seconds(write_insert),
+            wpq_occupancy_entries: write_occupancy.per_cycle(),
         })
     }
-}
-
-struct ImcQueueMeasurements<'a> {
-    read_insert: &'a EventMeasurement,
-    read_occupancy: &'a EventMeasurement,
-    write_insert: &'a EventMeasurement,
-    write_occupancy: &'a EventMeasurement,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -167,17 +121,14 @@ pub struct ImcMetrics {
 
 impl ImcMetrics {
     fn from_measurements(
-        groups: &[ImcEventGroup],
         measurements: BTreeMap<ImcScope, BTreeMap<ImcEventKind, EventMeasurement>>,
     ) -> Result<Self, String> {
-        let measures_queues = groups.contains(&SKX_IMC_QUEUE_GROUP);
         let mut scopes = Vec::with_capacity(measurements.len());
 
         for (scope, scope_measurements) in measurements {
             scopes.push(ImcScopeMetrics::from_measurements(
                 scope,
                 &scope_measurements,
-                measures_queues,
             )?);
         }
 
@@ -189,7 +140,6 @@ impl ImcMetrics {
 pub struct SkxImcCollector {
     channels: Vec<ImcChannel>,
     config: Option<CountAccumulator>,
-    groups: &'static [ImcEventGroup],
     next_group: usize,
 }
 
@@ -255,14 +205,8 @@ impl SkxImcCollector {
         Ok(Self {
             channels: discover_channels(architecture.intel_server_model())?,
             config: None,
-            groups: &SKX_IMC_EVENT_GROUPS,
             next_group: 0,
         })
-    }
-
-    pub fn set_event_profile(&mut self, profile: EventProfile) {
-        self.groups = skx_imc_event_groups(profile);
-        self.next_group = 0;
     }
 
     pub async fn sample(&mut self, interval: Duration) -> Result<ImcMetrics, String> {
@@ -290,18 +234,18 @@ impl SkxImcCollector {
 
         self.rotate_group();
 
-        ImcMetrics::from_measurements(self.groups, measurements)
+        ImcMetrics::from_measurements(measurements)
     }
 
     fn rotate_group(&mut self) {
-        self.next_group = (self.next_group + 1) % self.groups.len();
+        self.next_group = (self.next_group + 1) % SKX_IMC_EVENT_GROUPS.len();
     }
 
     fn schedule(
         &self,
         interval: Duration,
     ) -> impl ExactSizeIterator<Item = (ImcEventGroup, Duration)> {
-        measurement_schedule(self.groups, self.next_group, interval)
+        measurement_schedule(&SKX_IMC_EVENT_GROUPS, self.next_group, interval)
     }
 }
 
@@ -312,7 +256,7 @@ impl ImcPrometheusMetrics {
     pub fn register(registry: &mut Registry) -> Self {
         Self(ScopeGauges::register(
             registry,
-            "across all channels in this scope (default profile only)",
+            "across all channels in this scope",
         ))
     }
 
@@ -341,18 +285,14 @@ impl ImcPrometheusMetrics {
                 .read_bytes_per_second
                 .get_or_create(&labels)
                 .set(scope.read_bytes_per_second);
-            if let Some(value) = scope.rpq_residency_seconds {
-                gauges
-                    .rpq_residency_seconds
-                    .get_or_create(&labels)
-                    .set(value);
-            }
-            if let Some(value) = scope.rpq_occupancy_entries {
-                gauges
-                    .rpq_occupancy_entries
-                    .get_or_create(&labels)
-                    .set(value);
-            }
+            gauges
+                .rpq_residency_seconds
+                .get_or_create(&labels)
+                .set(scope.rpq_residency_seconds);
+            gauges
+                .rpq_occupancy_entries
+                .get_or_create(&labels)
+                .set(scope.rpq_occupancy_entries);
             gauges
                 .write_cas_commands_per_second
                 .get_or_create(&labels)
@@ -361,18 +301,14 @@ impl ImcPrometheusMetrics {
                 .write_bytes_per_second
                 .get_or_create(&labels)
                 .set(scope.write_bytes_per_second);
-            if let Some(value) = scope.wpq_residency_seconds {
-                gauges
-                    .wpq_residency_seconds
-                    .get_or_create(&labels)
-                    .set(value);
-            }
-            if let Some(value) = scope.wpq_occupancy_entries {
-                gauges
-                    .wpq_occupancy_entries
-                    .get_or_create(&labels)
-                    .set(value);
-            }
+            gauges
+                .wpq_residency_seconds
+                .get_or_create(&labels)
+                .set(scope.wpq_residency_seconds);
+            gauges
+                .wpq_occupancy_entries
+                .get_or_create(&labels)
+                .set(scope.wpq_occupancy_entries);
         }
     }
 }
@@ -595,22 +531,19 @@ mod tests {
     #[test]
     fn computes_multiplexed_metrics() {
         let scope = test_scope();
-        let metrics = ImcMetrics::from_measurements(
-            &SKX_IMC_EVENT_GROUPS,
-            BTreeMap::from([(
-                scope,
-                BTreeMap::from([
-                    measurement(ImcEventKind::ReadInsert, 200, 1_000, 100),
-                    measurement(ImcEventKind::WriteInsert, 300, 1_000, 100),
-                    measurement(ImcEventKind::ReadOccupancy, 400, 1_000, 100),
-                    measurement(ImcEventKind::WriteOccupancy, 600, 1_000, 100),
-                    measurement(ImcEventKind::ReadCas, 2_000, 1_000, 100),
-                    measurement(ImcEventKind::WriteCas, 3_000, 1_000, 100),
-                    measurement(ImcEventKind::Activate, 1_000, 1_000, 100),
-                    measurement(ImcEventKind::PageMissPrecharge, 700, 1_000, 100),
-                ]),
-            )]),
-        )
+        let metrics = ImcMetrics::from_measurements(BTreeMap::from([(
+            scope,
+            BTreeMap::from([
+                measurement(ImcEventKind::ReadInsert, 200, 1_000, 100),
+                measurement(ImcEventKind::WriteInsert, 300, 1_000, 100),
+                measurement(ImcEventKind::ReadOccupancy, 400, 1_000, 100),
+                measurement(ImcEventKind::WriteOccupancy, 600, 1_000, 100),
+                measurement(ImcEventKind::ReadCas, 2_000, 1_000, 100),
+                measurement(ImcEventKind::WriteCas, 3_000, 1_000, 100),
+                measurement(ImcEventKind::Activate, 1_000, 1_000, 100),
+                measurement(ImcEventKind::PageMissPrecharge, 700, 1_000, 100),
+            ]),
+        )]))
         .unwrap();
 
         let scope_metrics = metrics.scopes[0];
@@ -625,10 +558,10 @@ mod tests {
         assert_eq!(scope_metrics.read_bytes_per_second, 1_280_000.0);
         assert_eq!(scope_metrics.write_cas_commands_per_second, 30_000.0);
         assert_eq!(scope_metrics.write_bytes_per_second, 1_920_000.0);
-        assert_eq!(scope_metrics.rpq_occupancy_entries, Some(0.4));
-        assert_eq!(scope_metrics.wpq_occupancy_entries, Some(0.6));
-        assert_close(scope_metrics.rpq_residency_seconds.unwrap(), 0.0002);
-        assert_close(scope_metrics.wpq_residency_seconds.unwrap(), 0.0002);
+        assert_eq!(scope_metrics.rpq_occupancy_entries, 0.4);
+        assert_eq!(scope_metrics.wpq_occupancy_entries, 0.6);
+        assert_close(scope_metrics.rpq_residency_seconds, 0.0002);
+        assert_close(scope_metrics.wpq_residency_seconds, 0.0002);
     }
 
     #[test]
@@ -637,73 +570,6 @@ mod tests {
         let insert = EventMeasurement::single(2_000_000, 200, Duration::from_millis(200));
 
         assert_close(occupancy.residency_seconds(&insert), 0.0000002);
-    }
-
-    #[test]
-    fn measures_only_cas_group_for_mem_io_profiles() {
-        for profile in [
-            EventProfile::MemIo2Hit,
-            EventProfile::MemIoBasic,
-            EventProfile::MemIoItom,
-        ] {
-            let mut collector = test_collector();
-            collector.set_event_profile(profile);
-            let slices = collector.schedule(Duration::from_secs(1));
-
-            assert!(slices.eq([(SKX_IMC_COMMAND_GROUP, Duration::from_millis(100)); 10]));
-        }
-    }
-
-    #[test]
-    fn computes_bandwidth_without_queue_group() {
-        let metrics = ImcMetrics::from_measurements(
-            &SKX_IMC_COMMAND_EVENT_GROUPS,
-            BTreeMap::from([(
-                test_scope(),
-                BTreeMap::from([
-                    measurement(ImcEventKind::ReadCas, 100, 1_000, 100),
-                    measurement(ImcEventKind::WriteCas, 50, 1_000, 100),
-                    measurement(ImcEventKind::Activate, 10, 1_000, 100),
-                    measurement(ImcEventKind::PageMissPrecharge, 5, 1_000, 100),
-                ]),
-            )]),
-        )
-        .unwrap();
-        let scope_metrics = metrics.scopes[0];
-
-        assert_eq!(scope_metrics.read_bytes_per_second, 64_000.0);
-        assert_eq!(scope_metrics.write_bytes_per_second, 32_000.0);
-        assert_eq!(scope_metrics.frequency_hz, 10_000.0);
-        assert_eq!(scope_metrics.rpq_occupancy_entries, None);
-        assert_eq!(scope_metrics.rpq_residency_seconds, None);
-        assert_eq!(scope_metrics.wpq_occupancy_entries, None);
-        assert_eq!(scope_metrics.wpq_residency_seconds, None);
-    }
-
-    #[test]
-    fn omits_unmeasured_queue_metrics_from_exposition() {
-        let mut registry = Registry::default();
-        let prometheus = ImcPrometheusMetrics::register(&mut registry);
-        let metrics = ImcMetrics::from_measurements(
-            &SKX_IMC_COMMAND_EVENT_GROUPS,
-            BTreeMap::from([(
-                test_scope(),
-                BTreeMap::from([
-                    measurement(ImcEventKind::ReadCas, 100, 1_000, 100),
-                    measurement(ImcEventKind::WriteCas, 50, 1_000, 100),
-                    measurement(ImcEventKind::Activate, 10, 1_000, 100),
-                    measurement(ImcEventKind::PageMissPrecharge, 5, 1_000, 100),
-                ]),
-            )]),
-        )
-        .unwrap();
-        prometheus.update(metrics);
-        let mut text = String::new();
-        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
-
-        assert!(text.contains("ocellus_imc_read_bytes_per_second{"));
-        assert!(!text.contains("ocellus_imc_rpq_occupancy_entries{"));
-        assert!(!text.contains("ocellus_imc_wpq_residency_seconds{"));
     }
 
     #[test]
@@ -1018,8 +884,8 @@ mod tests {
         assert_eq!(collector.next_group, 1);
         assert_eq!(metrics.scopes.len(), 2);
         for scope in metrics.scopes {
-            assert_eq!(scope.rpq_occupancy_entries, Some(0.5));
-            assert_eq!(scope.rpq_residency_seconds, Some(0.0));
+            assert_eq!(scope.rpq_occupancy_entries, 0.5);
+            assert_eq!(scope.rpq_residency_seconds, 0.0);
         }
     }
 
@@ -1426,7 +1292,6 @@ mod tests {
         SkxImcCollector {
             channels: Vec::new(),
             config: None,
-            groups: &SKX_IMC_EVENT_GROUPS,
             next_group: 0,
         }
     }
